@@ -1,0 +1,36 @@
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InstructionError {
+    DecodeError { word: u32 },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Trap {
+    IllegalInstruction { pc: u64, word: u32, err: InstructionError },
+    OutOfBoundAccess { addr: u64, len: u64 },
+    BusFault { addr: u64, width: usize },
+    InvalidAccessWidth { addr: u64, width: usize },
+    MisalignedAccess { addr: u64, width: usize },
+    MaxAllowedCycleExceeded {max_cycle: u32},
+    UnimplementedFeature(&'static str),
+    // Add device or architectural traps as needed
+}
+
+#[derive(Debug)]
+pub enum VmError {
+    InitializationFailure(String),
+    Trap(Trap),
+    DeviceError(String),
+    Io(std::io::Error),
+}
+
+impl From<Trap> for VmError {
+    fn from(trap: Trap) -> Self {
+        VmError::Trap(trap)
+    }
+}
+
+impl From<std::io::Error> for VmError {
+    fn from(err: std::io::Error) -> Self {
+        VmError::Io(err)
+    }
+}

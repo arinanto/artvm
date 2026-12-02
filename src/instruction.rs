@@ -5,6 +5,7 @@
 //! Registers and memory values are 64-bit wide (i64/u64), memory is byte-addressable
 //! Instructions are 32-bit wide: 8-bit Opcode, 5-bit Rs1, 19-bit Unused/Sub-op (R-Type)
 //!                          or: 8-bit Opcode, 24-bit Immediate (I-Type)
+use crate::error::InstructionError;
 
 // Using a type alias makes the code self-documenting.
 // A register index only needs to be 0-31, which fits perfectly in a u8.
@@ -53,55 +54,50 @@ pub enum Instruction {
     // --- Zero-Operand ---
     ZERO, // [0xF0] Zero out ACC (ACC = 0)
     NOT,  // [0xF1] Bitwise ACC NOT
+    JTA,  // [0xF2] Jump to absolute address on ACC
     HLT,  // [0xFF] Halt
 }
 
 impl Instruction {
+    fn decode_i(word: u32) -> i32 {
+        // Extract 24-bit immediate (bits 23..0)
+        let imm24 = word & 0x00FFFFFF;
+
+        // Sign-extend the 24-bit value to a full 32-bit i32
+        // If the 24th bit (sign bit) is 1, this fills the upper bits with 1s.
+        (imm24 as i32) << 8 >> 8
+    }
+
+    fn decode_r(word: u32) -> u8 {
+        // Extract 5-bit register index (bits 23..19)
+        // 0x1F is binary 11111, which masks out everything except the lowest 5 bits.
+        ((word >> 19) & 0x1F) as u8
+    }
+
     /// Decodes a raw 32-bit word from memory into an Instruction.
-    pub fn decode(word: u32) -> Self {
+    pub fn decode(word: u32) -> Result<Self, InstructionError> {
         // Extract the 8-bit opcode (bits 31..24)
         let opcode = (word >> 24) as u8;
 
         match opcode {
             // --- I-Type Examples (8-bit opcode, 24-bit immediate) ---
-            0x01 => {
-                // Extract 24-bit immediate (bits 23..0)
-                let imm24 = word & 0x00FFFFFF;
-                // Sign-extend the 24-bit value to a full 32-bit i32
-                // If the 24th bit (sign bit) is 1, this fills the upper bits with 1s.
-                let sign_extended_imm = (imm24 as i32) << 8 >> 8;
-                Instruction::LDI(sign_extended_imm)
-            }
-            0x02 => {
-                let imm24 = (word & 0x00FFFFFF) as i32;
-                let sign_extended_imm = imm24 << 8 >> 8;
-                Instruction::ADDI(sign_extended_imm)
-            }
-            0x24 => {
-                // Example opcode for JMP
-                let imm24 = (word & 0x00FFFFFF) as i32;
-                Instruction::JMP(imm24 << 8 >> 8)
-            }
+            0x01 => Ok(Instruction::LDI(Instruction::decode_i(word))),
+            0x02 => Ok(Instruction::ADDI(Instruction::decode_i(word))),
+            0x24 => Ok(Instruction::JMP(Instruction::decode_i(word))),
 
             // --- R-Type Examples (8-bit opcode, 5-bit Rs1, 19-bit unused) ---
-            0x50 => {
-                // Extract 5-bit register index (bits 23..19)
-                // 0x1F is binary 11111, which masks out everything except the lowest 5 bits.
-                let rs1 = ((word >> 19) & 0x1F) as u8;
-                Instruction::LDA(rs1)
-            }
-            0x5B => {
-                let rs1 = ((word >> 19) & 0x1F) as u8;
-                Instruction::MUL(rs1)
-            }
+            0x50 => Ok(Instruction::LDA(Instruction::decode_r(word))),
+            0x51 => Ok(Instruction::STA(Instruction::decode_r(word))),
+            0x5B => Ok(Instruction::MUL(Instruction::decode_r(word))),
 
             // --- Zero-Operand ---
-            0xF0 => Instruction::ZERO,
-            0xF1 => Instruction::NOT,
-            0xFF => Instruction::HLT,
+            0xF0 => Ok(Instruction::ZERO),
+            0xF1 => Ok(Instruction::NOT),
+            0xF2 => Ok(Instruction::JTA),
+            0xFF => Ok(Instruction::HLT),
 
             // Fallback for unimplemented or invalid opcodes
-            _ => panic!("Unknown opcode: 0x{:02X}", opcode),
+            _ => Err(InstructionError::DecodeError { word }),
         }
     }
 }

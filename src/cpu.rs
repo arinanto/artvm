@@ -5,9 +5,10 @@ use crate::instruction::Instruction;
 use crate::instruction::RegId;
 use crate::memory::Memory;
 
+// Everything is plain unsigned on the CPU, only instructions have signess.
 pub struct Cpu<'a> {
-    acc: i64,               // The Accumulator
-    registers: [i64; 32],   // R0 to R31
+    acc: u64,               // The Accumulator
+    registers: [u64; 32],   // R0 to R31
     memory: &'a mut Memory, // Byte-addressable main memory (e.g., initialized to a fixed size like 65536)
     pc: u64,                // Program Counter (instruction pointer)
     sp: u64,                // Stack Pointer (not used for now)
@@ -26,12 +27,12 @@ impl<'a> Cpu<'a> {
         }
     }
 
-    fn acc_u64(&self) -> u64 {
-        self.acc as u64
+    fn acc_i64(&self) -> i64 {
+        self.acc as i64
     }
 
-    fn reg_u64(&self, id: RegId) -> u64 {
-        self.registers[id as usize] as u64
+    fn reg_i64(&self, id: RegId) -> i64 {
+        self.registers[id as usize] as i64
     }
 
     fn jump_relative_if(&mut self, condition: bool, imm: i32) -> Result<(), Trap> {
@@ -76,29 +77,33 @@ impl<'a> Cpu<'a> {
 
         match instruction {
             Instruction::LDI(imm) => {
-                self.acc = imm as i64;
+                self.acc = imm as u64;
                 Ok(())
             }
             Instruction::ADDI(imm) => {
-                self.acc = self.acc.wrapping_add(imm as i64);
+                self.acc = self.acc.wrapping_add(imm as u64);
                 Ok(())
             }
             Instruction::SUBI(imm) => {
-                self.acc = self.acc.wrapping_sub(imm as i64);
+                self.acc = self.acc.wrapping_sub(imm as u64);
                 Ok(())
             }
             Instruction::MULI(imm) => {
-                self.acc = self.acc.wrapping_mul(imm as i64);
+                self.acc = self.acc.wrapping_mul(imm as u64);
                 Ok(())
             }
             Instruction::DIVI(imm) => {
-                self.acc = self.acc.wrapping_div(imm as i64);
+                if imm == 0 {
+                    self.acc = 0 // AArch64 style zero on div by zero
+                } else {
+                    self.acc = self.acc_i64().wrapping_div(imm as i64) as u64;
+                }
                 Ok(())
             }
             Instruction::JEZ(imm) => self.jump_relative_if(self.acc == 0, imm),
             Instruction::JNZ(imm) => self.jump_relative_if(self.acc != 0, imm),
-            Instruction::JGZ(imm) => self.jump_relative_if(self.acc > 0, imm),
-            Instruction::JLZ(imm) => self.jump_relative_if(self.acc < 0, imm),
+            Instruction::JGZ(imm) => self.jump_relative_if(self.acc_i64() > 0, imm),
+            Instruction::JLZ(imm) => self.jump_relative_if(self.acc_i64() < 0, imm),
             Instruction::JMP(imm) => self.jump_relative_if(true, imm),
             Instruction::LDA(reg_id) => {
                 self.acc = self.registers[reg_id as usize];
@@ -113,7 +118,7 @@ impl<'a> Cpu<'a> {
                 Ok(())
             }
             Instruction::JTA => {
-                self.pc = self.acc_u64();
+                self.pc = self.acc;
                 Ok(())
             }
             Instruction::HLT => {

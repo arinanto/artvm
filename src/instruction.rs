@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Rinaldi Widianto
+// SPDX-License-Identifier: MPL-2.0
+
 //! --- Arinanto Toy ISA (ArtISA) ---
 //! Inspired by TIS-100 and RISC
 //!
@@ -34,21 +37,32 @@ pub enum Instruction {
     JLZ(Imm24), // [0x23] Jump relative word if ACC < 0
     JMP(Imm24), // [0x24] Unconditional Jump relative word
 
+    // Memory operations (R-Type only)
+    RMB(RegId),  // [0x30] Read memory byte (8-bit) to ACC
+    RMBS(RegId), // [0x31] Read memory byte (8-bit) to ACC sign extended
+    RMH(RegId),  // [0x32] Read memory half (16-bit) to ACC
+    RMHS(RegId), // [0x33] Read memory half (16-bit) to ACC sign extended
+    RMW(RegId),  // [0x34] Read memory word (32-bit) to ACC
+    RMWS(RegId), // [0x35] Read memory word (32-bit) to ACC sign extended
+    RMD(RegId),  // [0x36] Read memory double (64-bit) to ACC
+    SMB(RegId),  // [0x37] Store from ACC to memory byte (8-bit)
+    SMH(RegId),  // [0x38] Store from ACC to memory half (16-bit)
+    SMW(RegId),  // [0x39] Store from ACC to memory word (32-bit)
+    SMD(RegId),  // [0x3A] Store from ACC to memory double (64-bit)
+
     // --- R-Type (8-bit Opcode, 5-bit Rs1, 19-bit Unused/Sub-op) ---
-    LDA(RegId),   // [0x50] Load ACC from Register (e.g., LDA 0 for R0)
-    STA(RegId),   // [0x51] Store ACC into Register
-    READ(RegId),  // [0x52] Read ACC from Memory address stored in Register
-    WRITE(RegId), // [0x53] Write ACC to Memory address stored in Register
-    AND(RegId),   // [0x54] Bitwise ACC AND Rs1
-    OR(RegId),    // [0x55] Bitwise ACC OR Rs1
-    XOR(RegId),   // [0x56] Bitwise ACC XOR Rs1
-    SHL(RegId),   // [0x57] Bitwise ACC shift left Rs1 times
-    SHR(RegId),   // [0x58] Bitwise ACC shift right Rs1 times
-    ADD(RegId),   // [0x59] Add Register to ACC
-    SUB(RegId),   // [0x5A] Subtract Register from ACC
-    MUL(RegId),   // [0x5B] Multiply Register with ACC.
+    LDA(RegId), // [0x50] Load ACC from Register (e.g., LDA 0 for R0)
+    STA(RegId), // [0x51] Store ACC into Register
+    AND(RegId), // [0x52] Bitwise ACC AND Rs1
+    OR(RegId),  // [0x53] Bitwise ACC OR Rs1
+    XOR(RegId), // [0x54] Bitwise ACC XOR Rs1
+    SHL(RegId), // [0x55] Bitwise ACC shift left Rs1 times
+    SHR(RegId), // [0x56] Bitwise ACC shift right Rs1 times
+    ADD(RegId), // [0x57] Add Register to ACC
+    SUB(RegId), // [0x58] Subtract Register from ACC
+    MUL(RegId), // [0x59] Multiply Register with ACC.
     // low part stored in ACC, high part overwrite Rs1
-    DIV(RegId), // [0x5C] Divide ACC by Register
+    DIV(RegId), // [0x5A] Divide ACC by Register
     // result stored in ACC, remainder overwrite Rs1
 
     // --- Zero-Operand ---
@@ -59,7 +73,6 @@ pub enum Instruction {
 }
 
 impl Instruction {
-    #[inline]
     fn decode_i(word: u32) -> i32 {
         // Extract 24-bit immediate (bits 23..0)
         let imm24 = word & 0x00FFFFFF;
@@ -69,7 +82,6 @@ impl Instruction {
         (imm24 as i32) << 8 >> 8
     }
 
-    #[inline]
     fn decode_r(word: u32) -> u8 {
         // Extract 5-bit register index (bits 23..19)
         // 0x1F is binary 11111, which masks out everything except the lowest 5 bits.
@@ -96,20 +108,31 @@ impl Instruction {
             0x23 => Ok(Instruction::JLZ(Instruction::decode_i(word))),
             0x24 => Ok(Instruction::JMP(Instruction::decode_i(word))),
 
+            // --- Memory operations (8-bit opcode, 5-bit Rs1, 19-bit unused) ---
+            0x30 => Ok(Instruction::RMB(Instruction::decode_r(word))),
+            0x31 => Ok(Instruction::RMBS(Instruction::decode_r(word))),
+            0x32 => Ok(Instruction::RMH(Instruction::decode_r(word))),
+            0x33 => Ok(Instruction::RMHS(Instruction::decode_r(word))),
+            0x34 => Ok(Instruction::RMW(Instruction::decode_r(word))),
+            0x35 => Ok(Instruction::RMWS(Instruction::decode_r(word))),
+            0x36 => Ok(Instruction::RMD(Instruction::decode_r(word))),
+            0x37 => Ok(Instruction::SMB(Instruction::decode_r(word))),
+            0x38 => Ok(Instruction::SMH(Instruction::decode_r(word))),
+            0x39 => Ok(Instruction::SMW(Instruction::decode_r(word))),
+            0x3A => Ok(Instruction::SMD(Instruction::decode_r(word))),
+
             // --- R-Type (8-bit opcode, 5-bit Rs1, 19-bit unused) ---
             0x50 => Ok(Instruction::LDA(Instruction::decode_r(word))),
             0x51 => Ok(Instruction::STA(Instruction::decode_r(word))),
-            0x52 => Ok(Instruction::READ(Instruction::decode_r(word))),
-            0x53 => Ok(Instruction::WRITE(Instruction::decode_r(word))),
-            0x54 => Ok(Instruction::AND(Instruction::decode_r(word))),
-            0x55 => Ok(Instruction::OR(Instruction::decode_r(word))),
-            0x56 => Ok(Instruction::XOR(Instruction::decode_r(word))),
-            0x57 => Ok(Instruction::SHL(Instruction::decode_r(word))),
-            0x58 => Ok(Instruction::SHR(Instruction::decode_r(word))),
-            0x59 => Ok(Instruction::ADD(Instruction::decode_r(word))),
-            0x5A => Ok(Instruction::SUB(Instruction::decode_r(word))),
-            0x5B => Ok(Instruction::MUL(Instruction::decode_r(word))),
-            0x5C => Ok(Instruction::DIV(Instruction::decode_r(word))),
+            0x52 => Ok(Instruction::AND(Instruction::decode_r(word))),
+            0x53 => Ok(Instruction::OR(Instruction::decode_r(word))),
+            0x54 => Ok(Instruction::XOR(Instruction::decode_r(word))),
+            0x55 => Ok(Instruction::SHL(Instruction::decode_r(word))),
+            0x56 => Ok(Instruction::SHR(Instruction::decode_r(word))),
+            0x57 => Ok(Instruction::ADD(Instruction::decode_r(word))),
+            0x58 => Ok(Instruction::SUB(Instruction::decode_r(word))),
+            0x59 => Ok(Instruction::MUL(Instruction::decode_r(word))),
+            0x5A => Ok(Instruction::DIV(Instruction::decode_r(word))),
 
             // --- Zero-Operand ---
             0xF0 => Ok(Instruction::ZERO),

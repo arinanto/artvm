@@ -3,15 +3,16 @@ pub enum InstructionError {
     DecodeError { word: u32 },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum Trap {
     IllegalInstruction { pc: u64, word: u32, err: InstructionError },
+    JumpRelativeToBeyondAddress { pc: u64, jump: i64 },
     OutOfBoundAccess { addr: u64, len: u64 },
     BusFault { addr: u64, width: usize },
     InvalidAccessWidth { addr: u64, width: usize },
     MisalignedAccess { addr: u64, width: usize },
     MaxAllowedCycleExceeded {max_cycle: u32},
-    UnimplementedFeature(&'static str),
+    UnimplementedFeature(String),
     // Add device or architectural traps as needed
 }
 

@@ -26,14 +26,30 @@ impl<'a> Cpu<'a> {
         }
     }
 
-    #[inline]
     fn acc_u64(&self) -> u64 {
         self.acc as u64
     }
 
-    #[inline]
     fn reg_u64(&self, id: RegId) -> u64 {
         self.registers[id as usize] as u64
+    }
+
+    fn jump_relative_if(&mut self, condition: bool, imm: i32) -> Result<(), Trap> {
+        if !condition {
+            return Ok(());
+        }
+
+        let cur_pc = self.pc.checked_sub(4).unwrap(); // Negative 4 because PC is advanced by fetch stage let error here because unlikely to happen since fetch already advances
+        let jmp_byte = (imm as i64) * 4; // Jump one word at a time (imm is word not bytes)
+
+        self.pc = cur_pc
+            .checked_add_signed(jmp_byte)
+            .ok_or(Trap::JumpRelativeToBeyondAddress {
+                pc: cur_pc,
+                jump: jmp_byte,
+            })?;
+
+        Ok(())
     }
 
     fn fetch_u32(&mut self) -> Result<u32, Trap> {
@@ -52,8 +68,11 @@ impl<'a> Cpu<'a> {
         }
 
         let word = self.fetch_u32()?;
-        let instruction = Instruction::decode(word)
-            .map_err(|err| Trap::IllegalInstruction { pc: self.pc - 4, word, err })?;
+        let instruction = Instruction::decode(word).map_err(|err| Trap::IllegalInstruction {
+            pc: self.pc - 4,
+            word,
+            err,
+        })?;
 
         match instruction {
             Instruction::LDI(imm) => {
@@ -61,9 +80,26 @@ impl<'a> Cpu<'a> {
                 Ok(())
             }
             Instruction::ADDI(imm) => {
-                self.acc =  self.acc.wrapping_add(imm as i64);
+                self.acc = self.acc.wrapping_add(imm as i64);
                 Ok(())
             }
+            Instruction::SUBI(imm) => {
+                self.acc = self.acc.wrapping_sub(imm as i64);
+                Ok(())
+            }
+            Instruction::MULI(imm) => {
+                self.acc = self.acc.wrapping_mul(imm as i64);
+                Ok(())
+            }
+            Instruction::DIVI(imm) => {
+                self.acc = self.acc.wrapping_div(imm as i64);
+                Ok(())
+            }
+            Instruction::JEZ(imm) => self.jump_relative_if(self.acc == 0, imm),
+            Instruction::JNZ(imm) => self.jump_relative_if(self.acc != 0, imm),
+            Instruction::JGZ(imm) => self.jump_relative_if(self.acc > 0, imm),
+            Instruction::JLZ(imm) => self.jump_relative_if(self.acc < 0, imm),
+            Instruction::JMP(imm) => self.jump_relative_if(true, imm),
             Instruction::LDA(reg_id) => {
                 self.acc = self.registers[reg_id as usize];
                 Ok(())
@@ -76,11 +112,20 @@ impl<'a> Cpu<'a> {
                 self.acc = 0;
                 Ok(())
             }
+            Instruction::JTA => {
+                self.pc = self.acc_u64();
+                Ok(())
+            }
             Instruction::HLT => {
                 self.halted = true;
                 Ok(())
             }
-            _ => Err(Trap::UnimplementedFeature("Nothing is implemented yet")),
+            _ => Err(Trap::UnimplementedFeature(format!(
+                "Instruction: {:?}, PC: {:#018x}, Word: {:#010x}",
+                instruction,
+                self.pc - 4,
+                word
+            ))),
         }
     }
 
@@ -93,7 +138,7 @@ impl<'a> Cpu<'a> {
 
         while !self.halted {
             if cycle > max_cycle {
-                return Err(Trap::MaxAllowedCycleExceeded { max_cycle })
+                return Err(Trap::MaxAllowedCycleExceeded { max_cycle });
             }
 
             self.step()?;

@@ -22,17 +22,17 @@ pub enum Instruction {
     // To load a full 64-bit value, the assembler must use a pseudo-instruction
     // (e.g., multiple LDI shifts/adds), but the decoded VM instruction only holds i32.
     LDI(Imm24),  // [0x01] Load Immediate into ACC (sign-extended to 64-bit)
-    ADDI(Imm24), // [0x02] Add Immediate to ACC
-    SUBI(Imm24), // [0x03] Subtract Immediate from ACC
-    MULI(Imm24), // [0x04] Multiply Immediate with ACC (traps/flags if overflow)
-    DIVI(Imm24), // [0x05] Divide ACC by Immediate (remainder discarded)
+    ADDI(Imm24), // [0x02] Wrapping add Immediate to ACC
+    SUBI(Imm24), // [0x03] Wrapping subtract Immediate from ACC
+    MULI(Imm24), // [0x04] Wrapping multiply Immediate with ACC
+    DIVI(Imm24), // [0x05] Wrapping divide ACC by Immediate
 
-    // Jump targets are also 24-bit immediates (usually relative offsets)
-    JEZ(Imm24), // [0x20] Jump if ACC == 0
-    JNZ(Imm24), // [0x21] Jump if ACC != 0
-    JGZ(Imm24), // [0x22] Jump if ACC > 0
-    JLZ(Imm24), // [0x23] Jump if ACC < 0
-    JMP(Imm24), // [0x24] Unconditional Jump
+    // Jump targets are also 24-bit immediates
+    JEZ(Imm24), // [0x20] Jump relative word if ACC == 0
+    JNZ(Imm24), // [0x21] Jump relative word if ACC != 0
+    JGZ(Imm24), // [0x22] Jump relative word if ACC > 0
+    JLZ(Imm24), // [0x23] Jump relative word if ACC < 0
+    JMP(Imm24), // [0x24] Unconditional Jump relative word
 
     // --- R-Type (8-bit Opcode, 5-bit Rs1, 19-bit Unused/Sub-op) ---
     LDA(RegId),   // [0x50] Load ACC from Register (e.g., LDA 0 for R0)
@@ -59,6 +59,7 @@ pub enum Instruction {
 }
 
 impl Instruction {
+    #[inline]
     fn decode_i(word: u32) -> i32 {
         // Extract 24-bit immediate (bits 23..0)
         let imm24 = word & 0x00FFFFFF;
@@ -68,6 +69,7 @@ impl Instruction {
         (imm24 as i32) << 8 >> 8
     }
 
+    #[inline]
     fn decode_r(word: u32) -> u8 {
         // Extract 5-bit register index (bits 23..19)
         // 0x1F is binary 11111, which masks out everything except the lowest 5 bits.
@@ -80,15 +82,34 @@ impl Instruction {
         let opcode = (word >> 24) as u8;
 
         match opcode {
-            // --- I-Type Examples (8-bit opcode, 24-bit immediate) ---
+            // --- I-Type (8-bit opcode, 24-bit immediate) ---
             0x01 => Ok(Instruction::LDI(Instruction::decode_i(word))),
             0x02 => Ok(Instruction::ADDI(Instruction::decode_i(word))),
+            0x03 => Ok(Instruction::SUBI(Instruction::decode_i(word))),
+            0x04 => Ok(Instruction::MULI(Instruction::decode_i(word))),
+            0x05 => Ok(Instruction::DIVI(Instruction::decode_i(word))),
+
+            // --- Jump I-Type (8-bit opcode, 24-bit immediate) ---
+            0x20 => Ok(Instruction::JEZ(Instruction::decode_i(word))),
+            0x21 => Ok(Instruction::JNZ(Instruction::decode_i(word))),
+            0x22 => Ok(Instruction::JGZ(Instruction::decode_i(word))),
+            0x23 => Ok(Instruction::JLZ(Instruction::decode_i(word))),
             0x24 => Ok(Instruction::JMP(Instruction::decode_i(word))),
 
-            // --- R-Type Examples (8-bit opcode, 5-bit Rs1, 19-bit unused) ---
+            // --- R-Type (8-bit opcode, 5-bit Rs1, 19-bit unused) ---
             0x50 => Ok(Instruction::LDA(Instruction::decode_r(word))),
             0x51 => Ok(Instruction::STA(Instruction::decode_r(word))),
+            0x52 => Ok(Instruction::READ(Instruction::decode_r(word))),
+            0x53 => Ok(Instruction::WRITE(Instruction::decode_r(word))),
+            0x54 => Ok(Instruction::AND(Instruction::decode_r(word))),
+            0x55 => Ok(Instruction::OR(Instruction::decode_r(word))),
+            0x56 => Ok(Instruction::XOR(Instruction::decode_r(word))),
+            0x57 => Ok(Instruction::SHL(Instruction::decode_r(word))),
+            0x58 => Ok(Instruction::SHR(Instruction::decode_r(word))),
+            0x59 => Ok(Instruction::ADD(Instruction::decode_r(word))),
+            0x5A => Ok(Instruction::SUB(Instruction::decode_r(word))),
             0x5B => Ok(Instruction::MUL(Instruction::decode_r(word))),
+            0x5C => Ok(Instruction::DIV(Instruction::decode_r(word))),
 
             // --- Zero-Operand ---
             0xF0 => Ok(Instruction::ZERO),

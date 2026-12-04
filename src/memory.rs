@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Rinaldi Widianto
+// SPDX-License-Identifier: AGPL-3.0-only
+
 use crate::error::{Trap, VmError};
 
 const ROM_SIZE: usize = 64 * 1024 * 1024;
@@ -77,7 +80,9 @@ impl Memory {
                 }
                 Ok(self.ram[off_usize..end_usize].to_vec())
             }
-            REGION_DEV => Err(Trap::UnimplementedFeature(String::from("mmio device dispatch"))),
+            REGION_DEV => Err(Trap::UnimplementedFeature(String::from(
+                "mmio device dispatch",
+            ))),
             _ => Err(Trap::BusFault {
                 addr,
                 width: len_usize,
@@ -111,7 +116,9 @@ impl Memory {
                 self.ram[off_usize..end_usize].copy_from_slice(data);
                 Ok(())
             }
-            REGION_DEV => Err(Trap::UnimplementedFeature(String::from("mmio device dispatch"))),
+            REGION_DEV => Err(Trap::UnimplementedFeature(String::from(
+                "mmio device dispatch",
+            ))),
             _ => Err(Trap::BusFault {
                 addr,
                 width: data.len(),

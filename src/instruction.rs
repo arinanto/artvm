@@ -144,4 +144,63 @@ impl Instruction {
             _ => Err(InstructionError::DecodeError { word }),
         }
     }
+
+    fn encode_i(opcode: u8, imm: Imm24) -> u32 {
+        ((opcode as u32) << 24) | ((imm as u32) & 0x00FF_FFFF)
+    }
+
+    fn encode_r(opcode: u8, rs1: RegId) -> u32 {
+        ((opcode as u32) << 24) | (((rs1 as u32) & 0x1F) << 19)
+    }
+
+    pub fn encode(&self) -> [u8; 4] {
+        let word = match *self {
+            // I-Type
+            Self::LDI(imm) => Self::encode_i(0x01, imm),
+            Self::ADDI(imm) => Self::encode_i(0x02, imm),
+            Self::SUBI(imm) => Self::encode_i(0x03, imm),
+            Self::MULI(imm) => Self::encode_i(0x04, imm),
+            Self::DIVI(imm) => Self::encode_i(0x05, imm),
+
+            // Jump I-Type
+            Self::JEZ(imm) => Self::encode_i(0x20, imm),
+            Self::JNZ(imm) => Self::encode_i(0x21, imm),
+            Self::JGZ(imm) => Self::encode_i(0x22, imm),
+            Self::JLZ(imm) => Self::encode_i(0x23, imm),
+            Self::JMP(imm) => Self::encode_i(0x24, imm),
+
+            // Memory Operations
+            Self::RMB(r) => Self::encode_r(0x30, r),
+            Self::RMBS(r) => Self::encode_r(0x31, r),
+            Self::RMH(r) => Self::encode_r(0x32, r),
+            Self::RMHS(r) => Self::encode_r(0x33, r),
+            Self::RMW(r) => Self::encode_r(0x34, r),
+            Self::RMWS(r) => Self::encode_r(0x35, r),
+            Self::RMD(r) => Self::encode_r(0x36, r),
+            Self::SMB(r) => Self::encode_r(0x37, r),
+            Self::SMH(r) => Self::encode_r(0x38, r),
+            Self::SMW(r) => Self::encode_r(0x39, r),
+            Self::SMD(r) => Self::encode_r(0x3A, r),
+
+            // R-Type
+            Self::LDA(r) => Self::encode_r(0x50, r),
+            Self::STA(r) => Self::encode_r(0x51, r),
+            Self::AND(r) => Self::encode_r(0x52, r),
+            Self::OR(r) => Self::encode_r(0x53, r),
+            Self::XOR(r) => Self::encode_r(0x54, r),
+            Self::SHL(r) => Self::encode_r(0x55, r),
+            Self::SHR(r) => Self::encode_r(0x56, r),
+            Self::ADD(r) => Self::encode_r(0x57, r),
+            Self::SUB(r) => Self::encode_r(0x58, r),
+            Self::MUL(r) => Self::encode_r(0x59, r),
+            Self::DIV(r) => Self::encode_r(0x5A, r),
+
+            // Zero-Operand
+            Self::ZERO => 0xF0 << 24,
+            Self::NOT => 0xF1 << 24,
+            Self::JTA => 0xF2 << 24,
+            Self::HLT => 0xFF << 24,
+        };
+        word.to_le_bytes()
+    }
 }

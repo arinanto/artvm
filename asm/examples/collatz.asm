@@ -4,29 +4,36 @@
 ; absolute jump (JTA), division with remainder (DIV), bitwise ops, and
 ; signed arithmetic (DIVS, SHRS).
 ;
-; Assemble with:  customasm asm/examples/collatz.asm
+; Assemble with:  customasm asm/examples/collatz.asm   (writes .bin alongside)
 ; Run with:       cargo run -- asm/examples/collatz.bin
 ;
-; Expected register dump after HLT (registers print as u64, so negative
-; results show up as their two's complement decimal):
+; The whole program is 1971 instructions; with HLT at 0x15C the final PC is
+; 0x160, one word past the end, because fetch advances PC before execute.
 ;
-;   r0  = 1                     Collatz(27) reached 1
-;   r1  = 111                   ... after 111 steps
-;   r2  = 9232                  ... with 9232 as the peak value
-;   r3  = 1                     constant: parity mask and shift amount
-;   r5  = 30583                 0x7777, the JTA sentinel (not 0xBAD = 2989)
-;   r10 = 21                    gcd(1071, 462)
-;   r11 = 0                     final remainder
-;   r12 = 21                    saved b from the last loop iteration
-;   r20 = 4660                  XOR swap gave r20 the old r21 value (0x1234)
-;   r21 = 3735928559            ... and r21 the old r20 value (0xDEADBEEF)
-;   r22 = 48879                 scratch, 0xBEEF
-;   r23 = 16                    scratch, shift amount
-;   r24 = 3                     scratch, divisor
-;   r25 = 2305843009213693951   0x1FFF_FFFF_FFFF_FFFF, logical shift of -8 by 3
-;   r26 = 18446744073709551615  -1, arithmetic shift of -8 by 3
-;   r30 = 18446744073709551613  -3, DIVS(-7, 2)
-;   r31 = 18446744073709551615  -1, remainder of DIVS(-7, 2)
+; Expected CPU state after HLT, i.e. exactly what `cargo run` prints. The dump
+; is hex (0x plus 16 digits), so negative values wear their two's complement;
+; the decimal column is orientation only. Every register not listed is 0.
+;
+;   PC  = 0x00000160 (352)
+;   ACC = 0xffffffffffffffff                   -1   last write was SHRS(-8, 3)
+;
+;   R0  = 0x0000000000000001                    1   Collatz(27) reached 1
+;   R1  = 0x000000000000006f                  111   ... after 111 steps
+;   R2  = 0x0000000000002410                 9232   ... with 9232 as the peak
+;   R3  = 0x0000000000000001                    1   constant: parity mask and shift count
+;   R5  = 0x0000000000007777                30583   0x7777, the JTA sentinel (0x0BAD = 2989 means the skipped block ran)
+;   R10 = 0x0000000000000015                   21   gcd(1071, 462)
+;   R11 = 0x0000000000000000                    0   b at exit, i.e. the last remainder DIV wrote
+;   R12 = 0x0000000000000015                   21   saved copy of b from the last loop iteration
+;   R20 = 0x0000000000001234                 4660   XOR swap gave r20 the old r21 value (0x1234)
+;   R21 = 0x00000000deadbeef           3735928559   ... and r21 the old r20 value (0xDEADBEEF)
+;   R22 = 0x000000000000beef                48879   scratch, 0xBEEF
+;   R23 = 0x0000000000000010                   16   scratch, shift amount
+;   R24 = 0x0000000000000003                    3   scratch, divisor / shift count
+;   R25 = 0x1fffffffffffffff  2305843009213693951   logical SHR of -8 by 3: zero-filled
+;   R26 = 0xffffffffffffffff                   -1   arithmetic SHRS of -8 by 3: sign-filled
+;   R30 = 0xfffffffffffffffd                   -3   DIVS(-7, 2), truncated towards zero
+;   R31 = 0xffffffffffffffff                   -1   remainder of DIVS(-7, 2), sign of the dividend
 
 ; --- JTA takes a byte address; relative jumps take word offsets ---
 ; The block between the jump and the label must never execute: it would

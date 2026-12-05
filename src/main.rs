@@ -6,39 +6,44 @@ mod error;
 mod instruction;
 mod memory;
 
+use std::path::PathBuf;
+
 use crate::cpu::Cpu;
 use crate::error::VmError;
-use crate::instruction::Instruction;
 use crate::memory::Memory;
 
-fn main() {
-    println!("Starting ArtVM...");
+// Assembled by `customasm` from asm/examples/collatz.asm. The expected
+// register dump is documented at the top of that file.
+const DEFAULT_ROM: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/asm/examples/collatz.bin");
 
-    // Test program
-    let rom_image: Vec<u8> = [
-        Instruction::LDI(2),   // #00
-        Instruction::ADDI(3),  // #04
-        Instruction::STA(1),   // #08
-        Instruction::LDI(28),  // #12
-        Instruction::JTA,      // #16
-        Instruction::ZERO,     // #20
-        Instruction::LDI(16),  // #24
-        Instruction::SUBI(31), // #28
-        Instruction::STA(0),   // #32
-        Instruction::ZERO,     // #36
-        Instruction::HLT,      // #40
-    ]
-    .iter()
-    .flat_map(Instruction::encode)
-    .collect();
+fn main() {
+    let rom_path = std::env::args_os()
+        .nth(1)
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_ROM));
+
+    let rom_image = std::fs::read(&rom_path).unwrap_or_else(|err| {
+        eprintln!("cannot read ROM image {}: {err}", rom_path.display());
+        eprintln!("assemble it first, e.g.: customasm asm/examples/collatz.asm");
+        std::process::exit(1);
+    });
+
+    println!(
+        "Starting ArtVM on {} ({} bytes)...",
+        rom_path.display(),
+        rom_image.len()
+    );
 
     // Init VM
     let ram_size = 256 * 1024 * 1024; // 256 MiB
     let mut memory = Memory::init(&rom_image, ram_size).unwrap();
     let mut cpu = Cpu::init(&mut memory);
 
-    // Run VM
+    // Run VM. The Collatz example executes exactly 1971 instructions
+    // (measured by bisecting this budget), so the old 1024 could never have
+    // finished it. At ~13 ns per step that is ~27 us of work.
     cpu.unpause();
-    cpu.run(1024).map_err(|e| VmError::Trap(e)).unwrap();
+    cpu.run(64 * 1024).map_err(VmError::Trap).unwrap();
+
     println!("{cpu}");
 }

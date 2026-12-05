@@ -51,19 +51,20 @@ pub enum Instruction {
     SMD(RegId),  // [0x3A] Store from ACC to memory double (64-bit)
 
     // --- R-Type (8-bit Opcode, 5-bit Rs1, 19-bit Unused/Sub-op) ---
-    LDA(RegId), // [0x50] Load ACC from Register (e.g., LDA 0 for R0)
-    STA(RegId), // [0x51] Store ACC into Register
-    AND(RegId), // [0x52] Bitwise ACC AND Rs1
-    OR(RegId),  // [0x53] Bitwise ACC OR Rs1
-    XOR(RegId), // [0x54] Bitwise ACC XOR Rs1
-    SHL(RegId), // [0x55] Bitwise ACC shift left Rs1 times
-    SHR(RegId), // [0x56] Bitwise ACC shift right Rs1 times
-    ADD(RegId), // [0x57] Add Register to ACC
-    SUB(RegId), // [0x58] Subtract Register from ACC
-    MUL(RegId), // [0x59] Multiply Register with ACC.
-    // low part stored in ACC, high part overwrite Rs1
-    DIV(RegId), // [0x5A] Divide ACC by Register
-    // result stored in ACC, remainder overwrite Rs1
+    LDA(RegId),  // [0x50] Load ACC from Register
+    STA(RegId),  // [0x51] Store ACC into Register
+    AND(RegId),  // [0x52] Bitwise ACC AND Rs1
+    OR(RegId),   // [0x53] Bitwise ACC OR Rs1
+    XOR(RegId),  // [0x54] Bitwise ACC XOR Rs1
+    SHL(RegId),  // [0x55] Logical/Arithmetic shift left
+    SHR(RegId),  // [0x56] Logical shift right (unsigned)
+    SHRS(RegId), // [0x57] Arithmetic shift right (signed)
+    ADD(RegId),  // [0x58] Add Register to ACC
+    SUB(RegId),  // [0x59] Subtract Register from ACC
+    MUL(RegId),  // [0x5A] Unsigned multiply (low -> ACC, high -> Rs1)
+    MULS(RegId), // [0x5B] Signed multiply (low -> ACC, high -> Rs1)
+    DIV(RegId),  // [0x5C] Unsigned divide (quotient -> ACC, rem -> Rs1)
+    DIVS(RegId), // [0x5D] Signed divide (quotient -> ACC, rem -> Rs1)
 
     // --- Zero-Operand ---
     ZERO, // [0xF0] Zero out ACC (ACC = 0)
@@ -129,10 +130,13 @@ impl Instruction {
             0x54 => Ok(Self::XOR(Self::decode_r(word))),
             0x55 => Ok(Self::SHL(Self::decode_r(word))),
             0x56 => Ok(Self::SHR(Self::decode_r(word))),
-            0x57 => Ok(Self::ADD(Self::decode_r(word))),
-            0x58 => Ok(Self::SUB(Self::decode_r(word))),
-            0x59 => Ok(Self::MUL(Self::decode_r(word))),
-            0x5A => Ok(Self::DIV(Self::decode_r(word))),
+            0x57 => Ok(Self::SHRS(Self::decode_r(word))),
+            0x58 => Ok(Self::ADD(Self::decode_r(word))),
+            0x59 => Ok(Self::SUB(Self::decode_r(word))),
+            0x5A => Ok(Self::MUL(Self::decode_r(word))),
+            0x5B => Ok(Self::MULS(Self::decode_r(word))),
+            0x5C => Ok(Self::DIV(Self::decode_r(word))),
+            0x5D => Ok(Self::DIVS(Self::decode_r(word))),
 
             // --- Zero-Operand ---
             0xF0 => Ok(Self::ZERO),
@@ -190,10 +194,13 @@ impl Instruction {
             Self::XOR(r) => Self::encode_r(0x54, r),
             Self::SHL(r) => Self::encode_r(0x55, r),
             Self::SHR(r) => Self::encode_r(0x56, r),
-            Self::ADD(r) => Self::encode_r(0x57, r),
-            Self::SUB(r) => Self::encode_r(0x58, r),
-            Self::MUL(r) => Self::encode_r(0x59, r),
-            Self::DIV(r) => Self::encode_r(0x5A, r),
+            Self::SHRS(r) => Self::encode_r(0x57, r),
+            Self::ADD(r) => Self::encode_r(0x58, r),
+            Self::SUB(r) => Self::encode_r(0x59, r),
+            Self::MUL(r) => Self::encode_r(0x5A, r),
+            Self::MULS(r) => Self::encode_r(0x5B, r),
+            Self::DIV(r) => Self::encode_r(0x5C, r),
+            Self::DIVS(r) => Self::encode_r(0x5D, r),
 
             // Zero-Operand
             Self::ZERO => 0xF0 << 24,

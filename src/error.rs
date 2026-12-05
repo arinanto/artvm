@@ -14,6 +14,10 @@ pub enum Trap {
         word: u32,
         err: InstructionError,
     },
+    IllegalOperand {
+        pc: u64,
+        word: u32,
+    },
     JumpRelativeToBeyondAddress {
         pc: u64,
         jump: i64,

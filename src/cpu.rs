@@ -1,11 +1,39 @@
 // SPDX-FileCopyrightText: 2026 Rinaldi Widianto
 // SPDX-License-Identifier: AGPL-3.0-only
 
+macro_rules! reg {
+    ($vm:expr, $reg_id:expr, $word:expr) => {
+        *$vm.registers
+            .get($reg_id as usize)
+            .ok_or(Trap::IllegalOperand {
+                pc: $vm.pc - 4,
+                word: $word,
+            })?
+    };
+    (mut $vm:expr, $reg_id:expr, $word:expr) => {
+        *$vm.registers
+            .get_mut($reg_id as usize)
+            .ok_or(Trap::IllegalOperand {
+                pc: $vm.pc - 4,
+                word: $word,
+            })?
+    };
+}
+macro_rules! check_shift {
+    ($vm:expr, $shift:expr, $word:expr) => {
+        if $shift > 63 {
+            return Err(Trap::IllegalOperand {
+                pc: $vm.pc.saturating_sub(4),
+                word: $word,
+            });
+        }
+    };
+}
+
 use std::fmt;
 
 use crate::error::Trap;
 use crate::instruction::Instruction;
-use crate::instruction::RegId;
 use crate::memory::Memory;
 
 // Everything is plain unsigned on the CPU, only instructions have signess.
@@ -32,10 +60,6 @@ impl<'a> Cpu<'a> {
 
     fn acc_i64(&self) -> i64 {
         self.acc as i64
-    }
-
-    fn reg_i64(&self, id: RegId) -> i64 {
-        self.registers[id as usize] as i64
     }
 
     fn jump_relative_if(&mut self, condition: bool, imm: i32) -> Result<(), Trap> {
@@ -76,6 +100,7 @@ impl<'a> Cpu<'a> {
         })?;
 
         match instruction {
+            // I-Type
             Instruction::LDI(imm) => {
                 self.acc = imm as u64;
                 Ok(())
@@ -100,21 +125,108 @@ impl<'a> Cpu<'a> {
                 }
                 Ok(())
             }
+
+            // Jump
             Instruction::JEZ(imm) => self.jump_relative_if(self.acc == 0, imm),
             Instruction::JNZ(imm) => self.jump_relative_if(self.acc != 0, imm),
             Instruction::JGZ(imm) => self.jump_relative_if(self.acc_i64() > 0, imm),
             Instruction::JLZ(imm) => self.jump_relative_if(self.acc_i64() < 0, imm),
             Instruction::JMP(imm) => self.jump_relative_if(true, imm),
+
+            // R-Type
             Instruction::LDA(reg_id) => {
-                self.acc = self.registers[reg_id as usize];
+                self.acc = reg!(self, reg_id, word);
                 Ok(())
             }
             Instruction::STA(reg_id) => {
-                self.registers[reg_id as usize] = self.acc;
+                reg!(mut self, reg_id, word) = self.acc;
                 Ok(())
             }
+            Instruction::AND(reg_id) => {
+                self.acc &= reg!(self, reg_id, word);
+                Ok(())
+            }
+            Instruction::OR(reg_id) => {
+                self.acc |= reg!(self, reg_id, word);
+                Ok(())
+            }
+            Instruction::XOR(reg_id) => {
+                self.acc ^= reg!(self, reg_id, word);
+                Ok(())
+            }
+            Instruction::SHL(reg_id) => {
+                let shift_by = reg!(self, reg_id, word);
+                check_shift!(self, shift_by, word);
+                self.acc <<= reg!(self, reg_id, word);
+                Ok(())
+            }
+            Instruction::SHR(reg_id) => {
+                let shift_by = reg!(self, reg_id, word);
+                check_shift!(self, shift_by, word);
+                self.acc >>= reg!(self, reg_id, word);
+                Ok(())
+            }
+            Instruction::SHRS(reg_id) => {
+                let shift_by = reg!(self, reg_id, word);
+                check_shift!(self, shift_by, word);
+                self.acc = ((self.acc as i64) >> shift_by) as u64;
+                Ok(())
+            }
+            Instruction::ADD(reg_id) => {
+                self.acc = self.acc.wrapping_add(reg!(self, reg_id, word));
+                Ok(())
+            }
+            Instruction::SUB(reg_id) => {
+                self.acc = self.acc.wrapping_sub(reg!(self, reg_id, word));
+                Ok(())
+            }
+            Instruction::MUL(reg_id) => {
+                let rhs = reg!(self, reg_id, word) as u128;
+                let prod: u128 = (self.acc as u128) * rhs;
+                self.acc = prod as u64;
+                reg!(mut self, reg_id, word) = (prod >> 64) as u64;
+                Ok(())
+            }
+            Instruction::MULS(reg_id) => {
+                let lhs = (self.acc as i64) as i128;
+                let rhs = (reg!(self, reg_id, word) as i64) as i128;
+                let bits = (lhs * rhs) as u128;
+                self.acc = bits as u64;
+                reg!(mut self, reg_id, word) = (bits >> 64) as u64;
+                Ok(())
+            }
+            Instruction::DIV(reg_id) => {
+                let divisor = reg!(self, reg_id, word);
+                if divisor == 0 {
+                    self.acc = 0;
+                    reg!(mut self, reg_id, word) = 0;
+                } else {
+                    let dividend = self.acc;
+                    self.acc = dividend / divisor;
+                    reg!(mut self, reg_id, word) = dividend % divisor;
+                }
+                Ok(())
+            }
+            Instruction::DIVS(reg_id) => {
+                let divisor = reg!(self, reg_id, word) as i64;
+                if divisor == 0 {
+                    self.acc = 0;
+                    reg!(mut self, reg_id, word) = 0;
+                } else {
+                    let dividend = self.acc as i64;
+                    self.acc = dividend.wrapping_div(divisor) as u64;
+                    reg!(mut self, reg_id, word) = dividend.wrapping_rem(divisor) as u64;
+                }
+                Ok(())
+            }
+
+            // Zero-Operand
             Instruction::ZERO => {
                 self.acc = 0;
+                Ok(())
+            }
+            Instruction::NOT => {
+                self.acc = !self.acc;
                 Ok(())
             }
             Instruction::JTA => {
@@ -125,6 +237,8 @@ impl<'a> Cpu<'a> {
                 self.halted = true;
                 Ok(())
             }
+
+            // Unimplemented catch-all
             _ => Err(Trap::UnimplementedFeature(format!(
                 "Instruction: {:?}, PC: {:#018x}, Word: {:#010x}",
                 instruction,
@@ -159,15 +273,15 @@ impl<'a> fmt::Display for Cpu<'a> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         writeln!(
             f,
-            "CPU State | PC: {:#010x} ({}) | SP: {:#010x} ({}) | ACC: {} ({:#x}) | Halted: {}",
-            self.pc, self.pc, self.sp, self.sp, self.acc, self.acc, self.halted
+            "CPU State | PC: {:#010x} ({}) | SP: {:#010x} ({}) | ACC: {:#018x} | Halted: {}",
+            self.pc, self.pc, self.sp, self.sp, self.acc, self.halted
         )?;
 
         for (i, chunk) in self.registers.chunks(4).enumerate() {
             write!(f, " ")?;
             for (j, val) in chunk.iter().enumerate() {
                 let reg_idx = i * 4 + j;
-                write!(f, "R{reg_idx:<2}: {val:<10}")?;
+                write!(f, "R{reg_idx:<2}: {val:#018x}")?;
                 if j + 1 < chunk.len() {
                     write!(f, " | ")?;
                 }

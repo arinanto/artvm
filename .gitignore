@@ -95,3 +95,4 @@ $RECYCLE.BIN/
 
 # Custom ignore rules
 !Cargo.lock
+*.bin

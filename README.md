@@ -9,19 +9,24 @@ assembler's opcode table in `asm/artisa.inc`. Working and teaching conventions l
 
 ## Status
 
-**It runs real programs end to end.** The default image is Collatz(27) plus a sampler of
-every instruction class; it assembles, loads, executes 1971 instructions, halts, and dumps
-the machine state.
+**It runs real programs end to end, memory included.** The default image is Collatz(27) plus
+a sampler of every instruction class; it assembles, loads, executes 1971 instructions,
+halts, and dumps the machine state. Two further examples cover what the VM gained next:
+`romdata.asm` reads 32-bit blobs out of ROM and round-trips a value through RAM, and
+`matmul.asm` loads two 3x3 matrices from a 64-bit ROM blob and multiplies them with
+self-modifying code staged into RAM.
 
-- `Cpu`: `ACC` + `r0`–`r31` (both stored as `u64`), `PC`, `SP` (unused), halted flag.
-  `fetch` is bounds-checked, little-endian, and advances `PC` by 4 before decode.
-- `decode` + `encode` cover all 39 assigned opcodes and are inverse operations. An
-  unassigned opcode is a `Trap::IllegalInstruction` carrying `pc` and `word` — no panic.
-- `step` implements 28 of those 39. The 11 memory opcodes (`0x30`–`0x3A`) decode but hit
-  the catch-all `Trap::UnimplementedFeature`, so every program today is register-only.
+- `Cpu`: `ACC` + `r0`–`r31` (all `u64`), `PC`, `SP`, `LR`, halted flag. `fetch` is
+  bounds-checked, little-endian, and advances `PC` by 4 before decode. `SP` and `LR` are
+  never written by any instruction — see the pending decision below.
+- `decode` covers all 43 assigned opcodes and `step` implements all of them; the match has
+  no catch-all arm, so an unimplemented variant would not compile. An unassigned opcode is
+  a `Trap::IllegalInstruction` carrying `pc` and `word` — no panic. There is no `encode`:
+  going from instructions back to bytes is customasm's job.
 - `Memory` is a region-tagged 64-bit address space: 64 MiB read-only ROM at region `0x00`
   (the image is loaded at offset 0), RAM at `0x01` (256 MiB in `main`), MMIO at `0x02`
-  (not dispatched yet).
+  (not dispatched yet). ROM rejects stores with `BusFault`; `fetch` reads through the same
+  path as a load, so RAM is executable and the PC may point into it.
 - `main` loads the image, unpauses, runs with a 64 Ki-step budget, then prints `Cpu`.
 
 ### Current output
@@ -30,7 +35,7 @@ the machine state.
 
 ```
 Starting ArtVM on <repo>/asm/examples/collatz.bin (352 bytes)...
-CPU State | PC: 0x00000160 (352) | SP: 0x00000000 (0) | ACC: 0xffffffffffffffff | Halted: true
+CPU State | PC: 0x00000160 (352) | SP: 0x0100000010000000 | ACC: 0xffffffffffffffff | Halted: true
  R0 : 0x0000000000000001 | R1 : 0x000000000000006f | R2 : 0x0000000000002410 | R3 : 0x0000000000000001
  R4 : 0x0000000000000000 | R5 : 0x0000000000007777 | R6 : 0x0000000000000000 | R7 : 0x0000000000000000
  R8 : 0x0000000000000000 | R9 : 0x0000000000000000 | R10: 0x0000000000000015 | R11: 0x0000000000000000
@@ -41,20 +46,23 @@ CPU State | PC: 0x00000160 (352) | SP: 0x00000000 (0) | ACC: 0xffffffffffffffff 
  R28: 0x0000000000000000 | R29: 0x0000000000000000 | R30: 0xfffffffffffffffd | R31: 0xffffffffffffffff
 ```
 
-`PC` is one word past the `HLT` because fetch advances before execute. The dump is hex, so
-negative values wear their two's complement. The comment block at the top of
-`asm/examples/collatz.asm` decodes every number here.
+`PC` is one word past the `HLT` because fetch advances before execute. `SP` is the top of
+the 256 MiB RAM window, set at init and never written. The dump is hex, so negative values
+wear their two's complement. The comment block at the top of `asm/examples/collatz.asm`
+decodes every number here.
 
 ## Layout
 
 ```
-src/instruction.rs   ISA spec (module docs), Instruction enum, decode, encode
+src/instruction.rs   ISA spec (module docs), Instruction enum, decode
 src/cpu.rs           Machine state, fetch, step, run, Display dump
 src/memory.rs        Region-tagged address space, ROM/RAM/MMIO, bounds checks
 src/error.rs         InstructionError and Trap
 src/main.rs          Entry point: load image, run, print state
 asm/artisa.inc       customasm rules — the assembler's copy of the opcode table
-asm/examples/        hello.asm (smoke test), collatz.asm (instruction sampler)
+asm/examples/        hello.asm (smoke test), collatz.asm (register instruction sampler),
+                     romdata.asm (ROM blobs, byte and word reads, RAM round-trip),
+                     matmul.asm (blob-loaded matrices, RAM-staged self-modifying code)
 ```
 
 ## Build
@@ -71,6 +79,9 @@ The default image path is anchored to `CARGO_MANIFEST_DIR`, so `cargo run` works
 directory. `*.bin` is gitignored — assemble before the first run, or `main` exits 1 with
 the command you need.
 
+Every example's header states the exact machine state `cargo run` should print, register by
+register. That comparison is the only test the project has today.
+
 ## ISA at a glance
 
 32-bit instructions, 8-bit opcode. 32 registers (`r0`–`r31`) plus a single accumulator
@@ -83,9 +94,9 @@ are 64-bit and region-tagged (bits 63..56 select ROM, RAM or MMIO).
 | Jumps        | `0x20`–`0x24`          | 8-bit opcode, 24-bit signed **word** offset        |
 | Memory       | `0x30`–`0x3A`          | 8-bit opcode, 5-bit register, 19 bits unused       |
 | Register     | `0x50`–`0x5D`          | 8-bit opcode, 5-bit `Rs1`, 19 bits unused          |
-| Zero-operand | `0xF0`–`0xF2`, `0xFF`  | 8-bit opcode, 24 bits unused                       |
+| Zero-operand | `0xF0`–`0xF6`, `0xFF`  | 8-bit opcode, 24 bits unused                       |
 
-39 assigned, 217 free. `0x00` is deliberately unassigned and traps.
+43 assigned, 213 free. `0x00` is deliberately unassigned and traps.
 
 Semantics that are decided now, and easy to get wrong:
 
@@ -96,7 +107,9 @@ Semantics that are decided now, and easy to get wrong:
   wider must be assembled from shifts and ORs (`collatz.asm` builds `0xDEADBEEF` this way).
 - **Relative jumps count words, relative to the jump itself** — `pc - 4` after fetch, not
   the following instruction. `artisa.inc` computes the same base, so no bias appears in
-  the source. `JTA` is the exception: it takes an absolute byte address from `ACC`.
+  the source. `JTA` is the exception: it takes an absolute byte address from `ACC`. `JRA`
+  keeps the unit and the base but takes the offset from `ACC`, so it can be computed at
+  runtime; being relative, it cannot leave a memory region — only `JTA` can.
 - **Arithmetic wraps.** `ADD`/`SUB`/`MUL` and their immediate forms use wrapping ops; there
   is no flags register and no overflow trap.
 - **Division by zero yields 0**, AArch64 style, rather than trapping. `DIV`/`DIVS` leave the
@@ -105,25 +118,71 @@ Semantics that are decided now, and easy to get wrong:
 - **`SHR` is logical, `SHRS` is arithmetic, `SHL` is logical.** A shift count above 63 is
   `Trap::IllegalOperand`; counts are `u64`, so negative is unrepresentable.
 - **`JTA` is unvalidated** at jump time; a misaligned or out-of-range target is caught by
-  the next `fetch`, one instruction later.
+  the next `fetch`, one instruction later. `JRA` validates its arithmetic (`checked_mul`,
+  `checked_add_signed`) but not the target's shape: an `ACC` that lands mid-word is caught
+  by the next `fetch` too.
+- **`LPC` reads the PC and nothing else does.** It yields the address of the `LPC`
+  instruction itself (`pc - 4`), the base `JRA` and the assembler use. `LSP` yields `SP`,
+  the top of RAM as set at init; `LLR` yields `LR`. Neither of those two is ever written
+  by an instruction, so `LLR` reads 0 and a software stack has to live in a general
+  register — see the pending decision below.
+- **RAM is executable.** `fetch` uses the same region-tagged read as a load, so the PC may
+  point into region `0x01`. ROM stores trap, which keeps a program's own image immutable;
+  RAM has no such protection, which is what makes self-modifying code possible at all.
 
 ## Open work
 
 ### Implementation
 
-- [ ] Implement the 11 memory opcodes in `step` (`RMB`–`SMD`). They decode, encode and
-      assemble already; they just trap `UnimplementedFeature`. Until then no program can
-      touch RAM, which also blocks I/O and anything that needs data larger than 32 registers.
-- [ ] Pick an alignment policy for `RM*`/`SM*`. `Trap::MisalignedAccess` and
+- [ ] Pick an alignment policy for `RM*`/`WM*`. `Trap::MisalignedAccess` and
       `Trap::InvalidAccessWidth` exist but are never constructed, and a word read at an odd
-      offset currently just succeeds.
+      offset currently just succeeds. `fetch` is equally unaligned-tolerant, so a jump to a
+      non-word address decodes half of two instructions instead of trapping.
 - [ ] Dispatch MMIO: region `0x02` returns `UnimplementedFeature` instead of forwarding to
       `Memory.mmio`, which is never populated. `MmioDevice` is a trait with no implementors.
-- [ ] Validate `JTA` targets at jump time rather than on the next fetch.
+- [ ] Validate `JTA`/`JRA` targets at jump time rather than on the next fetch.
 - [ ] Tests. `cargo test` runs zero, partly because the crate is binary-only — integration
-      tests need `src/lib.rs` plus a thin `main.rs`. A `decode(encode(x)) == x` round-trip
-      over all 39 opcodes is the cheap one, and it is what the four-times-duplicated opcode
-      table needs (variant comments, `decode`, `encode`, `asm/artisa.inc`).
+      tests need `src/lib.rs` plus a thin `main.rs`. Without an `encode` the cheap check is
+      no longer a round trip: it is a table of `word -> Instruction` cases over all 43
+      opcodes, plus the example dumps as golden values.
+
+### Pending decision: the link register (`lr`)
+
+`lr` exists in `Cpu`, `LLR` copies it into `ACC`, and **nothing writes it**, so `LLR`
+always reads 0. The return half of a call/return convention already works — `LLR; JTA`
+lands on whatever address LR holds — but the write half does not exist. `sp` is in the same
+state: initialised to the top of RAM, never moved. So the ISA carries the dead hardware for
+both stock answers to "where does a return address live" (a register, as in ARM `x30` /
+RISC-V `ra`; a stack, as in x86's `call`) without committing to either.
+
+The real question is not "when do I set LR" but "where does the return address live, and
+what happens to it when a routine calls something else". Options, cheapest first:
+
+1. **Manual links, then delete `lr` and `LLR`.** `LPC` makes it writable by hand:
+   `LPC; ADDI #8; STA rRA` is a link and `LDA rRA; JTA` is the return. No new opcode,
+   nesting is explicit because the programmer picks the slot, and this is precisely what
+   `matmul.asm` already does with `r22`. Costs 3 instructions per call site and one
+   register per nesting level.
+2. **Add a linking jump.** One opcode that puts the address of the next instruction into
+   LR and then jumps; the call becomes 1 instruction and the return stays 2. Requires a
+   shape decision: relative like `JRA` (cheap, cannot leave a region) or absolute like
+   `JTA` (required to call from RAM back into ROM), or both.
+3. **Leave it.** `LLR` keeps returning 0 and every reader has to work out why.
+
+Questions to settle before either:
+
+- Can `STA` write `lr`, i.e. is it addressable like a register, or is a linking jump the
+  only way in? Today neither: `reg!` only reaches `r0`–`r31`.
+- Does a link overwrite `lr` unconditionally? If it does, a routine that itself calls
+  something must save the incoming value first, and nothing can detect the clobber — no
+  frame, no stack, and `sp` never moves.
+- Is recursion in scope? One register holds one return address, so recursion needs a
+  software stack, which needs a writable stack pointer (or a GPR standing in for one).
+
+Cost check from the code that exists: `matmul.asm` has one call site, where a link saves
+nothing (2 + 2 instructions today, 1 + 2 after) and frees a register. It starts to pay
+when call sites multiply — dispatch tables, interpreters, staged routines calling each
+other.
 
 ### ISA decisions still open
 
@@ -136,21 +195,22 @@ Semantics that are decided now, and easy to get wrong:
       `pc - 4`. Both work post-fetch; pick one and be consistent.
 - [ ] `MUL`/`MULS` clobber `Rs1` with the high half and `DIV`/`DIVS` with the remainder,
       while `DIVI` discards it. That was an opcode-budget compromise made when the space
-      looked tight; with 217 opcodes free, `MOD`/`MULH` cost nothing and would make the
+      looked tight; with 213 opcodes free, `MOD`/`MULH` cost nothing and would make the
       operand non-destructive.
 - [ ] `run(max_cycle)` checks `cycle > max_cycle` *before* stepping, so it executes
       `max_cycle + 1` instructions, and the counter resets on every call — two `run` calls
       get two full budgets.
-- [ ] No call stack: `sp` is unused and there is no `CALL`/`RET`. Drop `sp` or justify it.
 - [ ] Write down the block reservations and what the free ranges are held for
       (`ANDI`/`ORI`/`XORI` near `0x06`, the rest of `0x25`–`0x2F`, `0x3B`–`0x4F`,
-      `0x5E`–`0xEF`, `0xF3`–`0xFE`), so future additions have a rule.
+      `0x5E`–`0xEF`, `0xF7`–`0xFE`), so future additions have a rule.
 
 ### Housekeeping
 
-- [ ] 19 dead-code warnings are expected scaffolding — unused `MmioDevice` trait, unused
-      `read_byte`/`read_half`/`read_double`/`write`, unconstructed `Trap` variants and
-      `VmError::DeviceError`.
+- [ ] 17 dead-code warnings are expected scaffolding, now that the memory opcodes use
+      `read_byte`/`read_half`/`read_word`/`read_double`/`write`: what is left is the unused
+      `MmioDevice` trait and its `mmio` field, the `DEV_*` constants, unconstructed
+      `Trap::InvalidAccessWidth`/`MisalignedAccess` and `VmError::DeviceError`, and the
+      payload fields of `Trap`/`VmError`, which are only ever read by `Debug`.
 
 ## License
 

@@ -8,6 +8,27 @@
 //! Registers and memory values are 64-bit wide (i64/u64), memory is byte-addressable
 //! Instructions are 32-bit wide: 8-bit Opcode, 5-bit Rs1, 19-bit Unused/Sub-op (R-Type)
 //!                          or: 8-bit Opcode, 24-bit Immediate (I-Type)
+//!
+//! Machine state is ACC, r0..r31, PC, SP and LR, all u64. Two of those are not
+//! written by any instruction: SP is set once at init to the top of RAM, and LR
+//! is never written at all, so `LLR` always reads 0. README.md carries the
+//! pending link-register decision; until it lands, nothing should depend on LR.
+//!
+//! Control flow has three shapes and they do not share units or bases:
+//!   * JEZ..JMP: 24-bit signed WORD offset, relative to the jump itself.
+//!   * JTA: absolute BYTE address taken from ACC.
+//!   * JRA: WORD offset taken from ACC, relative to the jump itself.
+//! Only JTA can leave a memory region, being the only absolute one.
+//!
+//! Executable memory is not a special case: fetch reads through the same
+//! region-tagged path as any load, so PC may point into RAM. ROM (region 0x00)
+//! rejects stores, so a program's own image is immutable; RAM does not, which
+//! is the only reason self-modifying code is possible.
+//!
+//! Three zero-operand instructions read a machine register into ACC: LPC gives
+//! the address of the LPC instruction itself (`pc - 4` after fetch, the base JRA
+//! and the assembler both use), LSP gives the initial stack pointer, LLR the
+//! link register. LPC is what makes position-independent code possible.
 use crate::error::InstructionError;
 
 // Using a type alias makes the code self-documenting.
@@ -67,13 +88,16 @@ pub enum Instruction {
     DIVS(RegId), // [0x5D] Signed divide (quotient -> ACC, rem -> Rs1)
 
     // --- Zero-Operand ---
+    // No operand fields. JTA/JRA are the two computed jumps, LPC/LSP/LLR the
+    // three machine-register reads; the module docs cover their units and why
+    // SP/LR are read-only in practice.
     ZERO, // [0xF0] Zero out ACC (ACC = 0)
     NOT,  // [0xF1] Bitwise ACC NOT
-    JTA,  // [0xF2] Jump to absolute address on ACC
-    JRA,  // [0xF3] Jump relative word on ACC
-    LPC,  // [0xF4] Load program counter to ACC
-    LSP,  // [0xF5] Load stack pointer to ACC
-    LLR,  // [0xF6] Load link register to ACC
+    JTA,  // [0xF2] Jump to the absolute byte address in ACC
+    JRA,  // [0xF3] Jump by ACC words, relative to this JRA itself
+    LPC,  // [0xF4] ACC = address of this LPC instruction (pc - 4)
+    LSP,  // [0xF5] ACC = SP (top of RAM at init, never written)
+    LLR,  // [0xF6] ACC = LR (never written, so this yields 0)
     HLT,  // [0xFF] Halt
 }
 

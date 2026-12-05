@@ -55,6 +55,10 @@
     ; itself, which is also the base the VM uses (`pc - 4` after fetch), so
     ; the offset needs no extra bias. The assertion is documentation as much
     ; as a check: a target further than +-8 MiB cannot fit in 24 bits.
+    ;
+    ; JRA, in the zero-operand group, is this same computation with the offset
+    ; taken from ACC instead of from the instruction word: words, relative to
+    ; the jump itself, but computed at runtime.
     JEZ {target: u32} => {
         offset = (target - $) / 4
         $assert(offset >= -0x800000 && offset <= 0x7FFFFF)
@@ -85,7 +89,7 @@
     ; Rs1 holds the address, not the data: put the address in a register first
     ; (`LDI #label` / `STA rN`) and pass that register. Widths are byte (8),
     ; half (16), word (32) and double (64); the S suffix on a load reads
-    ; sign-extended, while the SM* stores write the low 8/16/32/64 bits of ACC.
+    ; sign-extended, while the WM* stores write the low 8/16/32/64 bits of ACC.
     ; Memory is byte-addressed and region-tagged (ROM at 0x00 is read-only, RAM
     ; at 0x01), so a store to a ROM address traps with BusFault instead of
     ; quietly doing nothing. Alignment is not enforced by the opcode: reading a
@@ -126,9 +130,22 @@
 
     ; --- Zero-Operand ---
     ; No operand fields: the word is the opcode alone, so the 19- or 24-bit
-    ; tail is zero. ZERO/NOT rewrite ACC in place; HLT stops the run loop;
-    ; JTA is the odd one out -- it jumps to the *byte* address in ACC, unlike
-    ; the JEZ..JMP family which takes word offsets relative to itself.
+    ; tail is zero. ZERO/NOT rewrite ACC in place; HLT stops the run loop.
+    ;
+    ; JTA and JRA are the two computed jumps, and they deliberately disagree:
+    ; JTA takes an absolute *byte* address from ACC, which makes it the only
+    ; jump that can leave a memory region; JRA takes a *word* offset from ACC
+    ; relative to the JRA instruction itself -- the same unit and base as the
+    ; JEZ..JMP family. Neither checks the target: a misaligned or out-of-range
+    ; destination is caught by the next fetch, one instruction later.
+    ;
+    ; LPC/LSP/LLR copy a machine register into ACC. LPC yields the address of
+    ; the LPC instruction itself (`pc - 4` after fetch), the base JRA and the
+    ; assembler both use -- it is the only way to read the PC, and so the only
+    ; way to write position-independent code. LSP yields SP, which is set once
+    ; at init to the top of RAM and never written. LLR yields LR, which nothing
+    ; writes either: it reads 0 until a linking instruction exists. See the
+    ; link-register note in README.md before relying on LLR.
     ZERO => $le(0xF0`8 @ 0`24)
     NOT  => $le(0xF1`8 @ 0`24)
     JTA  => $le(0xF2`8 @ 0`24)

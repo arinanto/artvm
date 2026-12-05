@@ -29,7 +29,7 @@
 //! the address of the LPC instruction itself (`pc - 4` after fetch, the base JRA
 //! and the assembler both use), LSP gives the initial stack pointer, LLR the
 //! link register. LPC is what makes position-independent code possible.
-use crate::error::InstructionError;
+use crate::error::Trap;
 
 // Using a type alias makes the code self-documenting.
 // A register index only needs to be 0-31, which fits perfectly in a u8.
@@ -118,7 +118,7 @@ impl Instruction {
     }
 
     /// Decodes a raw 32-bit word from memory into an Instruction.
-    pub fn decode(word: u32) -> Result<Self, InstructionError> {
+    pub fn decode(word: u32) -> Result<Self, Trap> {
         // Extract the 8-bit opcode (bits 31..24)
         let opcode = (word >> 24) as u8;
 
@@ -177,7 +177,7 @@ impl Instruction {
             0xFF => Ok(Self::HLT),
 
             // Fallback for unimplemented or invalid opcodes
-            _ => Err(InstructionError::DecodeError { word }),
+            _ => Err(Trap::IllegalInstruction),
         }
     }
 }

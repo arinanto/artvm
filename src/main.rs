@@ -7,16 +7,16 @@ mod instruction;
 mod memory;
 
 use std::path::PathBuf;
+use std::process::ExitCode;
 
 use crate::cpu::Cpu;
-use crate::error::VmError;
 use crate::memory::Memory;
 
 // Assembled by `customasm` from asm/examples/collatz.asm. The expected
 // register dump is documented at the top of that file.
 const DEFAULT_ROM: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/asm/examples/collatz.bin");
 
-fn main() {
+fn main() -> ExitCode {
     let rom_path = std::env::args_os()
         .nth(1)
         .map(PathBuf::from)
@@ -43,7 +43,16 @@ fn main() {
     // (measured by bisecting this budget), so the old 1024 could never have
     // finished it. At ~13 ns per step that is ~27 us of work.
     cpu.unpause();
-    cpu.run(64 * 1024).map_err(VmError::Trap).unwrap();
 
-    println!("{cpu}");
+    match cpu.run(64 * 1024) {
+        Ok(()) => {
+            println!("{cpu}\n");
+            ExitCode::SUCCESS
+        }
+        Err(mve) => {
+            println!("{cpu}");
+            eprintln!("VM Error: {mve:?}");
+            ExitCode::FAILURE
+        }
+    }
 }

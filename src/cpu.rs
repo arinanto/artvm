@@ -5,27 +5,18 @@ macro_rules! reg {
     ($vm:expr, $reg_id:expr, $word:expr) => {
         *$vm.registers
             .get($reg_id as usize)
-            .ok_or(Trap::IllegalOperand {
-                pc: $vm.pc - 4,
-                word: $word,
-            })?
+            .ok_or(Trap::IllegalOperand)?
     };
     (mut $vm:expr, $reg_id:expr, $word:expr) => {
         *$vm.registers
             .get_mut($reg_id as usize)
-            .ok_or(Trap::IllegalOperand {
-                pc: $vm.pc - 4,
-                word: $word,
-            })?
+            .ok_or(Trap::IllegalOperand)?
     };
 }
 macro_rules! check_shift {
     ($vm:expr, $shift:expr, $word:expr) => {
         if $shift > 63 {
-            return Err(Trap::IllegalOperand {
-                pc: $vm.pc.saturating_sub(4),
-                word: $word,
-            });
+            return Err(Trap::IllegalOperand);
         }
     };
 }
@@ -34,22 +25,27 @@ macro_rules! read_mem {
         let addr = reg!($vm, $reg_id, $word);
         let data = $vm.memory.$read_fn(addr)?;
         $vm.acc = $extend(data);
-        Ok(())
+        Ok(NextStep::Continue)
     }};
 }
 macro_rules! write_mem {
     ($vm:expr, $word:expr, $reg_id:expr, $write_fn:ident, $ty:ty) => {{
         let addr = reg!($vm, $reg_id, $word);
         $vm.memory.$write_fn(addr, $vm.acc as $ty)?;
-        Ok(())
+        Ok(NextStep::Continue)
     }};
 }
 
 use std::fmt;
 
-use crate::error::Trap;
+use crate::error::{Trap, VmError};
 use crate::instruction::Instruction;
 use crate::memory::Memory;
+
+enum NextStep {
+    Continue,
+    Jump(u64),
+}
 
 // Everything is plain unsigned on the CPU, only instructions have signess.
 pub struct Cpu<'a> {
@@ -59,6 +55,7 @@ pub struct Cpu<'a> {
     pc: u64,                // Program Counter (instruction pointer)
     sp: u64,                // Stack Pointer (not used for now)
     lr: u64,                // Link Register (not used for now)
+    it: u64,                // Interval timer (set by the VM for now)
     halted: bool,           // Flag to stop the execution loop
 }
 
@@ -72,6 +69,7 @@ impl<'a> Cpu<'a> {
             pc: 0,  // Program Counter (instruction pointer)
             sp: top_of_ram, // Stack Pointer init to top of RAM (not used for now)
             lr: 0,  // Link Register (not used for now)
+            it: 0, // decrement to zero for every cycle (can't be set for now by bytecode because no execution level)
             halted: true, // Flag to stop the execution loop
         }
     }
@@ -80,60 +78,50 @@ impl<'a> Cpu<'a> {
         self.acc as i64
     }
 
-    fn jump_relative_if(&mut self, condition: bool, imm: i32) -> Result<(), Trap> {
+    fn jump_relative_if(&mut self, condition: bool, imm: i32) -> Result<NextStep, Trap> {
         if !condition {
-            return Ok(());
+            return Ok(NextStep::Continue);
         }
 
-        let cur_pc = self.pc.checked_sub(4).unwrap(); // Negative 4 because PC is advanced by fetch stage let error here because unlikely to happen since fetch already advances
         let jmp_byte = (imm as i64) * 4; // Jump one word at a time (imm is word not bytes)
 
-        self.pc = cur_pc
+        let target = self
+            .pc
             .checked_add_signed(jmp_byte)
-            .ok_or(Trap::JumpRelativeToBeyondAddress {
-                pc: cur_pc,
-                jump: jmp_byte,
-            })?;
+            .ok_or(Trap::JumpRelativeToBeyondAddress)?;
 
-        Ok(())
+        Ok(NextStep::Jump(target))
     }
 
-    fn fetch(&mut self) -> Result<u32, Trap> {
-        let bytes = self.memory.read_word(self.pc)?;
-        self.pc += 4;
-
-        Ok(bytes)
-    }
-
-    fn step(&mut self) -> Result<(), Trap> {
+    fn step(&mut self) -> Result<NextStep, Trap> {
         if self.halted {
-            return Ok(());
+            debug_assert!(!self.halted);
         }
 
-        let word = self.fetch()?;
-        let instruction = Instruction::decode(word).map_err(|err| Trap::IllegalInstruction {
-            pc: self.pc - 4,
-            word,
-            err,
-        })?;
+        if self.it <= 0 {
+            return Err(Trap::MaxAllowedCycleExceeded);
+        }
+
+        let word = self.memory.read_word(self.pc)?;
+        let instruction = Instruction::decode(word).map_err(|_| Trap::IllegalInstruction)?;
 
         match instruction {
             // I-Type
             Instruction::LDI(imm) => {
                 self.acc = imm as u64;
-                Ok(())
+                Ok(NextStep::Continue)
             }
             Instruction::ADDI(imm) => {
                 self.acc = self.acc.wrapping_add(imm as u64);
-                Ok(())
+                Ok(NextStep::Continue)
             }
             Instruction::SUBI(imm) => {
                 self.acc = self.acc.wrapping_sub(imm as u64);
-                Ok(())
+                Ok(NextStep::Continue)
             }
             Instruction::MULI(imm) => {
                 self.acc = self.acc.wrapping_mul(imm as u64);
-                Ok(())
+                Ok(NextStep::Continue)
             }
             Instruction::DIVI(imm) => {
                 if imm == 0 {
@@ -141,7 +129,7 @@ impl<'a> Cpu<'a> {
                 } else {
                     self.acc = self.acc_i64().wrapping_div(imm as i64) as u64;
                 }
-                Ok(())
+                Ok(NextStep::Continue)
             }
 
             // Jump
@@ -174,56 +162,56 @@ impl<'a> Cpu<'a> {
             // R-Type
             Instruction::LDA(reg_id) => {
                 self.acc = reg!(self, reg_id, word);
-                Ok(())
+                Ok(NextStep::Continue)
             }
             Instruction::STA(reg_id) => {
                 reg!(mut self, reg_id, word) = self.acc;
-                Ok(())
+                Ok(NextStep::Continue)
             }
             Instruction::AND(reg_id) => {
                 self.acc &= reg!(self, reg_id, word);
-                Ok(())
+                Ok(NextStep::Continue)
             }
             Instruction::OR(reg_id) => {
                 self.acc |= reg!(self, reg_id, word);
-                Ok(())
+                Ok(NextStep::Continue)
             }
             Instruction::XOR(reg_id) => {
                 self.acc ^= reg!(self, reg_id, word);
-                Ok(())
+                Ok(NextStep::Continue)
             }
             Instruction::SHL(reg_id) => {
                 let shift_by = reg!(self, reg_id, word);
                 check_shift!(self, shift_by, word);
                 self.acc <<= reg!(self, reg_id, word);
-                Ok(())
+                Ok(NextStep::Continue)
             }
             Instruction::SHR(reg_id) => {
                 let shift_by = reg!(self, reg_id, word);
                 check_shift!(self, shift_by, word);
                 self.acc >>= reg!(self, reg_id, word);
-                Ok(())
+                Ok(NextStep::Continue)
             }
             Instruction::SHRS(reg_id) => {
                 let shift_by = reg!(self, reg_id, word);
                 check_shift!(self, shift_by, word);
                 self.acc = ((self.acc as i64) >> shift_by) as u64;
-                Ok(())
+                Ok(NextStep::Continue)
             }
             Instruction::ADD(reg_id) => {
                 self.acc = self.acc.wrapping_add(reg!(self, reg_id, word));
-                Ok(())
+                Ok(NextStep::Continue)
             }
             Instruction::SUB(reg_id) => {
                 self.acc = self.acc.wrapping_sub(reg!(self, reg_id, word));
-                Ok(())
+                Ok(NextStep::Continue)
             }
             Instruction::MUL(reg_id) => {
                 let rhs = reg!(self, reg_id, word) as u128;
                 let prod: u128 = (self.acc as u128) * rhs;
                 self.acc = prod as u64;
                 reg!(mut self, reg_id, word) = (prod >> 64) as u64;
-                Ok(())
+                Ok(NextStep::Continue)
             }
             Instruction::MULS(reg_id) => {
                 let lhs = (self.acc as i64) as i128;
@@ -231,7 +219,7 @@ impl<'a> Cpu<'a> {
                 let bits = (lhs * rhs) as u128;
                 self.acc = bits as u64;
                 reg!(mut self, reg_id, word) = (bits >> 64) as u64;
-                Ok(())
+                Ok(NextStep::Continue)
             }
             Instruction::DIV(reg_id) => {
                 let divisor = reg!(self, reg_id, word);
@@ -243,7 +231,7 @@ impl<'a> Cpu<'a> {
                     self.acc = dividend / divisor;
                     reg!(mut self, reg_id, word) = dividend % divisor;
                 }
-                Ok(())
+                Ok(NextStep::Continue)
             }
             Instruction::DIVS(reg_id) => {
                 let divisor = reg!(self, reg_id, word) as i64;
@@ -255,55 +243,47 @@ impl<'a> Cpu<'a> {
                     self.acc = dividend.wrapping_div(divisor) as u64;
                     reg!(mut self, reg_id, word) = dividend.wrapping_rem(divisor) as u64;
                 }
-                Ok(())
+                Ok(NextStep::Continue)
             }
 
             // Zero-Operand
             Instruction::ZERO => {
                 self.acc = 0;
-                Ok(())
+                Ok(NextStep::Continue)
             }
             Instruction::NOT => {
                 self.acc = !self.acc;
-                Ok(())
+                Ok(NextStep::Continue)
             }
-            Instruction::JTA => {
-                self.pc = self.acc;
-                Ok(())
-            }
+            Instruction::JTA => Ok(NextStep::Jump(self.acc)),
             Instruction::JRA => {
-                let cur_pc = self.pc.checked_sub(4).unwrap(); // Negative 4 because PC is advanced by fetch stage let error here because unlikely to happen since fetch already advances
-                let jmp_byte =
-                    self.acc_i64()
-                        .checked_mul(4)
-                        .ok_or(Trap::JumpRelativeToBeyondAddress {
-                            pc: cur_pc,
-                            jump: self.acc_i64(),
-                        })?; // Jump one word at a time (acc is word not bytes)
+                let jmp_byte = self
+                    .acc_i64()
+                    .checked_mul(4)
+                    .ok_or(Trap::JumpRelativeToBeyondAddress)?; // Jump one word at a time (acc is word not bytes)
 
-                self.pc = cur_pc.checked_add_signed(jmp_byte).ok_or(
-                    Trap::JumpRelativeToBeyondAddress {
-                        pc: cur_pc,
-                        jump: jmp_byte,
-                    },
-                )?;
-                Ok(())
+                let target = self
+                    .pc
+                    .checked_add_signed(jmp_byte)
+                    .ok_or(Trap::JumpRelativeToBeyondAddress)?;
+
+                Ok(NextStep::Jump(target))
             }
             Instruction::LPC => {
-                self.acc = self.pc.checked_sub(4).unwrap();
-                Ok(())
+                self.acc = self.pc;
+                Ok(NextStep::Continue)
             }
             Instruction::LSP => {
                 self.acc = self.sp;
-                Ok(())
+                Ok(NextStep::Continue)
             }
             Instruction::LLR => {
                 self.acc = self.lr;
-                Ok(())
+                Ok(NextStep::Continue)
             }
             Instruction::HLT => {
                 self.halted = true;
-                Ok(())
+                Ok(NextStep::Continue)
             }
         }
     }
@@ -312,17 +292,35 @@ impl<'a> Cpu<'a> {
         self.halted = false;
     }
 
-    pub fn run(&mut self, max_cycle: u32) -> Result<(), Trap> {
-        let mut cycle = 0;
+    pub fn run(&mut self, max_cycle: u32) -> Result<(), VmError> {
+        self.it = max_cycle as u64;
 
-        while !self.halted {
-            if cycle > max_cycle {
-                return Err(Trap::MaxAllowedCycleExceeded { max_cycle });
+        loop {
+            if self.halted {
+                // placeholder so that halt exits
+                // in the future the interrupt loop still run when halted
+                break;
             }
 
-            self.step()?;
+            if !self.halted {
+                match self.step() {
+                    Ok(next) => match next {
+                        NextStep::Continue => {
+                            self.pc += 4;
+                        }
+                        NextStep::Jump(addr) => {
+                            self.pc = addr;
+                        }
+                    },
+                    Err(trap) => match trap {
+                        // For now throw every traps here as unrecoverable
+                        // In the future, some traps will be given to proper handler
+                        _ => return Err(VmError::UnrecoverableExecutionError(trap)),
+                    },
+                }
 
-            cycle += 1;
+                self.it -= 1; // decrement interval so program can't run forever
+            }
         }
 
         Ok(())

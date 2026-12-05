@@ -58,7 +58,6 @@ impl Memory {
     }
 
     fn read<const LEN_USIZE: usize>(&self, addr: u64) -> Result<&[u8; LEN_USIZE], Trap> {
-        let len_u64 = LEN_USIZE as u64;
         let offset_u64 = Self::offset(addr);
         let offset_usize = usize::try_from(offset_u64).map_err(|_| Trap::UnsupportedHost)?;
 
@@ -66,59 +65,39 @@ impl Memory {
             REGION_ROM => &self.rom,
             REGION_RAM => &self.ram,
             REGION_DEV => {
-                return Err(Trap::UnimplementedFeature(String::from(
-                    "mmio device dispatch",
-                )));
+                return Err(Trap::UnimplementedFeature);
             }
             _ => {
-                return Err(Trap::BusFault {
-                    addr,
-                    width: LEN_USIZE,
-                });
+                return Err(Trap::BusFault);
             }
         };
 
         let slice = region
             .get(offset_usize..)
             .and_then(<[u8]>::first_chunk::<LEN_USIZE>)
-            .ok_or(Trap::OutOfBoundAccess { addr, len: len_u64 })?;
+            .ok_or(Trap::OutOfBoundAccess)?;
 
         Ok(slice)
     }
 
     fn write(&mut self, addr: u64, data: &[u8]) -> Result<(), Trap> {
-        let len_u64 = u64::try_from(data.len()).map_err(|_| Trap::BusFault {
-            addr,
-            width: data.len(),
-        })?;
+        let len_u64 = u64::try_from(data.len()).map_err(|_| Trap::BusFault)?;
         let offset = Self::offset(addr);
-        let end = offset
-            .checked_add(len_u64)
-            .ok_or(Trap::OutOfBoundAccess { addr, len: len_u64 })?;
-        let end_usize =
-            usize::try_from(end).map_err(|_| Trap::OutOfBoundAccess { addr, len: len_u64 })?;
-        let off_usize =
-            usize::try_from(offset).map_err(|_| Trap::OutOfBoundAccess { addr, len: len_u64 })?;
+        let end = offset.checked_add(len_u64).ok_or(Trap::OutOfBoundAccess)?;
+        let end_usize = usize::try_from(end).map_err(|_| Trap::OutOfBoundAccess)?;
+        let off_usize = usize::try_from(offset).map_err(|_| Trap::OutOfBoundAccess)?;
 
         match Self::region(addr) {
-            REGION_ROM => Err(Trap::BusFault {
-                addr,
-                width: data.len(),
-            }),
+            REGION_ROM => Err(Trap::BusFault),
             REGION_RAM => {
                 if end_usize > self.ram.len() {
-                    return Err(Trap::OutOfBoundAccess { addr, len: len_u64 });
+                    return Err(Trap::OutOfBoundAccess);
                 }
                 self.ram[off_usize..end_usize].copy_from_slice(data);
                 Ok(())
             }
-            REGION_DEV => Err(Trap::UnimplementedFeature(String::from(
-                "mmio device dispatch",
-            ))),
-            _ => Err(Trap::BusFault {
-                addr,
-                width: data.len(),
-            }),
+            REGION_DEV => Err(Trap::UnimplementedFeature),
+            _ => Err(Trap::BusFault),
         }
     }
 

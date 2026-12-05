@@ -141,4 +141,20 @@ impl Memory {
     pub fn read_double(&self, addr: u64) -> Result<u64, Trap> {
         Ok(u64::from_le_bytes(*self.read(addr)?))
     }
+
+    pub fn write_byte(&mut self, addr: u64, data: u8) -> Result<(), Trap> {
+        self.write(addr, &data.to_le_bytes())
+    }
+
+    pub fn write_half(&mut self, addr: u64, data: u16) -> Result<(), Trap> {
+        self.write(addr, &data.to_le_bytes())
+    }
+
+    pub fn write_word(&mut self, addr: u64, data: u32) -> Result<(), Trap> {
+        self.write(addr, &data.to_le_bytes())
+    }
+
+    pub fn write_double(&mut self, addr: u64, data: u64) -> Result<(), Trap> {
+        self.write(addr, &data.to_le_bytes())
+    }
 }

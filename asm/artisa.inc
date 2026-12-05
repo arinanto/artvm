@@ -98,10 +98,10 @@
     RMW {rs1: reg}  => $le(0x34`8 @ rs1 @ 0`19)
     RMWS {rs1: reg} => $le(0x35`8 @ rs1 @ 0`19)
     RMD {rs1: reg}  => $le(0x36`8 @ rs1 @ 0`19)
-    SMB {rs1: reg}  => $le(0x37`8 @ rs1 @ 0`19)
-    SMH {rs1: reg}  => $le(0x38`8 @ rs1 @ 0`19)
-    SMW {rs1: reg}  => $le(0x39`8 @ rs1 @ 0`19)
-    SMD {rs1: reg}  => $le(0x3A`8 @ rs1 @ 0`19)
+    WMB {rs1: reg}  => $le(0x37`8 @ rs1 @ 0`19)
+    WMH {rs1: reg}  => $le(0x38`8 @ rs1 @ 0`19)
+    WMW {rs1: reg}  => $le(0x39`8 @ rs1 @ 0`19)
+    WMD {rs1: reg}  => $le(0x3A`8 @ rs1 @ 0`19)
 
     ; --- Register ALU & Transfer (R-Type: 8-bit Opcode, 5-bit Rs1, 19-bit 0) ---
     ; ACC is the implicit destination of every operation, with Rs1 as the
@@ -132,5 +132,9 @@
     ZERO => $le(0xF0`8 @ 0`24)
     NOT  => $le(0xF1`8 @ 0`24)
     JTA  => $le(0xF2`8 @ 0`24)
+    JRA  => $le(0xF3`8 @ 0`24)
+    LPC  => $le(0xF4`8 @ 0`24)
+    LSP  => $le(0xF5`8 @ 0`24)
+    LLR  => $le(0xF6`8 @ 0`24)
     HLT  => $le(0xFF`8 @ 0`24)
 }

@@ -29,6 +29,21 @@ macro_rules! check_shift {
         }
     };
 }
+macro_rules! read_mem {
+    ($vm:expr, $word:expr, $reg_id:expr, $read_fn:ident, $extend:expr) => {{
+        let addr = reg!($vm, $reg_id, $word);
+        let data = $vm.memory.$read_fn(addr)?;
+        $vm.acc = $extend(data);
+        Ok(())
+    }};
+}
+macro_rules! write_mem {
+    ($vm:expr, $word:expr, $reg_id:expr, $write_fn:ident, $ty:ty) => {{
+        let addr = reg!($vm, $reg_id, $word);
+        $vm.memory.$write_fn(addr, $vm.acc as $ty)?;
+        Ok(())
+    }};
+}
 
 use std::fmt;
 
@@ -136,6 +151,26 @@ impl<'a> Cpu<'a> {
             Instruction::JLZ(imm) => self.jump_relative_if(self.acc_i64() < 0, imm),
             Instruction::JMP(imm) => self.jump_relative_if(true, imm),
 
+            // Memory
+            Instruction::RMB(r) => read_mem!(self, word, r, read_byte, |d| d as u64),
+            Instruction::RMBS(r) => {
+                read_mem!(self, word, r, read_byte, |d| i64::from(d as i8) as u64)
+            }
+            Instruction::RMH(r) => read_mem!(self, word, r, read_half, |d| d as u64),
+            Instruction::RMHS(r) => {
+                read_mem!(self, word, r, read_half, |d| i64::from(d as i16) as u64)
+            }
+            Instruction::RMW(r) => read_mem!(self, word, r, read_word, |d| d as u64),
+            Instruction::RMWS(r) => {
+                read_mem!(self, word, r, read_word, |d| i64::from(d as i32) as u64)
+            }
+            Instruction::RMD(r) => read_mem!(self, word, r, read_double, |d| d),
+
+            Instruction::WMB(r) => write_mem!(self, word, r, write_byte, u8),
+            Instruction::WMH(r) => write_mem!(self, word, r, write_half, u16),
+            Instruction::WMW(r) => write_mem!(self, word, r, write_word, u32),
+            Instruction::WMD(r) => write_mem!(self, word, r, write_double, u64),
+
             // R-Type
             Instruction::LDA(reg_id) => {
                 self.acc = reg!(self, reg_id, word);
@@ -236,18 +271,40 @@ impl<'a> Cpu<'a> {
                 self.pc = self.acc;
                 Ok(())
             }
+            Instruction::JRA => {
+                let cur_pc = self.pc.checked_sub(4).unwrap(); // Negative 4 because PC is advanced by fetch stage let error here because unlikely to happen since fetch already advances
+                let jmp_byte =
+                    self.acc_i64()
+                        .checked_mul(4)
+                        .ok_or(Trap::JumpRelativeToBeyondAddress {
+                            pc: cur_pc,
+                            jump: self.acc_i64(),
+                        })?; // Jump one word at a time (acc is word not bytes)
+
+                self.pc = cur_pc.checked_add_signed(jmp_byte).ok_or(
+                    Trap::JumpRelativeToBeyondAddress {
+                        pc: cur_pc,
+                        jump: jmp_byte,
+                    },
+                )?;
+                Ok(())
+            }
+            Instruction::LPC => {
+                self.acc = self.pc.checked_sub(4).unwrap();
+                Ok(())
+            }
+            Instruction::LSP => {
+                self.acc = self.sp;
+                Ok(())
+            }
+            Instruction::LLR => {
+                self.acc = self.lr;
+                Ok(())
+            }
             Instruction::HLT => {
                 self.halted = true;
                 Ok(())
             }
-
-            // Unimplemented catch-all
-            _ => Err(Trap::UnimplementedFeature(format!(
-                "Instruction: {:?}, PC: {:#018x}, Word: {:#010x}",
-                instruction,
-                self.pc - 4,
-                word
-            ))),
         }
     }
 

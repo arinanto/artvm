@@ -45,10 +45,10 @@ pub enum Instruction {
     RMW(RegId),  // [0x34] Read memory word (32-bit) to ACC
     RMWS(RegId), // [0x35] Read memory word (32-bit) to ACC sign extended
     RMD(RegId),  // [0x36] Read memory double (64-bit) to ACC
-    SMB(RegId),  // [0x37] Store from ACC to memory byte (8-bit)
-    SMH(RegId),  // [0x38] Store from ACC to memory half (16-bit)
-    SMW(RegId),  // [0x39] Store from ACC to memory word (32-bit)
-    SMD(RegId),  // [0x3A] Store from ACC to memory double (64-bit)
+    WMB(RegId),  // [0x37] Store from ACC to memory byte (8-bit)
+    WMH(RegId),  // [0x38] Store from ACC to memory half (16-bit)
+    WMW(RegId),  // [0x39] Store from ACC to memory word (32-bit)
+    WMD(RegId),  // [0x3A] Store from ACC to memory double (64-bit)
 
     // --- R-Type (8-bit Opcode, 5-bit Rs1, 19-bit Unused/Sub-op) ---
     LDA(RegId),  // [0x50] Load ACC from Register
@@ -70,6 +70,10 @@ pub enum Instruction {
     ZERO, // [0xF0] Zero out ACC (ACC = 0)
     NOT,  // [0xF1] Bitwise ACC NOT
     JTA,  // [0xF2] Jump to absolute address on ACC
+    JRA,  // [0xF3] Jump relative word on ACC
+    LPC,  // [0xF4] Load program counter to ACC
+    LSP,  // [0xF5] Load stack pointer to ACC
+    LLR,  // [0xF6] Load link register to ACC
     HLT,  // [0xFF] Halt
 }
 
@@ -117,10 +121,10 @@ impl Instruction {
             0x34 => Ok(Self::RMW(Self::decode_r(word))),
             0x35 => Ok(Self::RMWS(Self::decode_r(word))),
             0x36 => Ok(Self::RMD(Self::decode_r(word))),
-            0x37 => Ok(Self::SMB(Self::decode_r(word))),
-            0x38 => Ok(Self::SMH(Self::decode_r(word))),
-            0x39 => Ok(Self::SMW(Self::decode_r(word))),
-            0x3A => Ok(Self::SMD(Self::decode_r(word))),
+            0x37 => Ok(Self::WMB(Self::decode_r(word))),
+            0x38 => Ok(Self::WMH(Self::decode_r(word))),
+            0x39 => Ok(Self::WMW(Self::decode_r(word))),
+            0x3A => Ok(Self::WMD(Self::decode_r(word))),
 
             // --- R-Type (8-bit opcode, 5-bit Rs1, 19-bit unused) ---
             0x50 => Ok(Self::LDA(Self::decode_r(word))),
@@ -142,72 +146,14 @@ impl Instruction {
             0xF0 => Ok(Self::ZERO),
             0xF1 => Ok(Self::NOT),
             0xF2 => Ok(Self::JTA),
+            0xF3 => Ok(Self::JRA),
+            0xF4 => Ok(Self::LPC),
+            0xF5 => Ok(Self::LSP),
+            0xF6 => Ok(Self::LLR),
             0xFF => Ok(Self::HLT),
 
             // Fallback for unimplemented or invalid opcodes
             _ => Err(InstructionError::DecodeError { word }),
         }
-    }
-
-    fn encode_i(opcode: u8, imm: Imm24) -> u32 {
-        ((opcode as u32) << 24) | ((imm as u32) & 0x00FF_FFFF)
-    }
-
-    fn encode_r(opcode: u8, rs1: RegId) -> u32 {
-        ((opcode as u32) << 24) | (((rs1 as u32) & 0x1F) << 19)
-    }
-
-    pub fn encode(&self) -> [u8; 4] {
-        let word = match *self {
-            // I-Type
-            Self::LDI(imm) => Self::encode_i(0x01, imm),
-            Self::ADDI(imm) => Self::encode_i(0x02, imm),
-            Self::SUBI(imm) => Self::encode_i(0x03, imm),
-            Self::MULI(imm) => Self::encode_i(0x04, imm),
-            Self::DIVI(imm) => Self::encode_i(0x05, imm),
-
-            // Jump I-Type
-            Self::JEZ(imm) => Self::encode_i(0x20, imm),
-            Self::JNZ(imm) => Self::encode_i(0x21, imm),
-            Self::JGZ(imm) => Self::encode_i(0x22, imm),
-            Self::JLZ(imm) => Self::encode_i(0x23, imm),
-            Self::JMP(imm) => Self::encode_i(0x24, imm),
-
-            // Memory Operations
-            Self::RMB(r) => Self::encode_r(0x30, r),
-            Self::RMBS(r) => Self::encode_r(0x31, r),
-            Self::RMH(r) => Self::encode_r(0x32, r),
-            Self::RMHS(r) => Self::encode_r(0x33, r),
-            Self::RMW(r) => Self::encode_r(0x34, r),
-            Self::RMWS(r) => Self::encode_r(0x35, r),
-            Self::RMD(r) => Self::encode_r(0x36, r),
-            Self::SMB(r) => Self::encode_r(0x37, r),
-            Self::SMH(r) => Self::encode_r(0x38, r),
-            Self::SMW(r) => Self::encode_r(0x39, r),
-            Self::SMD(r) => Self::encode_r(0x3A, r),
-
-            // R-Type
-            Self::LDA(r) => Self::encode_r(0x50, r),
-            Self::STA(r) => Self::encode_r(0x51, r),
-            Self::AND(r) => Self::encode_r(0x52, r),
-            Self::OR(r) => Self::encode_r(0x53, r),
-            Self::XOR(r) => Self::encode_r(0x54, r),
-            Self::SHL(r) => Self::encode_r(0x55, r),
-            Self::SHR(r) => Self::encode_r(0x56, r),
-            Self::SHRS(r) => Self::encode_r(0x57, r),
-            Self::ADD(r) => Self::encode_r(0x58, r),
-            Self::SUB(r) => Self::encode_r(0x59, r),
-            Self::MUL(r) => Self::encode_r(0x5A, r),
-            Self::MULS(r) => Self::encode_r(0x5B, r),
-            Self::DIV(r) => Self::encode_r(0x5C, r),
-            Self::DIVS(r) => Self::encode_r(0x5D, r),
-
-            // Zero-Operand
-            Self::ZERO => 0xF0 << 24,
-            Self::NOT => 0xF1 << 24,
-            Self::JTA => 0xF2 << 24,
-            Self::HLT => 0xFF << 24,
-        };
-        word.to_le_bytes()
     }
 }

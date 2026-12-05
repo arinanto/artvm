@@ -57,22 +57,6 @@ impl Memory {
         addr & OFFSET_MASK
     }
 
-    pub fn read_byte(&self, addr: u64) -> Result<u8, Trap> {
-        Ok(u8::from_le_bytes(*self.read(addr)?))
-    }
-
-    pub fn read_half(&self, addr: u64) -> Result<u16, Trap> {
-        Ok(u16::from_le_bytes(*self.read(addr)?))
-    }
-
-    pub fn read_word(&self, addr: u64) -> Result<u32, Trap> {
-        Ok(u32::from_le_bytes(*self.read(addr)?))
-    }
-
-    pub fn read_double(&self, addr: u64) -> Result<u64, Trap> {
-        Ok(u64::from_le_bytes(*self.read(addr)?))
-    }
-
     fn read<const LEN_USIZE: usize>(&self, addr: u64) -> Result<&[u8; LEN_USIZE], Trap> {
         let len_u64 = LEN_USIZE as u64;
         let offset_u64 = Self::offset(addr);
@@ -136,5 +120,25 @@ impl Memory {
                 width: data.len(),
             }),
         }
+    }
+
+    pub fn top_of_ram(&self) -> u64 {
+        return 0x0100_0000_0000_0000 + self.ram.len() as u64;
+    }
+
+    pub fn read_byte(&self, addr: u64) -> Result<u8, Trap> {
+        Ok(u8::from_le_bytes(*self.read(addr)?))
+    }
+
+    pub fn read_half(&self, addr: u64) -> Result<u16, Trap> {
+        Ok(u16::from_le_bytes(*self.read(addr)?))
+    }
+
+    pub fn read_word(&self, addr: u64) -> Result<u32, Trap> {
+        Ok(u32::from_le_bytes(*self.read(addr)?))
+    }
+
+    pub fn read_double(&self, addr: u64) -> Result<u64, Trap> {
+        Ok(u64::from_le_bytes(*self.read(addr)?))
     }
 }

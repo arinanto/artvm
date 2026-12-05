@@ -43,17 +43,20 @@ pub struct Cpu<'a> {
     memory: &'a mut Memory, // Byte-addressable main memory (e.g., initialized to a fixed size like 65536)
     pc: u64,                // Program Counter (instruction pointer)
     sp: u64,                // Stack Pointer (not used for now)
+    lr: u64,                // Link Register (not used for now)
     halted: bool,           // Flag to stop the execution loop
 }
 
 impl<'a> Cpu<'a> {
     pub fn init(memory: &'a mut Memory) -> Self {
+        let top_of_ram = memory.top_of_ram();
         Cpu {
             acc: 0,             // The Accumulator
             registers: [0; 32], // R0 to R31
             memory, // Byte-addressable main memory (e.g., initialized to a fixed size like 65536)
             pc: 0,  // Program Counter (instruction pointer)
-            sp: 0,  // Stack Pointer (not used for now)
+            sp: top_of_ram, // Stack Pointer init to top of RAM (not used for now)
+            lr: 0,  // Link Register (not used for now)
             halted: true, // Flag to stop the execution loop
         }
     }
@@ -273,8 +276,8 @@ impl<'a> fmt::Display for Cpu<'a> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         writeln!(
             f,
-            "CPU State | PC: {:#010x} ({}) | SP: {:#010x} ({}) | ACC: {:#018x} | Halted: {}",
-            self.pc, self.pc, self.sp, self.sp, self.acc, self.halted
+            "CPU State | PC: {:#010x} ({}) | SP: {:#018x} | ACC: {:#018x} | Halted: {}",
+            self.pc, self.pc, self.sp, self.acc, self.halted
         )?;
 
         for (i, chunk) in self.registers.chunks(4).enumerate() {

@@ -56,14 +56,11 @@ impl<'a> Cpu<'a> {
         Ok(())
     }
 
-    fn fetch_u32(&mut self) -> Result<u32, Trap> {
-        let bytes = self.memory.read(self.pc, 4)?;
-
-        // Safe because `.get(pc..pc + 4)` guarantees a slice of length 4
-        let array: [u8; 4] = bytes.try_into().unwrap();
-
+    fn fetch(&mut self) -> Result<u32, Trap> {
+        let bytes = self.memory.read_word(self.pc)?;
         self.pc += 4;
-        Ok(u32::from_le_bytes(array))
+
+        Ok(bytes)
     }
 
     fn step(&mut self) -> Result<(), Trap> {
@@ -71,7 +68,7 @@ impl<'a> Cpu<'a> {
             return Ok(());
         }
 
-        let word = self.fetch_u32()?;
+        let word = self.fetch()?;
         let instruction = Instruction::decode(word).map_err(|err| Trap::IllegalInstruction {
             pc: self.pc - 4,
             word,

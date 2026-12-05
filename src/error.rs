@@ -8,6 +8,7 @@ pub enum InstructionError {
 
 #[derive(Debug)]
 pub enum Trap {
+    UnsupportedHost,
     IllegalInstruction {
         pc: u64,
         word: u32,

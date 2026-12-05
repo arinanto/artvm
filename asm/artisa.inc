@@ -1,14 +1,47 @@
+; SPDX-FileCopyrightText: 2026 Rinaldi Widianto
+; SPDX-License-Identifier: MPL-2.0
+
+; --- Arinanto Toy ISA (ArtISA) ---
+; Inspired by TIS-100 and RISC
+;
+; Single accumulator ACC with 32 general-purpose scratchpad registers (r0 to r31)
+; Registers and memory values are 64-bit wide (i64/u64), memory is byte-addressable
+; Instructions are 32-bit wide: 8-bit Opcode, 5-bit Rs1, 19-bit Unused/Sub-op (R-Type)
+;                          or: 8-bit Opcode, 24-bit Immediate (I-Type)
+;
+; This file is customasm's copy of the opcode table in src/instruction.rs: same
+; mnemonics, same opcodes, same encoding. When one side changes, the other
+; changes with it -- Instruction::decode() is the referee, and a mismatch turns
+; into a Trap::IllegalInstruction rather than a wrong answer.
+;
+; `@` concatenates bit fields left to right, so each rule reads as
+; opcode-then-operand, the same order as the encoding table in instruction.rs.
+; Every word is wrapped in $le() because the VM fetches little-endian
+; (u32::from_le_bytes in Memory::read_word) while `@` packs most-significant
+; byte first.
+
+; Image bank: 8 bits per output unit, output starts at byte 0. The VM copies
+; the whole file into the start of ROM (region 0x00), so a label here is a
+; plain byte offset and doubles as a pointer value -- `LDI #label` loads an
+; address, which is what JTA and the memory ops consume.
 #bankdef rom {
     #bits 8
     #outp 0
 }
 
+; Register operand r0..r31. `u5` is the 5-bit field Instruction::decode_r() masks
+; out with 0x1F; r32 and above fail at assembly time instead of decoding to a
+; garbage register index at runtime.
 #subruledef reg {
     r{n: u5} => n`5
 }
 
 #ruledef {
-    ; --- I-Type: 8-bit Opcode | 24-bit Signed Immediate ---
+    ; --- I-Type (8-bit Opcode, 24-bit Immediate) ---
+    ; The immediate is signed, -8,388,608 .. 8,388,607. `i24` makes customasm
+    ; reject anything wider instead of silently truncating, and the VM
+    ; sign-extends bits 23..0 on decode. A 64-bit constant therefore needs
+    ; several instructions (there is no pseudo-instruction for it yet).
     LDI #{imm: i24}  => $le(0x01`8 @ imm`24)
     ADDI #{imm: i24} => $le(0x02`8 @ imm`24)
     SUBI #{imm: i24} => $le(0x03`8 @ imm`24)
@@ -16,8 +49,12 @@
     DIVI #{imm: i24} => $le(0x05`8 @ imm`24)
 
     ; --- Relative Word Jumps (target byte offset divided by 4) ---
-    ; `$` is the address of the jump instruction itself, which is what the VM
-    ; uses as the base (`pc - 4` after fetch), so no extra bias is needed.
+    ; The VM reads this immediate as a word offset and multiplies it by four
+    ; (Cpu::jump_relative_if), while a label here is a byte address, so the
+    ; assembler divides by four. `$` is the address of the jump instruction
+    ; itself, which is also the base the VM uses (`pc - 4` after fetch), so
+    ; the offset needs no extra bias. The assertion is documentation as much
+    ; as a check: a target further than +-8 MiB cannot fit in 24 bits.
     JEZ {target: u32} => {
         offset = (target - $) / 4
         $assert(offset >= -0x800000 && offset <= 0x7FFFFF)
@@ -44,7 +81,16 @@
         $le(0x24`8 @ offset`24)
     }
 
-    ; --- Memory Operations (R-Type: 8-bit Opcode | 5-bit Rs1 | 19-bit 0) ---
+    ; --- Memory Operations (R-Type: 8-bit Opcode, 5-bit Rs1, 19-bit 0) ---
+    ; Rs1 holds the address, not the data: put the address in a register first
+    ; (`LDI #label` / `STA rN`) and pass that register. Widths are byte (8),
+    ; half (16), word (32) and double (64); the S suffix on a load reads
+    ; sign-extended, while the SM* stores write the low 8/16/32/64 bits of ACC.
+    ; Memory is byte-addressed and region-tagged (ROM at 0x00 is read-only, RAM
+    ; at 0x01), so a store to a ROM address traps with BusFault instead of
+    ; quietly doing nothing. Alignment is not enforced by the opcode: reading a
+    ; word from an odd address succeeds, but it is your layout's job to keep
+    ; multi-byte data aligned.
     RMB {rs1: reg}  => $le(0x30`8 @ rs1 @ 0`19)
     RMBS {rs1: reg} => $le(0x31`8 @ rs1 @ 0`19)
     RMH {rs1: reg}  => $le(0x32`8 @ rs1 @ 0`19)
@@ -57,7 +103,12 @@
     SMW {rs1: reg}  => $le(0x39`8 @ rs1 @ 0`19)
     SMD {rs1: reg}  => $le(0x3A`8 @ rs1 @ 0`19)
 
-    ; --- Register ALU & Transfer (R-Type: 8-bit Opcode | 5-bit Rs1 | 19-bit 0) ---
+    ; --- Register ALU & Transfer (R-Type: 8-bit Opcode, 5-bit Rs1, 19-bit 0) ---
+    ; ACC is the implicit destination of every operation, with Rs1 as the
+    ; second operand. Four of them also write Rs1: MUL/MULS leave the high 64
+    ; bits of the product there, DIV/DIVS the remainder. Shifts take the count
+    ; from Rs1 (not an immediate) and trap when it exceeds 63; SHL is plain
+    ; logical shift left, SHR fills with zeros, SHRS replicates the sign bit.
     LDA {rs1: reg}  => $le(0x50`8 @ rs1 @ 0`19)
     STA {rs1: reg}  => $le(0x51`8 @ rs1 @ 0`19)
     AND {rs1: reg}  => $le(0x52`8 @ rs1 @ 0`19)
@@ -74,6 +125,10 @@
     DIVS {rs1: reg} => $le(0x5D`8 @ rs1 @ 0`19)
 
     ; --- Zero-Operand ---
+    ; No operand fields: the word is the opcode alone, so the 19- or 24-bit
+    ; tail is zero. ZERO/NOT rewrite ACC in place; HLT stops the run loop;
+    ; JTA is the odd one out -- it jumps to the *byte* address in ACC, unlike
+    ; the JEZ..JMP family which takes word offsets relative to itself.
     ZERO => $le(0xF0`8 @ 0`24)
     NOT  => $le(0xF1`8 @ 0`24)
     JTA  => $le(0xF2`8 @ 0`24)

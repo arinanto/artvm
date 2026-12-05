@@ -52,9 +52,10 @@
     ; The VM reads this immediate as a word offset and multiplies it by four
     ; (Cpu::jump_relative_if), while a label here is a byte address, so the
     ; assembler divides by four. `$` is the address of the jump instruction
-    ; itself, which is also the base the VM uses (`pc - 4` after fetch), so
-    ; the offset needs no extra bias. The assertion is documentation as much
-    ; as a check: a target further than +-8 MiB cannot fit in 24 bits.
+    ; itself, and the VM uses that same base: while a jump executes, its PC
+    ; still holds the jump's own address, so the offset needs no extra bias on
+    ; either side. The assertion is documentation as much as a check: a target
+    ; further than +-8 MiB cannot fit in 24 bits.
     ;
     ; JRA, in the zero-operand group, is this same computation with the offset
     ; taken from ACC instead of from the instruction word: words, relative to
@@ -137,11 +138,11 @@
     ; jump that can leave a memory region; JRA takes a *word* offset from ACC
     ; relative to the JRA instruction itself -- the same unit and base as the
     ; JEZ..JMP family. Neither checks the target: a misaligned or out-of-range
-    ; destination is caught by the next fetch, one instruction later.
+    ; destination is caught by the next step, one instruction later.
     ;
     ; LPC/LSP/LLR copy a machine register into ACC. LPC yields the address of
-    ; the LPC instruction itself (`pc - 4` after fetch), the base JRA and the
-    ; assembler both use -- it is the only way to read the PC, and so the only
+    ; the LPC instruction itself (its own address while it executes), the base
+    ; JRA and the assembler both use -- it is the only way to read the PC, and so the only
     ; way to write position-independent code. LSP yields SP, which is set once
     ; at init to the top of RAM and never written. LLR yields LR, which nothing
     ; writes either: it reads 0 until a linking instruction exists. See the

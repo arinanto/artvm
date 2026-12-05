@@ -16,18 +16,23 @@ halts, and dumps the machine state. Two further examples cover what the VM gaine
 `matmul.asm` loads two 3x3 matrices from a 64-bit ROM blob and multiplies them with
 self-modifying code staged into RAM.
 
-- `Cpu`: `ACC` + `r0`–`r31` (all `u64`), `PC`, `SP`, `LR`, halted flag. `fetch` is
-  bounds-checked, little-endian, and advances `PC` by 4 before decode. `SP` and `LR` are
-  never written by any instruction — see the pending decision below.
+- `Cpu`: `ACC` + `r0`–`r31` (all `u64`), `PC`, `SP`, `LR`, an interval timer `it` and a
+  halted flag. `step` reads the word at `PC` — bounds-checked, little-endian — executes it,
+  and returns `Result<NextStep, Trap>`. `run` commits that result: `NextStep::Continue` adds
+  4 to `PC`, `NextStep::Jump(addr)` loads `addr` verbatim. `PC` therefore holds the address
+  of the instruction being executed, never the next one. `SP` and `LR` are never written by
+  any instruction — see the pending decision below.
 - `decode` covers all 43 assigned opcodes and `step` implements all of them; the match has
   no catch-all arm, so an unimplemented variant would not compile. An unassigned opcode is
-  a `Trap::IllegalInstruction` carrying `pc` and `word` — no panic. There is no `encode`:
+  a `Trap::IllegalInstruction` with no payload yet — no panic. There is no `encode`:
   going from instructions back to bytes is customasm's job.
 - `Memory` is a region-tagged 64-bit address space: 64 MiB read-only ROM at region `0x00`
   (the image is loaded at offset 0), RAM at `0x01` (256 MiB in `main`), MMIO at `0x02`
-  (not dispatched yet). ROM rejects stores with `BusFault`; `fetch` reads through the same
-  path as a load, so RAM is executable and the PC may point into it.
-- `main` loads the image, unpauses, runs with a 64 Ki-step budget, then prints `Cpu`.
+  (not dispatched yet). ROM rejects stores with `BusFault`; `step` fetches the instruction
+  through the same path as a load, so RAM is executable and the PC may point into it.
+- `main` loads the image, unpauses, runs with a 64 Ki-instruction budget, then prints
+  `Cpu`. A completed run prints the dump and exits 0; a trap prints the dump, then
+  `VM Error: UnrecoverableExecutionError(...)` on stderr, and exits 1.
 
 ### Current output
 
@@ -46,18 +51,18 @@ CPU State | PC: 0x00000160 (352) | SP: 0x0100000010000000 | ACC: 0xfffffffffffff
  R28: 0x0000000000000000 | R29: 0x0000000000000000 | R30: 0xfffffffffffffffd | R31: 0xffffffffffffffff
 ```
 
-`PC` is one word past the `HLT` because fetch advances before execute. `SP` is the top of
-the 256 MiB RAM window, set at init and never written. The dump is hex, so negative values
-wear their two's complement. The comment block at the top of `asm/examples/collatz.asm`
-decodes every number here.
+`PC` is one word past the `HLT` because `HLT` is an ordinary `Continue` and the loop
+advances `PC` after it. `SP` is the top of the 256 MiB RAM window, set at init and never
+written. The dump is hex, so negative values wear their two's complement. The comment block
+at the top of `asm/examples/collatz.asm` decodes every number here.
 
 ## Layout
 
 ```
 src/instruction.rs   ISA spec (module docs), Instruction enum, decode
-src/cpu.rs           Machine state, fetch, step, run, Display dump
+src/cpu.rs           Machine state, NextStep, step, run, interval timer, Display dump
 src/memory.rs        Region-tagged address space, ROM/RAM/MMIO, bounds checks
-src/error.rs         InstructionError and Trap
+src/error.rs         Trap and VmError
 src/main.rs          Entry point: load image, run, print state
 asm/artisa.inc       customasm rules — the assembler's copy of the opcode table
 asm/examples/        hello.asm (smoke test), collatz.asm (register instruction sampler),
@@ -105,11 +110,12 @@ Semantics that are decided now, and easy to get wrong:
   or wrapping. This is why `ZERO` followed by `SUB` leaves a bit pattern `JGZ` calls negative.
 - **Immediates are 24-bit sign-extended**, so the range is −8 388 608 to 8 388 607. Anything
   wider must be assembled from shifts and ORs (`collatz.asm` builds `0xDEADBEEF` this way).
-- **Relative jumps count words, relative to the jump itself** — `pc - 4` after fetch, not
-  the following instruction. `artisa.inc` computes the same base, so no bias appears in
-  the source. `JTA` is the exception: it takes an absolute byte address from `ACC`. `JRA`
-  keeps the unit and the base but takes the offset from `ACC`, so it can be computed at
-  runtime; being relative, it cannot leave a memory region — only `JTA` can.
+- **Relative jumps count words, relative to the jump itself** — its own address, not the
+  following instruction. `PC` still holds that address while the jump executes, and
+  `artisa.inc` computes the same base from `$`, so no bias appears on either side. `JTA`
+  is the exception: it takes an absolute byte address from `ACC`. `JRA` keeps the unit and
+  the base but takes the offset from `ACC`, so it can be computed at runtime; being
+  relative, it cannot leave a memory region — only `JTA` can.
 - **Arithmetic wraps.** `ADD`/`SUB`/`MUL` and their immediate forms use wrapping ops; there
   is no flags register and no overflow trap.
 - **Division by zero yields 0**, AArch64 style, rather than trapping. `DIV`/`DIVS` leave the
@@ -118,33 +124,51 @@ Semantics that are decided now, and easy to get wrong:
 - **`SHR` is logical, `SHRS` is arithmetic, `SHL` is logical.** A shift count above 63 is
   `Trap::IllegalOperand`; counts are `u64`, so negative is unrepresentable.
 - **`JTA` is unvalidated** at jump time; a misaligned or out-of-range target is caught by
-  the next `fetch`, one instruction later. `JRA` validates its arithmetic (`checked_mul`,
+  the next `step`, one instruction later. `JRA` validates its arithmetic (`checked_mul`,
   `checked_add_signed`) but not the target's shape: an `ACC` that lands mid-word is caught
-  by the next `fetch` too.
+  by the next `step` too.
 - **`LPC` reads the PC and nothing else does.** It yields the address of the `LPC`
-  instruction itself (`pc - 4`), the base `JRA` and the assembler use. `LSP` yields `SP`,
+  instruction itself — the same base `JRA` and the assembler use. `LSP` yields `SP`,
   the top of RAM as set at init; `LLR` yields `LR`. Neither of those two is ever written
   by an instruction, so `LLR` reads 0 and a software stack has to live in a general
   register — see the pending decision below.
-- **RAM is executable.** `fetch` uses the same region-tagged read as a load, so the PC may
-  point into region `0x01`. ROM stores trap, which keeps a program's own image immutable;
-  RAM has no such protection, which is what makes self-modifying code possible at all.
+- **RAM is executable.** The instruction word is read through the same region-tagged path
+  as a load, so the PC may point into region `0x01`. ROM stores trap, which keeps a
+  program's own image immutable; RAM has no such protection, which is what makes
+  self-modifying code possible at all.
+- **A step either advances or branches, never both.** `NextStep::Continue` adds 4 to `PC`,
+  `NextStep::Jump(addr)` assigns it, and nothing else writes `PC` — no `-4` compensation
+  anywhere. A taken jump is `Ok`, not a `Trap`: control flow and faults travel in separate
+  channels, so `?` inside `step` stays reserved for memory and decode failures.
+- **`it` is the budget, and it is spent per instruction.** `run(max_cycle)` arms it, `step`
+  refuses to begin a cycle once it reaches 0 (`Trap::MaxAllowedCycleExceeded`), and `run`
+  spends one tick per instruction — branches included, so an infinite `JMP #0` is caught
+  rather than escaped. No instruction can read or write it, and each `run` call re-arms it
+  from `max_cycle`.
 
 ## Open work
 
 ### Implementation
 
-- [ ] Pick an alignment policy for `RM*`/`WM*`. `Trap::MisalignedAccess` and
-      `Trap::InvalidAccessWidth` exist but are never constructed, and a word read at an odd
-      offset currently just succeeds. `fetch` is equally unaligned-tolerant, so a jump to a
-      non-word address decodes half of two instructions instead of trapping.
+- [ ] Pick an alignment policy for `RM*`/`WM*`. `Trap::MisalignedAccess` exists but is never
+      constructed, and a word read at an odd offset currently just succeeds — width problems
+      now fold into `BusFault`/`OutOfBoundAccess`, which is why `InvalidAccessWidth` is gone.
+      Fetching is equally unaligned-tolerant, so a jump to a non-word address decodes half of
+      two instructions instead of trapping.
 - [ ] Dispatch MMIO: region `0x02` returns `UnimplementedFeature` instead of forwarding to
       `Memory.mmio`, which is never populated. `MmioDevice` is a trait with no implementors.
-- [ ] Validate `JTA`/`JRA` targets at jump time rather than on the next fetch.
+- [ ] Validate `JTA`/`JRA` targets at jump time rather than on the next `step`. The jump
+      helpers already return a `Result` and already hold the final byte address, so both the
+      alignment check (`MisalignedAccess`) and a region check can be reported there instead
+      of surfacing one instruction later as a fetch fault.
 - [ ] Tests. `cargo test` runs zero, partly because the crate is binary-only — integration
       tests need `src/lib.rs` plus a thin `main.rs`. Without an `encode` the cheap check is
       no longer a round trip: it is a table of `word -> Instruction` cases over all 43
-      opcodes, plus the example dumps as golden values.
+      opcodes, plus the example dumps as golden values. The control-flow unit matters more
+      today: a taken `Jxx` must land exactly on its label and a not-taken one on `pc + 4`
+      (the off-by-one-word bug this loop already had), `JMP #0` must burn the budget rather
+      than escape it, and `HLT` must leave `PC` one word past the end. `NextStep` is private,
+      so these belong in `#[cfg(test)] mod tests` inside `cpu.rs`.
 
 ### Pending decision: the link register (`lr`)
 
@@ -191,26 +215,35 @@ other.
       not spec — write them down or replace them with traps.
 - [ ] Overflow policy for `ADD`/`MUL`: wrapping is what the code does, but with no flags
       register "traps/flags if overflow" is unexpressible.
-- [ ] The shift-count trap reports `pc.saturating_sub(4)` while the register macros use
-      `pc - 4`. Both work post-fetch; pick one and be consistent.
+- [ ] The shift-count check is `Trap::IllegalOperand` like every register check. It used to
+      report a PC to disambiguate and now cannot — fold that into the fault-context item
+      below rather than re-adding a field to one variant only.
 - [ ] `MUL`/`MULS` clobber `Rs1` with the high half and `DIV`/`DIVS` with the remainder,
       while `DIVI` discards it. That was an opcode-budget compromise made when the space
       looked tight; with 213 opcodes free, `MOD`/`MULH` cost nothing and would make the
       operand non-destructive.
-- [ ] `run(max_cycle)` checks `cycle > max_cycle` *before* stepping, so it executes
-      `max_cycle + 1` instructions, and the counter resets on every call — two `run` calls
-      get two full budgets.
+- [ ] `run(max_cycle)` re-arms `it` on every call, so two calls get two full budgets, and it
+      reports nothing about consumption: neither cycles used nor the remaining `it` leaves
+      the struct, so a test cannot assert a cycle count. The off-by-one is gone — exactly
+      `max_cycle` instructions execute and the next attempt traps — but the counter is still
+      private and reset per call.
 - [ ] Write down the block reservations and what the free ranges are held for
       (`ANDI`/`ORI`/`XORI` near `0x06`, the rest of `0x25`–`0x2F`, `0x3B`–`0x4F`,
       `0x5E`–`0xEF`, `0xF7`–`0xFE`), so future additions have a rule.
 
 ### Housekeeping
 
-- [ ] 17 dead-code warnings are expected scaffolding, now that the memory opcodes use
-      `read_byte`/`read_half`/`read_word`/`read_double`/`write`: what is left is the unused
-      `MmioDevice` trait and its `mmio` field, the `DEV_*` constants, unconstructed
-      `Trap::InvalidAccessWidth`/`MisalignedAccess` and `VmError::DeviceError`, and the
-      payload fields of `Trap`/`VmError`, which are only ever read by `Debug`.
+- [ ] 8 dead-code warnings are expected scaffolding, now that the memory opcodes use
+      `read_byte`/`read_half`/`read_word`/`read_double`/`write`: the unused `MmioDevice`
+      trait with its `mmio` field, the `DEV_*` constants, and the unconstructed
+      `Trap::MisalignedAccess`. What is gone: `InstructionError`, `VmError::Trap`,
+      `VmError::DeviceError`, `VmError::Io` and `Trap::InvalidAccessWidth` — `decode` now
+      returns `Trap` directly and every execution failure ends as
+      `VmError::UnrecoverableExecutionError`.
+- [ ] Faults carry no context. `Trap` variants have no `pc` and no offending `word`, so
+      `VM Error: UnrecoverableExecutionError(IllegalInstruction)` names the kind of failure
+      but not where it happened. Restoring it costs one `u64` per variant; until then the
+      state dump printed alongside the message is the only location information.
 
 ## License
 

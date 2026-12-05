@@ -26,7 +26,7 @@
 ; Expected CPU state after HLT. The dump is hex (0x plus 16 digits);
 ; every register not listed is 0.
 ;
-;   PC  = 0x00000118 (280)  one word past HLT: fetch advances first
+;   PC  = 0x00000118 (280)  one word past HLT: HLT falls through
 ;   ACC = 0x000000000000abcd (43981)  last write was the RAM read-back
 ;
 ;   R0  = 0x0000000000000118 (280) &squares[0]

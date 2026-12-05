@@ -7,8 +7,9 @@
 ; Assemble with:  customasm asm/examples/collatz.asm   (writes .bin alongside)
 ; Run with:       cargo run -- asm/examples/collatz.bin
 ;
-; The whole program is 1971 instructions; with HLT at 0x15C the final PC is
-; 0x160, one word past the end, because fetch advances PC before execute.
+; The run executes 1971 instructions; with HLT at 0x15C the final PC is
+; 0x160, one word past the end, because HLT falls through and the loop advances
+; PC after every non-branching instruction.
 ;
 ; Expected CPU state after HLT, i.e. exactly what `cargo run` prints. The dump
 ; is hex (0x plus 16 digits), so negative values wear their two's complement;

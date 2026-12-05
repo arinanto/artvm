@@ -16,12 +16,19 @@ const DEV_SLOT_SHIFT: u32 = 48;
 const DEV_SLOT_MASK: u64 = 0xFF;
 const DEV_OFFSET_MASK: u64 = (1 << DEV_SLOT_SHIFT) - 1;
 
+/// A device attachable at region `0x02`. Nothing implements it yet and `Memory`
+/// never populates `mmio`, so a device access currently ends in
+/// `Trap::UnimplementedFeature` rather than reaching an implementation.
 pub trait MmioDevice {
     fn size(&self) -> u64;
     fn read(&mut self, offset: u64, width: usize) -> Result<u64, Trap>;
     fn write(&mut self, offset: u64, width: usize, val: u64) -> Result<(), Trap>;
 }
 
+/// Region-tagged 64-bit address space: bits 63..56 pick the region (ROM `0x00`,
+/// RAM `0x01`, MMIO `0x02`) and the low 56 bits are the offset inside it. Reads
+/// and writes dispatch on the region, so a load and an instruction fetch take
+/// the same path — which is what makes RAM executable.
 pub struct Memory {
     rom: Box<[u8]>, // [0x0000_0000_0000_0000 .. 0x0000_0000_03FF_FFFF] 64 MiB read-only memory where the first program is loaded on VM start
     ram: Box<[u8]>, // [0x0100_0000_0000_0000 .. + ram.len()] Main memory configurable up to 64 PiB address wise (almost impossible on real machine) during startup
@@ -58,6 +65,11 @@ impl Memory {
     }
 
     fn read<const LEN_USIZE: usize>(&self, addr: u64) -> Result<&[u8; LEN_USIZE], Trap> {
+        // Check guest address alignment (LEN_USIZE is 1, 2, 4, or 8)
+        if (addr & (LEN_USIZE as u64 - 1)) != 0 {
+            return Err(Trap::MisalignedAccess);
+        }
+
         let offset_u64 = Self::offset(addr);
         let offset_usize = usize::try_from(offset_u64).map_err(|_| Trap::UnsupportedHost)?;
 
@@ -80,25 +92,34 @@ impl Memory {
         Ok(slice)
     }
 
-    fn write(&mut self, addr: u64, data: &[u8]) -> Result<(), Trap> {
-        let len_u64 = u64::try_from(data.len()).map_err(|_| Trap::BusFault)?;
-        let offset = Self::offset(addr);
-        let end = offset.checked_add(len_u64).ok_or(Trap::OutOfBoundAccess)?;
-        let end_usize = usize::try_from(end).map_err(|_| Trap::OutOfBoundAccess)?;
-        let off_usize = usize::try_from(offset).map_err(|_| Trap::OutOfBoundAccess)?;
-
-        match Self::region(addr) {
-            REGION_ROM => Err(Trap::BusFault),
-            REGION_RAM => {
-                if end_usize > self.ram.len() {
-                    return Err(Trap::OutOfBoundAccess);
-                }
-                self.ram[off_usize..end_usize].copy_from_slice(data);
-                Ok(())
-            }
-            REGION_DEV => Err(Trap::UnimplementedFeature),
-            _ => Err(Trap::BusFault),
+    fn write<const LEN_USIZE: usize>(
+        &mut self,
+        addr: u64,
+        data: &[u8; LEN_USIZE],
+    ) -> Result<(), Trap> {
+        // Check guest address alignment (LEN_USIZE is 1, 2, 4, or 8)
+        if (addr & (LEN_USIZE as u64 - 1)) != 0 {
+            return Err(Trap::MisalignedAccess);
         }
+
+        let offset_u64 = Self::offset(addr);
+        let offset_usize = usize::try_from(offset_u64).map_err(|_| Trap::UnsupportedHost)?;
+
+        let region = match Self::region(addr) {
+            REGION_ROM => return Err(Trap::BusFault),
+            REGION_RAM => &mut self.ram,
+            REGION_DEV => return Err(Trap::UnimplementedFeature),
+            _ => return Err(Trap::BusFault),
+        };
+
+        let slice = region
+            .get_mut(offset_usize..)
+            .and_then(<[u8]>::first_chunk_mut::<LEN_USIZE>)
+            .ok_or(Trap::OutOfBoundAccess)?;
+
+        slice.copy_from_slice(data);
+
+        Ok(())
     }
 
     pub fn top_of_ram(&self) -> u64 {

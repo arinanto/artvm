@@ -1,6 +1,36 @@
 // SPDX-FileCopyrightText: 2026 Rinaldi Widianto
 // SPDX-License-Identifier: AGPL-3.0-only
 
+//! Machine state and the execution loop.
+//!
+//! `PC` holds the address of the instruction being executed, not of the next
+//! one. `step` reads the word at `PC`, carries it out, and says what should
+//! happen next through `NextStep`; `run` commits that decision. Exactly two
+//! places write `PC` and both are in the loop, never inside an instruction arm:
+//!
+//!   * `NextStep::Continue` -> `PC += 4`, the fall-through every instruction but
+//!     a taken jump wants. `HLT` is one of them, which is why the dump ends one
+//!     word past the halt.
+//!   * `NextStep::Jump(addr)` -> `PC = addr` verbatim. `addr` arrives as an
+//!     absolute byte address, already scaled from a word offset on the relative
+//!     paths and already checked for arithmetic overflow there. Whether it
+//!     points at anything sensible is `JTA`'s open question, not this loop's:
+//!     the next fetch is what notices a bad target.
+//!
+//! Because `PC` still points at the instruction while it runs, a relative jump
+//! adds its word offset to its own address -- the same base `asm/artisa.inc`
+//! computes from `$`, so neither side needs a bias. `LPC` reads that same value.
+//! Nothing here subtracts 4.
+//!
+//! Control flow and faults travel in separate channels: a taken jump is `Ok`,
+//! not a `Trap`, so `Trap` stays a fault type and `?` stays available for
+//! memory and decode failures.
+//!
+//! `it` is the execution budget. `run` arms it from `max_cycle`, `step` refuses
+//! to begin a cycle once it has reached zero, and `run` spends exactly one tick
+//! per executed instruction, branches included. No instruction can read or
+//! write it; only the VM can.
+
 macro_rules! reg {
     ($vm:expr, $reg_id:expr, $word:expr) => {
         *$vm.registers
@@ -42,8 +72,12 @@ use crate::error::{Trap, VmError};
 use crate::instruction::Instruction;
 use crate::memory::Memory;
 
+/// What the loop should do after an instruction ran. Nothing in `step` writes
+/// `PC`, so this choice is explicit instead of implied by arithmetic on it.
 enum NextStep {
+    /// Fall through to the next word: the loop adds 4 to `PC`.
     Continue,
+    /// Continue at this absolute byte address: the loop assigns it to `PC`.
     Jump(u64),
 }
 
@@ -52,11 +86,11 @@ pub struct Cpu<'a> {
     acc: u64,               // The Accumulator
     registers: [u64; 32],   // R0 to R31
     memory: &'a mut Memory, // Byte-addressable main memory (e.g., initialized to a fixed size like 65536)
-    pc: u64,                // Program Counter (instruction pointer)
+    pc: u64,                // Program Counter: address of the instruction being executed
     sp: u64,                // Stack Pointer (not used for now)
     lr: u64,                // Link Register (not used for now)
-    it: u64,                // Interval timer (set by the VM for now)
-    halted: bool,           // Flag to stop the execution loop
+    it: u64,                // Interval timer: instructions left in this run's budget
+    halted: bool,           // Set by HLT, cleared only by unpause()
 }
 
 impl<'a> Cpu<'a> {
@@ -66,18 +100,24 @@ impl<'a> Cpu<'a> {
             acc: 0,             // The Accumulator
             registers: [0; 32], // R0 to R31
             memory, // Byte-addressable main memory (e.g., initialized to a fixed size like 65536)
-            pc: 0,  // Program Counter (instruction pointer)
+            pc: 0,  // Program Counter: address of the instruction being executed
             sp: top_of_ram, // Stack Pointer init to top of RAM (not used for now)
             lr: 0,  // Link Register (not used for now)
-            it: 0, // decrement to zero for every cycle (can't be set for now by bytecode because no execution level)
-            halted: true, // Flag to stop the execution loop
+            it: 0,  // armed by run(); unreachable from bytecode
+            halted: true, // init stays halted until the caller unpauses it
         }
     }
 
+    /// ACC reinterpreted as signed. Only the instructions the ISA calls signed
+    /// (`JGZ`, `JLZ`, `SHRS`, `MULS`, `DIVS`) should route through this; every
+    /// other path treats the same bits as `u64`.
     fn acc_i64(&self) -> i64 {
         self.acc as i64
     }
 
+    /// Computes the target of a `JEZ..JMP`: a 24-bit signed *word* offset added
+    /// to this instruction's own address, which is what `PC` still holds. The
+    /// result is the final byte address -- the caller must not add 4 to it.
     fn jump_relative_if(&mut self, condition: bool, imm: i32) -> Result<NextStep, Trap> {
         if !condition {
             return Ok(NextStep::Continue);
@@ -93,11 +133,22 @@ impl<'a> Cpu<'a> {
         Ok(NextStep::Jump(target))
     }
 
+    /// Executes the instruction at `PC` and reports what the loop should do
+    /// next. `PC` itself is not touched here: the caller decides, from the
+    /// returned `NextStep`, whether to advance it or load a branch target.
+    ///
+    /// Precondition: `!self.halted`. `run` checks that before every call, and any
+    /// other driver of `step` has to do the same.
     fn step(&mut self) -> Result<NextStep, Trap> {
         if self.halted {
+            // Unreachable from `run`, which breaks out on the halted flag first.
+            // This catches a driver that steps a halted CPU anyway -- it would
+            // otherwise execute whatever follows the HLT.
             debug_assert!(!self.halted);
         }
 
+        // Budget spent. `run` owns the count; `step` is where it is enforced, so
+        // a caller cannot step past `max_cycle` even if it ignores the flag.
         if self.it <= 0 {
             return Err(Trap::MaxAllowedCycleExceeded);
         }
@@ -288,17 +339,28 @@ impl<'a> Cpu<'a> {
         }
     }
 
+    /// Clears the halted flag. `init` leaves the CPU halted so the caller can
+    /// inspect or re-image state before the first instruction runs.
     pub fn unpause(&mut self) {
         self.halted = false;
     }
 
+    /// Runs until `HLT` or a fault, executing at most `max_cycle` instructions.
+    ///
+    /// `it` is re-armed from `max_cycle` on every call, so two calls get two full
+    /// budgets. The limit is enforced by `step`, which traps once the budget
+    /// reaches zero, so a run executes exactly `max_cycle` instructions and the
+    /// attempt after that fails. On success this returns `Ok(())` without
+    /// reporting consumption: neither the cycles used nor `it` remaining leaves
+    /// the struct.
     pub fn run(&mut self, max_cycle: u32) -> Result<(), VmError> {
         self.it = max_cycle as u64;
 
         loop {
             if self.halted {
-                // placeholder so that halt exits
-                // in the future the interrupt loop still run when halted
+                // HLT wins. Placeholder for the eventual interrupt loop, which
+                // will keep ticking the timer and servicing handlers while the
+                // CPU is halted rather than leaving here.
                 break;
             }
 
@@ -306,20 +368,21 @@ impl<'a> Cpu<'a> {
                 match self.step() {
                     Ok(next) => match next {
                         NextStep::Continue => {
-                            self.pc += 4;
+                            self.pc += 4; // fall through to the next word
                         }
                         NextStep::Jump(addr) => {
-                            self.pc = addr;
+                            self.pc = addr; // absolute byte address, already scaled
                         }
                     },
                     Err(trap) => match trap {
-                        // For now throw every traps here as unrecoverable
-                        // In the future, some traps will be given to proper handler
+                        // No handler table and no return-to-trap state exist yet,
+                        // so every fault ends the run. When they do, this arm
+                        // becomes a dispatcher instead of a one-way exit.
                         _ => return Err(VmError::UnrecoverableExecutionError(trap)),
                     },
                 }
 
-                self.it -= 1; // decrement interval so program can't run forever
+                self.it -= 1; // one instruction spent, branch or not
             }
         }
 

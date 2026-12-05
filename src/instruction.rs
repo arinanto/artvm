@@ -18,17 +18,22 @@
 //!   * JEZ..JMP: 24-bit signed WORD offset, relative to the jump itself.
 //!   * JTA: absolute BYTE address taken from ACC.
 //!   * JRA: WORD offset taken from ACC, relative to the jump itself.
-//! Only JTA can leave a memory region, being the only absolute one.
 //!
-//! Executable memory is not a special case: fetch reads through the same
-//! region-tagged path as any load, so PC may point into RAM. ROM (region 0x00)
-//! rejects stores, so a program's own image is immutable; RAM does not, which
-//! is the only reason self-modifying code is possible.
+//! Only JTA can leave a memory region, being the only absolute one. The ISA does
+//! not say when PC advances or what it holds while an instruction runs; that is
+//! the VM's step contract, documented at the top of `src/cpu.rs`. It holds the
+//! address of the instruction being executed, which is why a relative jump and
+//! `LPC` can both count from it with no bias.
+//!
+//! Executable memory is not a special case: the instruction word is read through
+//! the same region-tagged path as any load, so PC may point into RAM. ROM (region
+//! 0x00) rejects stores, so a program's own image is immutable; RAM does not,
+//! which is the only reason self-modifying code is possible.
 //!
 //! Three zero-operand instructions read a machine register into ACC: LPC gives
-//! the address of the LPC instruction itself (`pc - 4` after fetch, the base JRA
-//! and the assembler both use), LSP gives the initial stack pointer, LLR the
-//! link register. LPC is what makes position-independent code possible.
+//! the address of the LPC instruction itself, LSP gives the initial stack
+//! pointer, LLR the link register. LPC is what makes position-independent code
+//! possible, and its value is the same base the relative jumps count from.
 use crate::error::Trap;
 
 // Using a type alias makes the code self-documenting.
@@ -95,7 +100,7 @@ pub enum Instruction {
     NOT,  // [0xF1] Bitwise ACC NOT
     JTA,  // [0xF2] Jump to the absolute byte address in ACC
     JRA,  // [0xF3] Jump by ACC words, relative to this JRA itself
-    LPC,  // [0xF4] ACC = address of this LPC instruction (pc - 4)
+    LPC,  // [0xF4] ACC = address of this LPC instruction (PC while it executes)
     LSP,  // [0xF5] ACC = SP (top of RAM at init, never written)
     LLR,  // [0xF6] ACC = LR (never written, so this yields 0)
     HLT,  // [0xFF] Halt

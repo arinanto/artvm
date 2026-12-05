@@ -25,7 +25,7 @@
 ;    R-type word are zero, and the opcode byte starts at bit 24, so no patch
 ;    can carry into it (field values here stay in 0..17). A wrong delta is
 ;    caught by nothing: a field that walks past 31 carries into the opcode
-;    byte and the next fetch traps IllegalInstruction. Checked by mutating
+;    byte and the next step traps IllegalInstruction. Checked by mutating
 ;    B += 3 into B += 2 -- the field overran to 0x4FEE0000 and the run died
 ;    on a decode error with pc inside RAM.
 ;
@@ -74,7 +74,7 @@
 ; Expected CPU state after HLT, i.e. exactly what `cargo run` prints. The
 ; dump is hex (0x plus 16 digits); the decimal column is orientation only.
 ;
-;   PC  = 0x00000314 (788)  one word past HLT: fetch advances before execute
+;   PC  = 0x00000314 (788)  one word past HLT: the loop advances after it
 ;   ACC = 0x000000000000005a                   90   C[2][2], the last read-back
 ;
 ;   R0  .. R8  =  1 2 3 / 4 5 6 / 7 8 9            A, straight from the blob

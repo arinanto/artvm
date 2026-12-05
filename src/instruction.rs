@@ -26,9 +26,12 @@
 //! `LPC` can both count from it with no bias.
 //!
 //! Executable memory is not a special case: the instruction word is read through
-//! the same region-tagged path as any load, so PC may point into RAM. ROM (region
-//! 0x00) rejects stores, so a program's own image is immutable; RAM does not,
-//! which is the only reason self-modifying code is possible.
+//! the same region-tagged path as any load, so PC may point into RAM. That path
+//! also applies the same alignment rule -- a 4-byte access on a multiple of 4 --
+//! so a fetch at an address that is not word-aligned traps `MisalignedAccess`
+//! before anything is decoded. ROM (region 0x00) rejects stores, so a program's
+//! own image is immutable; RAM does not, which is the only reason self-modifying
+//! code is possible.
 //!
 //! Three zero-operand instructions read a machine register into ACC: LPC gives
 //! the address of the LPC instruction itself, LSP gives the initial stack
@@ -63,7 +66,10 @@ pub enum Instruction {
     JLZ(Imm24), // [0x23] Jump relative word if ACC < 0
     JMP(Imm24), // [0x24] Unconditional Jump relative word
 
-    // Memory operations (R-Type only)
+    // Memory operations (R-Type only). Rs1 holds the address, not the data, and
+    // multi-byte accesses must be aligned to their own width or the VM traps
+    // MisalignedAccess: byte 1, half 2, word 4, double 8. The width comes from
+    // the opcode, so the matching alignment is the programmer's to keep.
     RMB(RegId),  // [0x30] Read memory byte (8-bit) to ACC
     RMBS(RegId), // [0x31] Read memory byte (8-bit) to ACC sign extended
     RMH(RegId),  // [0x32] Read memory half (16-bit) to ACC

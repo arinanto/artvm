@@ -93,9 +93,14 @@
     ; sign-extended, while the WM* stores write the low 8/16/32/64 bits of ACC.
     ; Memory is byte-addressed and region-tagged (ROM at 0x00 is read-only, RAM
     ; at 0x01), so a store to a ROM address traps with BusFault instead of
-    ; quietly doing nothing. Alignment is not enforced by the opcode: reading a
-    ; word from an odd address succeeds, but it is your layout's job to keep
-    ; multi-byte data aligned.
+    ; quietly doing nothing. The VM does enforce alignment, per access width and
+    ; before it dispatches on the region: `addr & (len - 1)` must be 0, or the
+    ; access traps MisalignedAccess. A byte op's mask is 0 and so never traps; a
+    ; double needs an 8-aligned address, and since fetch is a 4-byte read, a jump
+    ; target that is not a multiple of 4 fails on the next step rather than at
+    ; the jump. ArtISA still lets you place data anywhere -- nothing assembles it
+    ; for you -- but an unaligned multi-byte access is now a trap, not a subtle
+    ; wrong answer. See asm/examples/misaligned.asm.
     RMB {rs1: reg}  => $le(0x30`8 @ rs1 @ 0`19)
     RMBS {rs1: reg} => $le(0x31`8 @ rs1 @ 0`19)
     RMH {rs1: reg}  => $le(0x32`8 @ rs1 @ 0`19)

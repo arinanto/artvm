@@ -19,6 +19,10 @@ pub enum Trap {
     JumpRelativeToBeyondAddress,
     OutOfBoundAccess,
     BusFault,
+    /// `addr & (len - 1) != 0` on a load, a store, or an instruction fetch, which
+    /// is a 4-byte load at `PC`. Raised by `Memory::read`/`Memory::write` before
+    /// the region is dispatched, so this outranks `BusFault` on a ROM store. A
+    /// byte access has no alignment to violate and cannot produce it.
     MisalignedAccess,
     MaxAllowedCycleExceeded,
     UnimplementedFeature,

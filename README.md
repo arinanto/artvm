@@ -11,10 +11,12 @@ assembler's opcode table in `asm/artisa.inc`. Working and teaching conventions l
 
 **It runs real programs end to end, memory included.** The default image is Collatz(27) plus
 a sampler of every instruction class; it assembles, loads, executes 1971 instructions,
-halts, and dumps the machine state. Two further examples cover what the VM gained next:
-`romdata.asm` reads 32-bit blobs out of ROM and round-trips a value through RAM, and
+halts, and dumps the machine state. Three further examples cover what the VM gained next:
+`romdata.asm` reads 32-bit blobs out of ROM and round-trips a value through RAM,
 `matmul.asm` loads two 3x3 matrices from a 64-bit ROM blob and multiplies them with
-self-modifying code staged into RAM.
+self-modifying code staged into RAM, and `misaligned.asm` runs into
+`Trap::MisalignedAccess` on purpose, because `Memory` now enforces per-width alignment on
+every access.
 
 - `Cpu`: `ACC` + `r0`–`r31` (all `u64`), `PC`, `SP`, `LR`, an interval timer `it` and a
   halted flag. `step` reads the word at `PC` — bounds-checked, little-endian — executes it,
@@ -30,6 +32,8 @@ self-modifying code staged into RAM.
   (the image is loaded at offset 0), RAM at `0x01` (256 MiB in `main`), MMIO at `0x02`
   (not dispatched yet). ROM rejects stores with `BusFault`; `step` fetches the instruction
   through the same path as a load, so RAM is executable and the PC may point into it.
+  That path also checks alignment: an access must sit on a multiple of its own width, and
+  the check runs before the region is dispatched.
 - `main` loads the image, unpauses, runs with a 64 Ki-instruction budget, then prints
   `Cpu`. A completed run prints the dump and exits 0; a trap prints the dump, then
   `VM Error: UnrecoverableExecutionError(...)` on stderr, and exits 1.
@@ -61,13 +65,14 @@ at the top of `asm/examples/collatz.asm` decodes every number here.
 ```
 src/instruction.rs   ISA spec (module docs), Instruction enum, decode
 src/cpu.rs           Machine state, NextStep, step, run, interval timer, Display dump
-src/memory.rs        Region-tagged address space, ROM/RAM/MMIO, bounds checks
+src/memory.rs        Region-tagged address space, ROM/RAM/MMIO, alignment and bounds checks
 src/error.rs         Trap and VmError
 src/main.rs          Entry point: load image, run, print state
 asm/artisa.inc       customasm rules — the assembler's copy of the opcode table
 asm/examples/        hello.asm (smoke test), collatz.asm (register instruction sampler),
                      romdata.asm (ROM blobs, byte and word reads, RAM round-trip),
-                     matmul.asm (blob-loaded matrices, RAM-staged self-modifying code)
+                     matmul.asm (blob-loaded matrices, RAM-staged self-modifying code),
+                     misaligned.asm (per-width alignment, a run that traps on purpose)
 ```
 
 ## Build
@@ -85,7 +90,8 @@ directory. `*.bin` is gitignored — assemble before the first run, or `main` ex
 the command you need.
 
 Every example's header states the exact machine state `cargo run` should print, register by
-register. That comparison is the only test the project has today.
+register — and `misaligned.asm`, which is meant to fail, states the trap it dies on. That
+comparison is the only test the project has today.
 
 ## ISA at a glance
 
@@ -127,6 +133,16 @@ Semantics that are decided now, and easy to get wrong:
   the next `step`, one instruction later. `JRA` validates its arithmetic (`checked_mul`,
   `checked_add_signed`) but not the target's shape: an `ACC` that lands mid-word is caught
   by the next `step` too.
+- **Alignment is per access width, and checked before the region.** `Memory::read` and
+  `Memory::write` reject `addr & (len - 1) != 0` for lengths of 1, 2, 4 and 8 with
+  `Trap::MisalignedAccess`, ahead of any region dispatch — so a misaligned store to ROM
+  reports `MisalignedAccess`, not `BusFault`, and RAM is never touched on a bad store. A
+  byte access has mask 0 and so can never trap. Because fetch is a 4-byte read of `PC`, the
+  same rule covers instruction fetch: a jump to a non-multiple of 4 is accepted by the jump
+  and then traps on the next `step`, before anything is decoded. `MisalignedAccess` is
+  therefore not confined to `RM*`/`WM*`. Nothing enforces alignment at assembly time —
+  `#align` in the examples is the programmer's own discipline. See
+  `asm/examples/misaligned.asm` for the width table and a run that dies on it.
 - **`LPC` reads the PC and nothing else does.** It yields the address of the `LPC`
   instruction itself — the same base `JRA` and the assembler use. `LSP` yields `SP`,
   the top of RAM as set at init; `LLR` yields `LR`. Neither of those two is ever written
@@ -150,11 +166,17 @@ Semantics that are decided now, and easy to get wrong:
 
 ### Implementation
 
-- [ ] Pick an alignment policy for `RM*`/`WM*`. `Trap::MisalignedAccess` exists but is never
-      constructed, and a word read at an odd offset currently just succeeds — width problems
-      now fold into `BusFault`/`OutOfBoundAccess`, which is why `InvalidAccessWidth` is gone.
-      Fetching is equally unaligned-tolerant, so a jump to a non-word address decodes half of
-      two instructions instead of trapping.
+- [ ] Confirm the fetch consequence of the alignment policy, or mask it. `MisalignedAccess`
+      now covers instruction fetch as well, because fetch is a 4-byte `Memory::read` at `PC`:
+      a jump to a non-multiple of 4 traps on the *next* step instead of decoding half of two
+      instructions. That fell out of routing fetch through the same function and was not
+      stated as a decision, so either accept it (today's behaviour) or have the fetch path
+      mask the low bits.
+- [ ] Nothing checks alignment at assembly time. `#align` in the examples is discipline, not
+      enforcement, and the mask arithmetic assumes `Memory::read`/`write` are instantiated
+      only at widths 1, 2, 4 and 8: the const generic accepts 3 as happily as 4, where the
+      mask stops meaning anything. Either constrain the width or check data placement in the
+      assembler.
 - [ ] Dispatch MMIO: region `0x02` returns `UnimplementedFeature` instead of forwarding to
       `Memory.mmio`, which is never populated. `MmioDevice` is a trait with no implementors.
 - [ ] Validate `JTA`/`JRA` targets at jump time rather than on the next `step`. The jump
@@ -233,12 +255,12 @@ other.
 
 ### Housekeeping
 
-- [ ] 8 dead-code warnings are expected scaffolding, now that the memory opcodes use
-      `read_byte`/`read_half`/`read_word`/`read_double`/`write`: the unused `MmioDevice`
-      trait with its `mmio` field, the `DEV_*` constants, and the unconstructed
-      `Trap::MisalignedAccess`. What is gone: `InstructionError`, `VmError::Trap`,
-      `VmError::DeviceError`, `VmError::Io` and `Trap::InvalidAccessWidth` — `decode` now
-      returns `Trap` directly and every execution failure ends as
+- [ ] 7 dead-code warnings are expected scaffolding, now that the memory opcodes use
+      `read_byte`/`read_half`/`read_word`/`read_double`/`write`: the unused `MmioDevice` trait
+      with its `mmio` field, and the `DEV_*` constants. `Trap::MisalignedAccess` is no longer
+      among them — `Memory::read`/`write` construct it. What is gone: `InstructionError`,
+      `VmError::Trap`, `VmError::DeviceError`, `VmError::Io` and `Trap::InvalidAccessWidth` —
+      `decode` now returns `Trap` directly and every execution failure ends as
       `VmError::UnrecoverableExecutionError`.
 - [ ] Faults carry no context. `Trap` variants have no `pc` and no offending `word`, so
       `VM Error: UnrecoverableExecutionError(IllegalInstruction)` names the kind of failure

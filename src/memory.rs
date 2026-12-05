@@ -29,6 +29,14 @@ pub trait MmioDevice {
 /// RAM `0x01`, MMIO `0x02`) and the low 56 bits are the offset inside it. Reads
 /// and writes dispatch on the region, so a load and an instruction fetch take
 /// the same path — which is what makes RAM executable.
+///
+/// Both paths share one alignment rule, checked before the region is dispatched:
+/// an access must sit on a multiple of its own width. A misaligned store to ROM
+/// is therefore `MisalignedAccess` and never `BusFault`, and RAM is not touched.
+/// The region tag lives in bits 63..56 and cannot affect the verdict; alignment
+/// is a property of the offset alone. Fetching is `read::<4>` at `PC`, so the
+/// rule reaches jumps too: a target that is not a multiple of 4 traps on the
+/// next step, before anything is decoded.
 pub struct Memory {
     rom: Box<[u8]>, // [0x0000_0000_0000_0000 .. 0x0000_0000_03FF_FFFF] 64 MiB read-only memory where the first program is loaded on VM start
     ram: Box<[u8]>, // [0x0100_0000_0000_0000 .. + ram.len()] Main memory configurable up to 64 PiB address wise (almost impossible on real machine) during startup
@@ -64,8 +72,23 @@ impl Memory {
         addr & OFFSET_MASK
     }
 
+    /// Reads `LEN_USIZE` bytes at `addr`, borrowing them straight out of the
+    /// region rather than copying them out.
+    ///
+    /// # Alignment
+    ///
+    /// `addr` must be a multiple of `LEN_USIZE`, i.e. `addr & (LEN_USIZE - 1)`
+    /// must be 0, or the access traps `MisalignedAccess` before the region is
+    /// even looked at. The mask arithmetic assumes a power-of-two width: all
+    /// callers use 1, 2, 4 or 8, and nothing here rejects 3.
+    ///
+    /// # Errors, in the order they are decided
+    ///
+    /// `MisalignedAccess`, `UnsupportedHost` (offset does not fit a `usize`),
+    /// `UnimplementedFeature` (MMIO is not dispatched yet), `BusFault`
+    /// (unassigned region), `OutOfBoundAccess` (past the end of the region).
     fn read<const LEN_USIZE: usize>(&self, addr: u64) -> Result<&[u8; LEN_USIZE], Trap> {
-        // Check guest address alignment (LEN_USIZE is 1, 2, 4, or 8)
+        // Per-width alignment, decided before the region gets a say.
         if (addr & (LEN_USIZE as u64 - 1)) != 0 {
             return Err(Trap::MisalignedAccess);
         }
@@ -92,12 +115,18 @@ impl Memory {
         Ok(slice)
     }
 
+    /// Writes `LEN_USIZE` bytes over `addr`, in place.
+    ///
+    /// Same alignment contract and same error order as [`Self::read`], with one
+    /// difference in the outcome: ROM is read-only, so a store there is a
+    /// `BusFault` — unless the address is also misaligned, in which case
+    /// `MisalignedAccess` wins, because alignment is decided first.
     fn write<const LEN_USIZE: usize>(
         &mut self,
         addr: u64,
         data: &[u8; LEN_USIZE],
     ) -> Result<(), Trap> {
-        // Check guest address alignment (LEN_USIZE is 1, 2, 4, or 8)
+        // Per-width alignment, decided before the region gets a say.
         if (addr & (LEN_USIZE as u64 - 1)) != 0 {
             return Err(Trap::MisalignedAccess);
         }

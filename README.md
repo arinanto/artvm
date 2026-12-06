@@ -4,8 +4,9 @@ A toy ISA and its virtual machine, written in Rust as a hands-on study of instru
 encoding, machine state, and the execution loop. Learning project, not a product.
 
 The ISA specification lives in the module docs at the top of `src/instruction.rs`, the
-assembler's opcode table in `asm/artisa.inc`. Working and teaching conventions live in
-`AGENTS.md`.
+assembler's opcode table in `asm/artisa.inc`, and the ISA developer guide — encoding,
+semantics, memory model, control flow, assembler usage — in `asm/README.md`. Working and
+teaching conventions live in `AGENTS.md`.
 
 ## Status
 

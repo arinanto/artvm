@@ -14,6 +14,10 @@
 ; changes with it -- Instruction::decode() is the referee, and a mismatch turns
 ; into a Trap::IllegalInstruction rather than a wrong answer.
 ;
+; README.md, next to this file, is the prose half of it: encoding, semantics,
+; memory model, control flow and the assembler's own traps, written for whoever
+; has to write or port assembly for this machine.
+;
 ; `@` concatenates bit fields left to right, so each rule reads as
 ; opcode-then-operand, the same order as the encoding table in instruction.rs.
 ; Every word is wrapped in $le() because the VM fetches little-endian
@@ -38,10 +42,14 @@
 
 #ruledef {
     ; --- I-Type (8-bit Opcode, 24-bit Immediate) ---
-    ; The immediate is signed, -8,388,608 .. 8,388,607. `i24` makes customasm
-    ; reject anything wider instead of silently truncating, and the VM
-    ; sign-extends bits 23..0 on decode. A 64-bit constant therefore needs
-    ; several instructions (there is no pseudo-instruction for it yet).
+    ; The immediate is signed, -8,388,608 .. 8,388,607, and the VM sign-extends
+    ; bits 23..0 on decode. customasm's `i24` is looser than the instruction is:
+    ; it accepts any 24-bit pattern, -8,388,608 .. 16,777,215, so `LDI #0xFFFFFF`
+    ; emits the same word as `LDI #-1` and the VM sees -1, not 16,777,215. Only
+    ; above 0xFFFFFF (or below -8,388,608) is a literal an assembly error, so an
+    ; over-eager positive constant is not caught for you -- write negatives as
+    ; negatives. A 64-bit constant therefore needs several instructions (there is
+    ; no pseudo-instruction for it yet).
     LDI #{imm: i24}  => $le(0x01`8 @ imm`24)
     ADDI #{imm: i24} => $le(0x02`8 @ imm`24)
     SUBI #{imm: i24} => $le(0x03`8 @ imm`24)
@@ -54,8 +62,12 @@
     ; assembler divides by four. `$` is the address of the jump instruction
     ; itself, and the VM uses that same base: while a jump executes, its PC
     ; still holds the jump's own address, so the offset needs no extra bias on
-    ; either side. The assertion is documentation as much as a check: a target
-    ; further than +-8 MiB cannot fit in 24 bits.
+    ; either side. The assertion is documentation as much as a check: the field
+    ; counts *words*, so -8,388,608 .. 8,388,607 of them, which is about +-32 MiB
+    ; of reach. Nothing checks that `target - $` is a multiple of 4, and the
+    ; division truncates, so an unaligned label silently assembles a jump into
+    ; the middle of a word -- which the next fetch then traps on. Keep code
+    ; word-aligned.
     ;
     ; JRA, in the zero-operand group, is this same computation with the offset
     ; taken from ACC instead of from the instruction word: words, relative to
@@ -92,16 +104,21 @@
     ; (`LDI #label` / `STA rN`) and pass that register. Widths are byte (8),
     ; half (16), word (32) and double (64); the S suffix on a load reads
     ; sign-extended, while the WM* stores write the low 8/16/32/64 bits of ACC.
-    ; Memory is byte-addressed and region-tagged (ROM at 0x00 is read-only, RAM
-    ; at 0x01), so a store to a ROM address traps with BusFault instead of
-    ; quietly doing nothing. The VM does enforce alignment, per access width and
-    ; before it dispatches on the region: `addr & (len - 1)` must be 0, or the
-    ; access traps MisalignedAccess. A byte op's mask is 0 and so never traps; a
-    ; double needs an 8-aligned address, and since fetch is a 4-byte read, a jump
-    ; target that is not a multiple of 4 fails on the next step rather than at
-    ; the jump. ArtISA still lets you place data anywhere -- nothing assembles it
-    ; for you -- but an unaligned multi-byte access is now a trap, not a subtle
-    ; wrong answer. See asm/examples/misaligned.asm.
+    ; Memory is byte-addressed and region-tagged: ROM at 0x00 is read-only, RAM
+    ; at 0x01 is readable, writable and executable, and 0x02 is device slots
+    ; (slot in bits 55..48, offset in the low 48; slot 0 is the StdoutDevice's
+    ; character port at offset 0). A store to a ROM address traps with BusFault
+    ; instead of quietly doing nothing, and an access at or past a device's
+    ; size() traps OutOfBoundAccess in Memory before the device is called.
+    ;
+    ; The VM does enforce alignment, per access width and before it dispatches
+    ; on the region: `addr & (len - 1)` must be 0, or the access traps
+    ; MisalignedAccess. A byte op's mask is 0 and so never traps; a double needs
+    ; an 8-aligned address, and since fetch is a 4-byte read, a jump target that
+    ; is not a multiple of 4 fails on the next step rather than at the jump.
+    ; ArtISA still lets you place data anywhere -- nothing assembles it for you
+    ; -- but an unaligned multi-byte access is now a trap, not a subtle wrong
+    ; answer. See asm/examples/misaligned.asm.
     RMB {rs1: reg}  => $le(0x30`8 @ rs1 @ 0`19)
     RMBS {rs1: reg} => $le(0x31`8 @ rs1 @ 0`19)
     RMH {rs1: reg}  => $le(0x32`8 @ rs1 @ 0`19)
@@ -117,7 +134,8 @@
     ; --- Register ALU & Transfer (R-Type: 8-bit Opcode, 5-bit Rs1, 19-bit 0) ---
     ; ACC is the implicit destination of every operation, with Rs1 as the
     ; second operand. Four of them also write Rs1: MUL/MULS leave the high 64
-    ; bits of the product there, DIV/DIVS the remainder. Shifts take the count
+    ; bits of the product there, DIV/DIVS the remainder -- and a zero divisor is
+    ; not a trap, it yields 0 in ACC and in Rs1 alike. Shifts take the count
     ; from Rs1 (not an immediate) and trap when it exceeds 63; SHL is plain
     ; logical shift left, SHR fills with zeros, SHRS replicates the sign bit.
     LDA {rs1: reg}  => $le(0x50`8 @ rs1 @ 0`19)
@@ -143,8 +161,9 @@
     ; JTA takes an absolute *byte* address from ACC, which makes it the only
     ; jump that can leave a memory region; JRA takes a *word* offset from ACC
     ; relative to the JRA instruction itself -- the same unit and base as the
-    ; JEZ..JMP family. Neither checks the target: a misaligned or out-of-range
-    ; destination is caught by the next step, one instruction later.
+    ; JEZ..JMP family. Neither validates the destination it lands on: a
+    ; misaligned target is caught by the next fetch, one instruction later. The
+    ; one thing JRA does check is its own arithmetic -- see below.
     ;
     ; Both of them link. Before transferring control they overwrite ACC with the
     ; byte address of the instruction *after* the jump (PC + 4), which is the
@@ -172,7 +191,7 @@
     ; the only way to write position-independent code. LSP yields SP, which is
     ; set once at init to the top of RAM and never written. There is no LLR and
     ; no link register: the call/return convention is the two jumps above, and
-    ; README.md records why it was chosen.
+    ; ../README.md records why it was chosen.
     ZERO => $le(0xF0`8 @ 0`24)
     NOT  => $le(0xF1`8 @ 0`24)
     JTA  => $le(0xF2`8 @ 0`24)

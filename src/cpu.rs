@@ -22,6 +22,17 @@
 //! computes from `$`, so neither side needs a bias. `LPC` reads that same value.
 //! Nothing here subtracts 4.
 //!
+//! `JTA` and `JRA` are why "the loop is the only writer of `PC`" is not the same
+//! claim as "a branch changes nothing else": both write `ACC` themselves, with
+//! the address of the instruction after themselves -- `PC + 4`, the address the
+//! loop would have reached on a `Continue` -- and then return their branch. So
+//! `ACC` is a live output of a branching step, and `NextStep` says only where to
+//! go next. The write goes through `+ 4` rather than `checked_add` because `PC`
+//! can only hold an address a successful fetch returned, and every region ends
+//! far below the top of the address space, so the sum cannot overflow. In `JRA`
+//! the offset arithmetic runs first and can trap; that path returns before the
+//! link is written, leaving `ACC` holding the offset.
+//!
 //! Control flow and faults travel in separate channels: a taken jump is `Ok`,
 //! not a `Trap`, so `Trap` stays a fault type and `?` stays available for
 //! memory and decode failures.
@@ -88,7 +99,6 @@ pub struct Cpu<'a> {
     memory: &'a mut Memory, // Byte-addressable main memory (e.g., initialized to a fixed size like 65536)
     pc: u64,                // Program Counter: address of the instruction being executed
     sp: u64,                // Stack Pointer (not used for now)
-    lr: u64,                // Link Register (not used for now)
     it: u64,                // Interval timer: instructions left in this run's budget
     halted: bool,           // Set by HLT, cleared only by unpause()
 }
@@ -102,7 +112,6 @@ impl<'a> Cpu<'a> {
             memory, // Byte-addressable main memory (e.g., initialized to a fixed size like 65536)
             pc: 0,  // Program Counter: address of the instruction being executed
             sp: top_of_ram, // Stack Pointer init to top of RAM (not used for now)
-            lr: 0,  // Link Register (not used for now)
             it: 0,  // armed by run(); unreachable from bytecode
             halted: true, // init stays halted until the caller unpauses it
         }
@@ -306,7 +315,11 @@ impl<'a> Cpu<'a> {
                 self.acc = !self.acc;
                 Ok(NextStep::Continue)
             }
-            Instruction::JTA => Ok(NextStep::Jump(self.acc)),
+            Instruction::JTA => {
+                let target = self.acc;
+                self.acc = self.pc + 4; // Next instruction address before the jump
+                Ok(NextStep::Jump(target))
+            }
             Instruction::JRA => {
                 let jmp_byte = self
                     .acc_i64()
@@ -318,6 +331,8 @@ impl<'a> Cpu<'a> {
                     .checked_add_signed(jmp_byte)
                     .ok_or(Trap::JumpRelativeToBeyondAddress)?;
 
+                self.acc = self.pc + 4; // Next instruction address before the jump
+
                 Ok(NextStep::Jump(target))
             }
             Instruction::LPC => {
@@ -326,10 +341,6 @@ impl<'a> Cpu<'a> {
             }
             Instruction::LSP => {
                 self.acc = self.sp;
-                Ok(NextStep::Continue)
-            }
-            Instruction::LLR => {
-                self.acc = self.lr;
                 Ok(NextStep::Continue)
             }
             Instruction::HLT => {

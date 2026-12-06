@@ -115,5 +115,7 @@
 ;   * A jump to a non-multiple of 4 traps MisalignedAccess at the fetch, not
 ;     at the jump. Fetching is a 4-byte read through the same function, so
 ;     JTA to a label + 2 is accepted by JTA (it validates nothing) and then
-;     fails on the next step, with PC still on the JTA. This is the one place
-;     where the "unaligned access" policy reaches further than RM*/WM*.
+;     fails on the next step, with PC on the misaligned target and ACC already
+;     holding the link JTA wrote -- the branch is committed, and the link with
+;     it, before anything looks at where it landed. This is the one place where
+;     the "unaligned access" policy reaches further than RM*/WM*.

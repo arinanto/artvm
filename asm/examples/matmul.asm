@@ -146,10 +146,11 @@
     ADDI #8
     STA r29                 ; r29 = &B-field = entry + 8
 
-; r22 is the return address the engine jumps back to. There is no call stack
-; and `lr` has no instruction that would use it, so the return address is
-; passed in a register by hand -- set once, since all 27 calls return to the
-; same place.
+; r22 is the return address the engine jumps back to. JTA does link -- it drops
+; the address of the next instruction into ACC on the way -- but the engine's
+; first instruction is `LDA r0`, which would destroy it, so using that link would
+; cost a `STA r22` on every one of the 27 entries. One store in a register for 27
+; uses is the cheaper side of that trade.
     LDI #k_ret
     STA r22
 
@@ -436,10 +437,19 @@ next_element:
 
 ; A label, then the grid it labels. Each routine takes its argument in a
 ; register -- r21 a string address for print_str, r18 a RAM base for
-; print_matrix -- because ACC already has a job: JTA jumps to it. So a call is
-; six instructions: two to set the argument, two to set the return address,
-; the target, and JTA. A linking jump would remove the return-address pair and
-; free r22 (README, "call/return").
+; print_matrix -- because ACC already has two jobs at a call site: JTA takes its
+; target from it and then overwrites it with the return address. So a call here
+; is six instructions: two to set the argument, two to set the return address,
+; the target, and JTA.
+;
+; The `LDI #ret / STA r22` pair is now redundant, since JTA hands the callee the
+; same address in ACC, but only a caller can see the saving: the callee's first
+; instruction clobbers ACC, so it would have to open with `STA r22` instead. Six
+; call sites would lose two instructions each and the two routines would gain one
+; per entry -- a net six instructions across the whole print phase, not enough to
+; be worth re-deriving the step counts and the dump this file documents to the
+; instruction. README.md has the general rule: a link pays in proportion to call
+; sites per routine.
     LDI #label_a
     STA r21                 ; argument: the string
     LDI #ret_label_a

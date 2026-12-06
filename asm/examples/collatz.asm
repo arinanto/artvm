@@ -38,11 +38,13 @@
 
 ; --- JTA takes a byte address; relative jumps take word offsets ---
 ; The block between the jump and the label must never execute: it would
-; overwrite the sentinel 0x7777 with 0xBAD.
+; overwrite the sentinel 0x7777 with 0xBAD. JTA also links, dropping the address
+; of the next instruction into ACC on the way, so the `LDI #27` below is a load
+; and not a survival of the target.
     LDI #0x7777
     STA r5
-    LDI #after_jta              ; ACC = absolute byte address
-    JTA
+    LDI #after_jta              ; ACC = the jump target
+    JTA                         ; ...and ACC becomes the return address
     LDI #0x0BAD                 ; unreachable
     STA r5
 after_jta:

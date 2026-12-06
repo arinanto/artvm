@@ -59,7 +59,8 @@
     ;
     ; JRA, in the zero-operand group, is this same computation with the offset
     ; taken from ACC instead of from the instruction word: words, relative to
-    ; the jump itself, but computed at runtime.
+    ; the jump itself, but computed at runtime. Like JTA, it links -- see the
+    ; zero-operand block below for what that writes into ACC.
     JEZ {target: u32} => {
         offset = (target - $) / 4
         $assert(offset >= -0x800000 && offset <= 0x7FFFFF)
@@ -145,19 +146,38 @@
     ; JEZ..JMP family. Neither checks the target: a misaligned or out-of-range
     ; destination is caught by the next step, one instruction later.
     ;
-    ; LPC/LSP/LLR copy a machine register into ACC. LPC yields the address of
-    ; the LPC instruction itself (its own address while it executes), the base
-    ; JRA and the assembler both use -- it is the only way to read the PC, and so the only
-    ; way to write position-independent code. LSP yields SP, which is set once
-    ; at init to the top of RAM and never written. LLR yields LR, which nothing
-    ; writes either: it reads 0 until a linking instruction exists. See the
-    ; link-register note in README.md before relying on LLR.
+    ; Both of them link. Before transferring control they overwrite ACC with the
+    ; byte address of the instruction *after* the jump (PC + 4), which is the
+    ; return address: `LDI #routine / JTA` is a call, `STA rRA` at the top of the
+    ; routine saves the link, and `LDA rRA / JTA` is the return. Four things
+    ; follow, and they are the ones worth keeping in mind:
+    ;   * the target is read out of ACC first, so ACC cannot also carry an
+    ;     argument into a call -- arguments go in registers, the way matmul.asm
+    ;     passes them in r21 and r18;
+    ;   * the link is written on every JTA and JRA that reaches its jump,
+    ;     unconditionally: a routine that calls something has to save its own
+    ;     incoming link before it does, and a result cannot come back in ACC,
+    ;     because the returning jump's link lands there too. One slot, no stack;
+    ;   * the link is a byte address in both, even though JRA's offset is in
+    ;     words, so a return is `JTA`, never `JRA`;
+    ;   * the link is written before the target is looked at, so a jump to a bad
+    ;     address is committed and ACC already holds the return address by the
+    ;     time the next fetch traps.
+    ; JRA reads and multiplies ACC before it writes the link, so an offset that
+    ; overflows traps with ACC untouched; JTA has nothing to check at all.
+    ;
+    ; LPC/LSP copy a machine register into ACC. LPC yields the address of the
+    ; LPC instruction itself (its own address while it executes), the base JRA
+    ; and the assembler both use -- it is the only way to read the PC, and so
+    ; the only way to write position-independent code. LSP yields SP, which is
+    ; set once at init to the top of RAM and never written. There is no LLR and
+    ; no link register: the call/return convention is the two jumps above, and
+    ; README.md records why it was chosen.
     ZERO => $le(0xF0`8 @ 0`24)
     NOT  => $le(0xF1`8 @ 0`24)
     JTA  => $le(0xF2`8 @ 0`24)
     JRA  => $le(0xF3`8 @ 0`24)
     LPC  => $le(0xF4`8 @ 0`24)
     LSP  => $le(0xF5`8 @ 0`24)
-    LLR  => $le(0xF6`8 @ 0`24)
     HLT  => $le(0xFF`8 @ 0`24)
 }

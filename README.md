@@ -19,13 +19,14 @@ self-modifying code staged into RAM, and prints all three matrices through the
 `Trap::MisalignedAccess` on purpose, because `Memory` now enforces per-width alignment on
 every access.
 
-- `Cpu`: `ACC` + `r0`–`r31` (all `u64`), `PC`, `SP`, `LR`, an interval timer `it` and a
+- `Cpu`: `ACC` + `r0`–`r31` (all `u64`), `PC`, `SP`, an interval timer `it` and a
   halted flag. `step` reads the word at `PC` — bounds-checked, little-endian — executes it,
   and returns `Result<NextStep, Trap>`. `run` commits that result: `NextStep::Continue` adds
   4 to `PC`, `NextStep::Jump(addr)` loads `addr` verbatim. `PC` therefore holds the address
-  of the instruction being executed, never the next one. `SP` and `LR` are never written by
-  any instruction — see the pending decision below.
-- `decode` covers all 43 assigned opcodes and `step` implements all of them; the match has
+  of the instruction being executed, never the next one. `SP` is never written by any
+  instruction; a call's return address lives in `ACC`, put there by the jump that made the
+  call — see the call/return section below.
+- `decode` covers all 42 assigned opcodes and `step` implements all of them; the match has
   no catch-all arm, so an unimplemented variant would not compile. An unassigned opcode is
   a `Trap::IllegalInstruction` with no payload yet — no panic. There is no `encode`:
   going from instructions back to bytes is customasm's job.
@@ -106,9 +107,9 @@ are 64-bit and region-tagged (bits 63..56 select ROM, RAM or MMIO).
 | Jumps        | `0x20`–`0x24`          | 8-bit opcode, 24-bit signed **word** offset        |
 | Memory       | `0x30`–`0x3A`          | 8-bit opcode, 5-bit register, 19 bits unused       |
 | Register     | `0x50`–`0x5D`          | 8-bit opcode, 5-bit `Rs1`, 19 bits unused          |
-| Zero-operand | `0xF0`–`0xF6`, `0xFF`  | 8-bit opcode, 24 bits unused                       |
+| Zero-operand | `0xF0`–`0xF5`, `0xFF`  | 8-bit opcode, 24 bits unused                       |
 
-43 assigned, 213 free. `0x00` is deliberately unassigned and traps.
+42 assigned, 214 free. `0x00` is deliberately unassigned and traps.
 
 Semantics that are decided now, and easy to get wrong:
 
@@ -123,6 +124,15 @@ Semantics that are decided now, and easy to get wrong:
   is the exception: it takes an absolute byte address from `ACC`. `JRA` keeps the unit and
   the base but takes the offset from `ACC`, so it can be computed at runtime; being
   relative, it cannot leave a memory region — only `JTA` can.
+- **The two computed jumps link.** `JTA` and `JRA` write the address of the following
+  instruction (`PC + 4`, a byte address) into `ACC` before transferring control, so
+  `LDI #routine; JTA` is a call and `LDA rRA; JTA` is the return. Four things follow:
+  the target is read out of `ACC` first, so an argument cannot ride in `ACC`; the link is
+  written unconditionally, so a routine that calls something must save its own incoming
+  link before it does; a function cannot return a result in `ACC`, because the returning
+  `JTA` overwrites it with a fresh link; and the link is a byte address even for `JRA`,
+  whose offset is in words, so a return is `JTA`. One slot, no stack — nesting depth is
+  still the programmer's registers.
 - **Arithmetic wraps.** `ADD`/`SUB`/`MUL` and their immediate forms use wrapping ops; there
   is no flags register and no overflow trap.
 - **Division by zero yields 0**, AArch64 style, rather than trapping. `DIV`/`DIVS` leave the
@@ -131,9 +141,11 @@ Semantics that are decided now, and easy to get wrong:
 - **`SHR` is logical, `SHRS` is arithmetic, `SHL` is logical.** A shift count above 63 is
   `Trap::IllegalOperand`; counts are `u64`, so negative is unrepresentable.
 - **`JTA` is unvalidated** at jump time; a misaligned or out-of-range target is caught by
-  the next `step`, one instruction later. `JRA` validates its arithmetic (`checked_mul`,
-  `checked_add_signed`) but not the target's shape: an `ACC` that lands mid-word is caught
-  by the next `step` too.
+  the next `step`, one instruction later — with the link already written, so the fault
+  leaves `ACC` holding the return address rather than the bad target. `JRA` validates its
+  arithmetic (`checked_mul`, `checked_add_signed`) before writing its link, so an overflow
+  trap there leaves `ACC` holding the offset, and not the target's shape either way: an
+  `ACC` that lands mid-word is caught by the next `step` too.
 - **Alignment is per access width, and checked before the region.** `Memory::read` and
   `Memory::write` reject `addr & (len - 1) != 0` for lengths of 1, 2, 4 and 8 with
   `Trap::MisalignedAccess`, ahead of any region dispatch — so a misaligned store to ROM
@@ -145,18 +157,20 @@ Semantics that are decided now, and easy to get wrong:
   `#align` in the examples is the programmer's own discipline. See
   `asm/examples/misaligned.asm` for the width table and a run that dies on it.
 - **`LPC` reads the PC and nothing else does.** It yields the address of the `LPC`
-  instruction itself — the same base `JRA` and the assembler use. `LSP` yields `SP`,
-  the top of RAM as set at init; `LLR` yields `LR`. Neither of those two is ever written
-  by an instruction, so `LLR` reads 0 and a software stack has to live in a general
-  register — see the pending decision below.
+  instruction itself — the same base `JRA` and the assembler use, and the manual link
+  (`LPC; ADDI #8`) that the computed jumps replaced. `LSP` yields `SP`, the top of RAM as
+  set at init, which no instruction moves: a software stack has to live in a general
+  register, and a return address lives in `ACC`, not on a stack.
 - **RAM is executable.** The instruction word is read through the same region-tagged path
   as a load, so the PC may point into region `0x01`. ROM stores trap, which keeps a
   program's own image immutable; RAM has no such protection, which is what makes
   self-modifying code possible at all.
 - **A step either advances or branches, never both.** `NextStep::Continue` adds 4 to `PC`,
   `NextStep::Jump(addr)` assigns it, and nothing else writes `PC` — no `-4` compensation
-  anywhere. A taken jump is `Ok`, not a `Trap`: control flow and faults travel in separate
-  channels, so `?` inside `step` stays reserved for memory and decode failures.
+  anywhere. A branch is not a state-free step, though: `JTA`/`JRA` write their link
+  into `ACC` before returning it. A taken jump is `Ok`, not a `Trap`: control flow and
+  faults travel in separate channels, so `?` inside `step` stays reserved for memory and
+  decode failures.
 - **`it` is the budget, and it is spent per instruction.** `run(max_cycle)` arms it, `step`
   refuses to begin a cycle once it reaches 0 (`Trap::MaxAllowedCycleExceeded`), and `run`
   spends one tick per instruction — branches included, so an infinite `JMP #0` is caught
@@ -183,55 +197,66 @@ Semantics that are decided now, and easy to get wrong:
 - [ ] Validate `JTA`/`JRA` targets at jump time rather than on the next `step`. The jump
       helpers already return a `Result` and already hold the final byte address, so both the
       alignment check (`MisalignedAccess`) and a region check can be reported there instead
-      of surfacing one instruction later as a fetch fault.
+      of surfacing one instruction later as a fetch fault. Doing it also moves where the
+      link is written: checked-then-linked would leave `ACC` holding the bad target at the
+      fault, as before the link existed, while today the link is already in place. Pick one
+      and say why.
+- [ ] Give the new call convention an example. `matmul.asm` predates the link and keeps its
+      manual `r22` pairs, and nothing anywhere exercises `JRA` at all, so both exist only as
+      prose. A two-deep nest — `LDI #f; JTA`, `STA rRA` at entry, call `g`, then
+      `LDA rRA; JTA` — would pin save-on-entry, the clobber order, and the fact that a
+      return's own link lands in `ACC`.
 - [ ] Tests. `cargo test` runs zero, partly because the crate is binary-only — integration
       tests need `src/lib.rs` plus a thin `main.rs`. Without an `encode` the cheap check is
-      no longer a round trip: it is a table of `word -> Instruction` cases over all 43
+      no longer a round trip: it is a table of `word -> Instruction` cases over all 42
       opcodes, plus the example dumps as golden values. The control-flow unit matters more
       today: a taken `Jxx` must land exactly on its label and a not-taken one on `pc + 4`
       (the off-by-one-word bug this loop already had), `JMP #0` must burn the budget rather
-      than escape it, and `HLT` must leave `PC` one word past the end. `NextStep` is private,
-      so these belong in `#[cfg(test)] mod tests` inside `cpu.rs`.
+      than escape it, and `HLT` must leave `PC` one word past the end. The link needs the
+      same treatment: `JTA` and `JRA` must each land on their target with `ACC` equal to
+      their own address + 4, and `JRA` must leave `ACC` alone when its offset overflows.
+      `NextStep` is private, so these belong in `#[cfg(test)] mod tests` inside `cpu.rs`.
 
-### Pending decision: the link register (`lr`)
+### Decided: no link register — the computed jumps link instead
 
-`lr` exists in `Cpu`, `LLR` copies it into `ACC`, and **nothing writes it**, so `LLR`
-always reads 0. The return half of a call/return convention already works — `LLR; JTA`
-lands on whatever address LR holds — but the write half does not exist. `sp` is in the same
-state: initialised to the top of RAM, never moved. So the ISA carries the dead hardware for
-both stock answers to "where does a return address live" (a register, as in ARM `x30` /
-RISC-V `ra`; a stack, as in x86's `call`) without committing to either.
+`lr` and `LLR` are gone. `SP` is left as the only readable machine register no instruction
+writes, and the return address of a call now lives in `ACC`: `JTA` and `JRA` write the
+address of the instruction after themselves (`PC + 4`, a byte address) into `ACC` and then
+transfer control. The call is `LDI #routine; JTA`; the return is `LDA rRA; JTA`.
 
-The real question is not "when do I set LR" but "where does the return address live, and
-what happens to it when a routine calls something else". Options, cheapest first:
+Of the three options that were on the table — manual links only, a new linking-jump opcode, or
+leaving a dead register in place — this takes the deletion from the first and the write half
+of the second, without spending an opcode: the write half landed on the only two instructions
+that can transfer to a computed address. What it buys is the `LDI #ret; STA rRA` pair at
+every call site. What it costs is a `STA rRA` at the top of any routine that touches `ACC`
+before returning — which, since the target has to be read out of `ACC` first, means every
+routine that calls anything.
 
-1. **Manual links, then delete `lr` and `LLR`.** `LPC` makes it writable by hand:
-   `LPC; ADDI #8; STA rRA` is a link and `LDA rRA; JTA` is the return. No new opcode,
-   nesting is explicit because the programmer picks the slot, and this is precisely what
-   `matmul.asm` already does with `r22`. Costs 3 instructions per call site and one
-   register per nesting level.
-2. **Add a linking jump.** One opcode that puts the address of the next instruction into
-   LR and then jumps; the call becomes 1 instruction and the return stays 2. Requires a
-   shape decision: relative like `JRA` (cheap, cannot leave a region) or absolute like
-   `JTA` (required to call from RAM back into ROM), or both.
-3. **Leave it.** `LLR` keeps returning 0 and every reader has to work out why.
+The consequences look like omissions and are not:
 
-Questions to settle before either:
+- **One slot, unconditionally overwritten.** No stack, and nothing detects the clobber. A
+  routine that calls something must save its incoming link before its first `JTA`/`JRA`;
+  nesting depth is the programmer's registers, exactly as `matmul.asm` already does it with
+  `r22`. Recursion still needs a software stack, and `SP` still never moves.
+- **No return values in `ACC`.** Every return path is `LDA rRA; JTA`, and that `JTA` links:
+  on the way out it overwrites `ACC` with the address after itself. Results come back in
+  registers, or in RAM as `matmul.asm` does. Nothing in the ISA can return a value in `ACC`.
+- **The link is a byte address in both jumps**, even though `JRA`'s offset is in words. A
+  return is `JTA`, never `JRA`.
+- **`JTA` cannot carry an argument.** It reads its target out of `ACC` and then overwrites
+  it, so arguments travel in registers — `r21` and `r18` in `matmul.asm`.
+- **The link precedes validation.** `JTA` checks nothing, so a bad target is caught by the
+  next fetch with the link already in `ACC`; `JRA` traps on offset overflow *before* writing
+  its link, so that path leaves `ACC` holding the offset.
 
-- Can `STA` write `lr`, i.e. is it addressable like a register, or is a linking jump the
-  only way in? Today neither: `reg!` only reaches `r0`–`r31`.
-- Does a link overwrite `lr` unconditionally? If it does, a routine that itself calls
-  something must save the incoming value first, and nothing can detect the clobber — no
-  frame, no stack, and `sp` never moves.
-- Is recursion in scope? One register holds one return address, so recursion needs a
-  software stack, which needs a writable stack pointer (or a GPR standing in for one).
-
-Cost check from the code that exists: `matmul.asm` calls two routines from six call
-sites, and one invocation costs 8 instructions (argument, return address, target, `JTA`,
-plus `LDA rRA; JTA` to return). A link makes it 5 — the return-address pair and the
-target-plus-`JTA` pair collapse into one instruction — and frees `r22`. Still small
-change at six sites; it starts to pay when call sites multiply — dispatch tables,
-interpreters, staged routines calling each other.
+Cost check against the code that exists: `matmul.asm` calls two leaf routines from six call
+sites, 8 instructions per invocation today (argument, return address, target, `JTA`, plus
+`LDA rRA; JTA` to return). With the link those six sites drop 12 instructions and the two
+routines gain 6 `STA` prologues — a net 6, which is the honest reason that example still
+uses the manual pair: not enough to be worth re-deriving the step counts and the dump it
+documents. The staged engine is the other shape, 27 entries from a single site, so one
+`STA r22` in the driver amortises 27 ways and beats a save on every entry. The link pays in
+proportion to call sites per routine, and costs one save per invocation.
 
 ### ISA decisions still open
 
@@ -245,7 +270,7 @@ interpreters, staged routines calling each other.
       below rather than re-adding a field to one variant only.
 - [ ] `MUL`/`MULS` clobber `Rs1` with the high half and `DIV`/`DIVS` with the remainder,
       while `DIVI` discards it. That was an opcode-budget compromise made when the space
-      looked tight; with 213 opcodes free, `MOD`/`MULH` cost nothing and would make the
+      looked tight; with 214 opcodes free, `MOD`/`MULH` cost nothing and would make the
       operand non-destructive.
 - [ ] `run(max_cycle)` re-arms `it` on every call, so two calls get two full budgets, and it
       reports nothing about consumption: neither cycles used nor the remaining `it` leaves
@@ -254,7 +279,7 @@ interpreters, staged routines calling each other.
       private and reset per call.
 - [ ] Write down the block reservations and what the free ranges are held for
       (`ANDI`/`ORI`/`XORI` near `0x06`, the rest of `0x25`–`0x2F`, `0x3B`–`0x4F`,
-      `0x5E`–`0xEF`, `0xF7`–`0xFE`), so future additions have a rule.
+      `0x5E`–`0xEF`, `0xF6`–`0xFE`), so future additions have a rule.
 
 ### Housekeeping
 

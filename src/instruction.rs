@@ -9,15 +9,25 @@
 //! Instructions are 32-bit wide: 8-bit Opcode, 5-bit Rs1, 19-bit Unused/Sub-op (R-Type)
 //!                          or: 8-bit Opcode, 24-bit Immediate (I-Type)
 //!
-//! Machine state is ACC, r0..r31, PC, SP and LR, all u64. Two of those are not
-//! written by any instruction: SP is set once at init to the top of RAM, and LR
-//! is never written at all, so `LLR` always reads 0. README.md carries the
-//! pending link-register decision; until it lands, nothing should depend on LR.
+//! Machine state is ACC, r0..r31, PC and SP, all u64. Of those four, SP is the
+//! only one no instruction writes: it is set once at init to the top of RAM and
+//! nothing moves it. There is no link register -- the return address of a call
+//! is ACC's, and the computed jumps are what put it there.
 //!
 //! Control flow has three shapes and they do not share units or bases:
 //!   * JEZ..JMP: 24-bit signed WORD offset, relative to the jump itself.
 //!   * JTA: absolute BYTE address taken from ACC.
 //!   * JRA: WORD offset taken from ACC, relative to the jump itself.
+//!
+//! JTA and JRA link: before transferring control, each overwrites ACC with the
+//! byte address of the instruction after itself (PC + 4), which is what makes
+//! `LDA rRA; JTA` a return. The target is read out of ACC first and the link
+//! written second, so ACC cannot also carry an argument into a call -- arguments
+//! travel in registers -- and JRA's offset arithmetic, the only part of the two
+//! that can fail, runs before the link is written. JTA has nothing to check at
+//! all. One slot, overwritten unconditionally: a routine that calls something
+//! must save its own incoming link before it does, and a result cannot be handed
+//! back in ACC, because the returning jump's link lands there too.
 //!
 //! Only JTA can leave a memory region, being the only absolute one. The ISA does
 //! not say when PC advances or what it holds while an instruction runs; that is
@@ -33,10 +43,12 @@
 //! own image is immutable; RAM does not, which is the only reason self-modifying
 //! code is possible.
 //!
-//! Three zero-operand instructions read a machine register into ACC: LPC gives
+//! Two zero-operand instructions read a machine register into ACC: LPC gives
 //! the address of the LPC instruction itself, LSP gives the initial stack
-//! pointer, LLR the link register. LPC is what makes position-independent code
-//! possible, and its value is the same base the relative jumps count from.
+//! pointer. LPC is what makes position-independent code possible, and its value
+//! is the same base the relative jumps count from; `LPC; ADDI #8` was the manual
+//! link before the computed jumps linked, and remains the only way to learn an
+//! address without being handed a label.
 use crate::error::Trap;
 
 // Using a type alias makes the code self-documenting.
@@ -99,16 +111,15 @@ pub enum Instruction {
     DIVS(RegId), // [0x5D] Signed divide (quotient -> ACC, rem -> Rs1)
 
     // --- Zero-Operand ---
-    // No operand fields. JTA/JRA are the two computed jumps, LPC/LSP/LLR the
-    // three machine-register reads; the module docs cover their units and why
-    // SP/LR are read-only in practice.
+    // No operand fields. JTA/JRA are the two computed jumps and both link,
+    // LPC/LSP the two machine-register reads; the module docs cover their units,
+    // what the link writes into ACC, and why nothing else can write SP.
     ZERO, // [0xF0] Zero out ACC (ACC = 0)
     NOT,  // [0xF1] Bitwise ACC NOT
-    JTA,  // [0xF2] Jump to the absolute byte address in ACC
-    JRA,  // [0xF3] Jump by ACC words, relative to this JRA itself
+    JTA,  // [0xF2] Jump to the absolute byte address in ACC; ACC = next address
+    JRA,  // [0xF3] Jump by ACC words, relative to this JRA; ACC = next address
     LPC,  // [0xF4] ACC = address of this LPC instruction (PC while it executes)
     LSP,  // [0xF5] ACC = SP (top of RAM at init, never written)
-    LLR,  // [0xF6] ACC = LR (never written, so this yields 0)
     HLT,  // [0xFF] Halt
 }
 
@@ -184,7 +195,6 @@ impl Instruction {
             0xF3 => Ok(Self::JRA),
             0xF4 => Ok(Self::LPC),
             0xF5 => Ok(Self::LSP),
-            0xF6 => Ok(Self::LLR),
             0xFF => Ok(Self::HLT),
 
             // Fallback for unimplemented or invalid opcodes

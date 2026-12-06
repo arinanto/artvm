@@ -3,7 +3,7 @@
 ; C = A * B for two 3x3 matrices, operands in a ROM blob, multiply as
 ; self-modifying code running out of RAM.
 ;
-; Four phases, because two of them need something the ISA cannot express
+; Five phases, because three of them need something the ISA cannot express
 ; directly.
 ;
 ; 1. STAGE. An 8-instruction term engine is copied from ROM into RAM by a
@@ -29,18 +29,31 @@
 ;    B += 3 into B += 2 -- the field overran to 0x4FEE0000 and the run died
 ;    on a decode error with pc inside RAM.
 ;
-; 4. UNLOAD. The results are accumulated into RAM, because a runtime driver
+; 4. PRINT.  A, B and C go to the StdoutDevice at 0x02_0000_0000_0000, one
+;    byte per WMB, so the answer appears on stdout and not only in the
+;    register dump. The device is byte-wide and write-only: any other width,
+;    any offset but 0, and any read traps. The printer walks RAM because no
+;    instruction can name a register by number -- the same wall the multiply
+;    hit -- so C stays where RUN left it at ram[0x100] and A and B are spilled
+;    beside it, at ram[0x148] and ram[0x190]; the three grids are then three
+;    consecutive 72-byte buffers that one loop prints. Decimals: two divides
+;    by 10 giving hundreds, tens, units, since every value here is 0..999.
+;
+; 5. UNLOAD. The results are accumulated into RAM, because a runtime driver
 ;    cannot name a destination register any more than it can name a source,
-;    then read back into r18..r26 so the VM's register dump shows them.
-;    main prints registers, not RAM.
+;    then read back into r18..r26 so the VM's register dump shows them too.
+;    main prints registers, not RAM, and the printed grid is now the primary
+;    view; the copy-back is kept so the dump still agrees with it.
 ;
 ; This is the one way to loop over registers in ArtISA, and it is not a win
 ; here by either measure. Measured, not estimated (bisected on Cpu::run's
-; step budget): the whole program executes 956 steps, 728 of them inside the
-; multiply loop, against 162 for the same 27 terms unrolled inline. Source
-; size is a wash at 3x3 too, ~68 lines against ~63. What does scale is the
-; driver: it does not grow with n, while an unrolled multiply grows as n^3.
-; Worth writing here because it is the mechanism itself being studied.
+; step budget): the multiply costs 728 of the 956 steps the program took
+; before it learned to print, against 162 for the same 27 terms unrolled
+; inline. Source size is a wash at 3x3 too, ~68 lines against ~63. What does
+; scale is the driver: it does not grow with n, while an unrolled multiply
+; grows as n^3. Worth writing here because it is the mechanism itself being
+; studied. Printing adds the program's remaining 1165 steps: three grids of
+; nine numbers, one byte per WMB.
 ;
 ; Assemble:  customasm asm/examples/matmul.asm     (writes .bin alongside)
 ; Run:       cargo run -- asm/examples/matmul.bin
@@ -55,6 +68,7 @@
 ;               scratch for the 18 RMD loads, and the C read-back pointer
 ;   r28         running sum, ZEROed once per output element
 ;   r29         &ram[8]: the engine's second LDA word, i.e. the B patch address
+;   r30         the StdoutDevice character register, 0x0200_0000_0000_0000
 ;
 ; Driver scratch, all dead by the copy-back:
 ;   r18 row position counter (3,2,1)   r19 elements remaining (9..0)
@@ -63,7 +77,13 @@
 ;                                          and its patch address in one
 ;   r24 copy source pointer            r25 copy destination pointer
 ;   r26 copy word count                r31 builds the RAM region tag 2^56
-;   (r30 never used, stays 0)
+;
+; Print scratch, also dead by the copy-back, and deliberately kept off r0..r17
+; (the dump should still show A and B) and off r23 (UNLOAD needs &ram[0]):
+;   r18 source pointer (ram buffer)    r19 elements remaining (9..0)
+;   r20 row counter (3,2,1)            r21 spill pointer, then print_str cursor
+;   r22 return address, both routines  r24 value being printed, then its units
+;   r25 value / 10, i.e. all but units r26 divisor 10, then a digit
 ;
 ; Each C[i][j] is sum over k of A[i][k] * B[k][j]:
 ;
@@ -71,10 +91,27 @@
 ;       4*9+5*6+6*3  4*8+5*5+6*2  4*7+5*4+6*1   =  84   69   54
 ;       7*9+8*6+9*3  7*8+8*5+9*2  7*7+8*4+9*1     138  114   90
 ;
+; Expected stdout, in this order, before the dump:
+;
+;   A =
+;   1 2 3
+;   4 5 6
+;   7 8 9
+;
+;   B =
+;   9 8 7
+;   6 5 4
+;   3 2 1
+;
+;   C =
+;   30 24 18
+;   84 69 54
+;   138 114 90
+;
 ; Expected CPU state after HLT, i.e. exactly what `cargo run` prints. The
 ; dump is hex (0x plus 16 digits); the decimal column is orientation only.
 ;
-;   PC  = 0x00000314 (788)  one word past HLT: the loop advances after it
+;   PC  = 0x00000524 (1316)  one word past HLT: the loop advances after it
 ;   ACC = 0x000000000000005a                   90   C[2][2], the last read-back
 ;
 ;   R0  .. R8  =  1 2 3 / 4 5 6 / 7 8 9            A, straight from the blob
@@ -93,7 +130,8 @@
 ;   R27 = 0x0100000000000140       &C[0] + 64   read-back pointer after 8 advances
 ;   R28 = 0x000000000000005a                   90   the sum register, left on C[2][2]
 ;   R29 = 0x0100000000000008       &ram[8]      the engine's LDA word for B
-;   R30 = 0x0000000000000000                    0   never written
+;   R30 = 0x0200000000000000   device char reg  0x0200_0000_0000_0000, set by
+;                                                   phase 4 and never moved
 ;   R31 = 0x0000000000000038                   56   the region shift, 2^56
 
 ; --- 1. Build the RAM region tag and stage the engine ---------------------
@@ -291,10 +329,168 @@ next_element:
     STA r19
     JNZ element_loop
 
-; --- 4. Copy C back into the register file ------------------------------
-; Only so `cargo run` can show the result: main dumps registers, and the
-; multiply had to store into RAM because a runtime driver cannot name a
-; destination register. 9 loads, again unrolled, for the same reason.
+; --- 4. Print A, B and C through the StdoutDevice -----------------------
+; The same character register as asm/examples/stdout.asm: region 0x02, slot 0,
+; offset 0, which is 2 << 56. r31 has held 56 since phase 1, so the constant
+; is one shift away. WMB is the only usable width -- the device takes a single
+; byte at offset 0 and traps on every other width, offset and on all reads --
+; and its low byte is ACC's low byte, so an ASCII digit is ADDI #48 away.
+    LDI #2
+    SHL r31
+    STA r30                 ; r30 = 0x0200_0000_0000_0000
+
+; Spill A then B into RAM directly behind C, in blob order. WMD's address is
+; a register, so the pointer walks by 8 while the source register name is
+; baked into each instruction -- 18 unrolled stores, for the same reason the
+; 18 loads above are unrolled.
+    LDA r23
+    ADDI #0x148
+    STA r21                 ; r21 = &A_buffer = &ram[0] + 0x148
+    LDA r0                  ; A[0][0]
+    WMD r21
+    LDA r21
+    ADDI #8
+    STA r21                 ; -> ram[0x150]
+    LDA r1                  ; A[0][1]
+    WMD r21
+    LDA r21
+    ADDI #8
+    STA r21                 ; -> ram[0x158]
+    LDA r2                  ; A[0][2]
+    WMD r21
+    LDA r21
+    ADDI #8
+    STA r21                 ; -> ram[0x160]
+    LDA r3                  ; A[1][0]
+    WMD r21
+    LDA r21
+    ADDI #8
+    STA r21                 ; -> ram[0x168]
+    LDA r4                  ; A[1][1]
+    WMD r21
+    LDA r21
+    ADDI #8
+    STA r21                 ; -> ram[0x170]
+    LDA r5                  ; A[1][2]
+    WMD r21
+    LDA r21
+    ADDI #8
+    STA r21                 ; -> ram[0x178]
+    LDA r6                  ; A[2][0]
+    WMD r21
+    LDA r21
+    ADDI #8
+    STA r21                 ; -> ram[0x180]
+    LDA r7                  ; A[2][1]
+    WMD r21
+    LDA r21
+    ADDI #8
+    STA r21                 ; -> ram[0x188]
+    LDA r8                  ; A[2][2]
+    WMD r21
+    LDA r21
+    ADDI #8
+    STA r21                 ; -> ram[0x190] = &B_buffer
+    LDA r9                  ; B[0][0]
+    WMD r21
+    LDA r21
+    ADDI #8
+    STA r21                 ; -> ram[0x198]
+    LDA r10                 ; B[0][1]
+    WMD r21
+    LDA r21
+    ADDI #8
+    STA r21                 ; -> ram[0x1A0]
+    LDA r11                 ; B[0][2]
+    WMD r21
+    LDA r21
+    ADDI #8
+    STA r21                 ; -> ram[0x1A8]
+    LDA r12                 ; B[1][0]
+    WMD r21
+    LDA r21
+    ADDI #8
+    STA r21                 ; -> ram[0x1B0]
+    LDA r13                 ; B[1][1]
+    WMD r21
+    LDA r21
+    ADDI #8
+    STA r21                 ; -> ram[0x1B8]
+    LDA r14                 ; B[1][2]
+    WMD r21
+    LDA r21
+    ADDI #8
+    STA r21                 ; -> ram[0x1C0]
+    LDA r15                 ; B[2][0]
+    WMD r21
+    LDA r21
+    ADDI #8
+    STA r21                 ; -> ram[0x1C8]
+    LDA r16                 ; B[2][1]
+    WMD r21
+    LDA r21
+    ADDI #8
+    STA r21                 ; -> ram[0x1D0]
+    LDA r17                 ; B[2][2]
+    WMD r21
+
+; A label, then the grid it labels. Each routine takes its argument in a
+; register -- r21 a string address for print_str, r18 a RAM base for
+; print_matrix -- because ACC already has a job: JTA jumps to it. So a call is
+; six instructions: two to set the argument, two to set the return address,
+; the target, and JTA. A linking jump would remove the return-address pair and
+; free r22 (README, "call/return").
+    LDI #label_a
+    STA r21                 ; argument: the string
+    LDI #ret_label_a
+    STA r22                 ; return address
+    LDI #print_str
+    JTA
+ret_label_a:
+    LDA r23
+    ADDI #0x148
+    STA r18                 ; r18 = &A_buffer
+    LDI #ret_grid_a
+    STA r22
+    LDI #print_matrix
+    JTA                     ; print_matrix(&A_buffer)
+ret_grid_a:
+    LDI #label_b
+    STA r21
+    LDI #ret_label_b
+    STA r22
+    LDI #print_str
+    JTA
+ret_label_b:
+    LDA r23
+    ADDI #0x190
+    STA r18                 ; r18 = &B_buffer
+    LDI #ret_grid_b
+    STA r22
+    LDI #print_matrix
+    JTA
+ret_grid_b:
+    LDI #label_c
+    STA r21
+    LDI #ret_label_c
+    STA r22
+    LDI #print_str
+    JTA
+ret_label_c:
+    LDA r23
+    ADDI #0x100
+    STA r18                 ; r18 = &C[0], where RUN left the product
+    LDI #ret_grid_c
+    STA r22
+    LDI #print_matrix
+    JTA
+ret_grid_c:
+
+; --- 5. Copy C back into the register file ------------------------------
+; Only so `cargo run` can show the result in the dump as well: main prints
+; registers, and the multiply had to store into RAM because a runtime driver
+; cannot name a destination register. 9 loads, again unrolled, for the same
+; reason. r23 is untouched by the print phase precisely so this can start here.
     LDA r23
     ADDI #0x100
     STA r27                 ; r27 = &C[0] in RAM
@@ -342,6 +538,95 @@ next_element:
     STA r26                 ; C[2][2]
 
     HLT
+
+; --- print_str: a NUL-terminated ROM string, one byte per WMB -----------
+; r21 = string address on entry, r22 = return address. RMB walks the string
+; byte by byte, the trailing 0 ends it -- the loop from stdout.asm, wrapped so
+; three labels cost three call sites instead of three copies.
+print_str:
+ps_loop:
+    RMB r21                 ; ACC = string[cursor]
+    JEZ ps_done             ; the 0 terminator
+    WMB r30                 ; one byte at device offset 0
+    LDA r21
+    ADDI #1
+    STA r21
+    JMP ps_loop
+ps_done:
+    LDA r22
+    JTA
+
+; --- print_matrix: nine doubles as a 3x3 grid of decimals ----------------
+; r18 = base address in RAM, r22 = return address, and it calls nothing, so
+; r22 survives the whole grid. Values are printed unpadded, one space between
+; columns and a newline per row, then a blank line to separate the grids.
+;
+; Decimal without a decimal-to-string helper: divide by 10 twice. The first
+; DIV leaves units in the divisor register (DIV puts the remainder in Rs1, one
+; of the four instructions that write a register other than ACC), the second
+; leaves tens there and the hundreds digit in ACC -- all this needs, since the
+; largest value here is 138. A leading zero is dropped by testing, never
+; printed: hundreds are skipped when zero, tens are skipped only when hundreds
+; were skipped too, units always print, which is what keeps a lone 0 as "0".
+print_matrix:
+    LDI #9
+    STA r19                 ; 9 values
+    LDI #3
+    STA r20                 ; 3 to a row
+pm_element:
+    RMD r18                 ; ACC = the next value, 8 bytes on
+    STA r24                 ; r24 = v
+    LDI #10
+    STA r26                 ; divisor 10, fresh -- DIV overwrites it
+    LDA r24
+    DIV r26                 ; ACC = v / 10, r26 = v % 10 = units
+    STA r25                 ; r25 = everything but the units digit
+    LDA r26
+    STA r24                 ; r24 = units digit
+    LDI #10
+    STA r26
+    LDA r25
+    DIV r26                 ; ACC = v / 100 = hundreds, r26 = tens
+    JEZ pm_no_hundreds      ; 0..99: there is no hundreds digit to print
+    ADDI #48                ; '0'
+    WMB r30
+    LDA r26                 ; tens, now significant
+    ADDI #48
+    WMB r30
+    JMP pm_units
+pm_no_hundreds:
+    LDA r26
+    JEZ pm_units            ; 0..9: only the units digit is left
+    ADDI #48
+    WMB r30
+pm_units:
+    LDA r24
+    ADDI #48                ; '0' + digit
+    WMB r30
+    LDA r20                 ; last column of the row?
+    SUBI #1
+    STA r20
+    JNZ pm_space
+    LDI #3
+    STA r20
+    LDI #10                 ; newline
+    WMB r30
+    JMP pm_next
+pm_space:
+    LDI #32                 ; column separator
+    WMB r30
+pm_next:
+    LDA r18
+    ADDI #8
+    STA r18                 ; next double
+    LDA r19
+    SUBI #1
+    STA r19
+    JNZ pm_element
+    LDI #10                 ; blank line between grids
+    WMB r30
+    LDA r22
+    JTA
 
 ; --- the term engine: staged into RAM and patched there ------------------
 ; Never runs where it is assembled. Its two LDA fields are the patch points;
@@ -395,6 +680,19 @@ matrices_b:
     #d64 $le(2`64)
     #d64 $le(1`64)
 matrices_end:
+
+; --- the three headings the print phase emits ---------------------------
+; Byte data with no alignment rule: print_str reads it with RMB, one byte at
+; a time, and stops at the 0. Data after HLT is never fetched.
+label_a:
+    #d "A ="
+    #d8 10, 0
+label_b:
+    #d "B ="
+    #d8 10, 0
+label_c:
+    #d "C ="
+    #d8 10, 0
 
 ; --- layout invariants the runtime addresses depend on -------------------
 ; The driver addresses the patch points as ram[0] and ram[8] and reads the

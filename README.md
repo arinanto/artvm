@@ -13,8 +13,9 @@ assembler's opcode table in `asm/artisa.inc`. Working and teaching conventions l
 a sampler of every instruction class; it assembles, loads, executes 1971 instructions,
 halts, and dumps the machine state. Three further examples cover what the VM gained next:
 `romdata.asm` reads 32-bit blobs out of ROM and round-trips a value through RAM,
-`matmul.asm` loads two 3x3 matrices from a 64-bit ROM blob and multiplies them with
-self-modifying code staged into RAM, and `misaligned.asm` runs into
+`matmul.asm` loads two 3x3 matrices from a 64-bit ROM blob, multiplies them with
+self-modifying code staged into RAM, and prints all three matrices through the
+`StdoutDevice`, and `misaligned.asm` runs into
 `Trap::MisalignedAccess` on purpose, because `Memory` now enforces per-width alignment on
 every access.
 
@@ -225,10 +226,12 @@ Questions to settle before either:
 - Is recursion in scope? One register holds one return address, so recursion needs a
   software stack, which needs a writable stack pointer (or a GPR standing in for one).
 
-Cost check from the code that exists: `matmul.asm` has one call site, where a link saves
-nothing (2 + 2 instructions today, 1 + 2 after) and frees a register. It starts to pay
-when call sites multiply — dispatch tables, interpreters, staged routines calling each
-other.
+Cost check from the code that exists: `matmul.asm` calls two routines from six call
+sites, and one invocation costs 8 instructions (argument, return address, target, `JTA`,
+plus `LDA rRA; JTA` to return). A link makes it 5 — the return-address pair and the
+target-plus-`JTA` pair collapse into one instruction — and frees `r22`. Still small
+change at six sites; it starts to pay when call sites multiply — dispatch tables,
+interpreters, staged routines calling each other.
 
 ### ISA decisions still open
 

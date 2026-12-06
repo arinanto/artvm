@@ -11,12 +11,15 @@ assembler's opcode table in `asm/artisa.inc`. Working and teaching conventions l
 
 **It runs real programs end to end, memory included.** The image `asm/examples/collatz.asm`
 assembles to is Collatz(27) plus a sampler of every instruction class; it loads, executes
-1971 instructions, halts, and dumps the machine state. Three further examples cover what
-the VM gained next: `romdata.asm` reads 32-bit blobs out of ROM and round-trips a value
-through RAM, `matmul.asm` loads two 3x3 matrices from a 64-bit ROM blob, multiplies them
-with self-modifying code staged into RAM, and prints all three matrices through the
-`StdoutDevice`, and `misaligned.asm` runs into `Trap::MisalignedAccess` on purpose, because
-`Memory` now enforces per-width alignment on every access.
+1971 instructions, halts, and dumps the machine state. Five more examples cover what the VM
+gained next: `romdata.asm` reads 32-bit blobs out of ROM and round-trips a value through
+RAM, `matmul.asm` loads two 3x3 matrices from a 64-bit ROM blob, multiplies them with
+self-modifying code staged into RAM, and prints all three matrices through the
+`StdoutDevice`, `misaligned.asm` runs into `Trap::MisalignedAccess` on purpose because
+`Memory` enforces per-width alignment on every access, `stdout.asm` is the smallest program
+that touches the device at all, and `chacha20.asm` is the largest: RFC 8439's ChaCha20, its
+block function and its encryption, both test vectors off one shared block routine, 22852
+instructions.
 
 - `Cpu`: `ACC` + `r0`–`r31` (all `u64`), `PC`, `SP`, an interval timer `it` and a
   halted flag. `step` reads the word at `PC` — bounds-checked, little-endian — executes it,
@@ -31,15 +34,18 @@ with self-modifying code staged into RAM, and prints all three matrices through 
   going from instructions back to bytes is customasm's job.
 - `Memory` is a region-tagged 64-bit address space: 64 MiB read-only ROM at region `0x00`
   (the image is loaded at offset 0), RAM at `0x01` (256 MiB in `main`), MMIO at `0x02`
-  (not dispatched yet). ROM rejects stores with `BusFault`; `step` fetches the instruction
-  through the same path as a load, so RAM is executable and the PC may point into it.
-  That path also checks alignment: an access must sit on a multiple of its own width, and
-  the check runs before the region is dispatched.
+  (one slot so far, the `StdoutDevice`). ROM rejects stores with `BusFault`; `step` fetches
+  the instruction through the same path as a load, so RAM is executable and the PC may point
+  into it. That path also checks alignment: an access must sit on a multiple of its own
+  width, and the check runs before the region is dispatched. MMIO adds one more gate ahead
+  of dispatch: an offset at or past the device's `size()` is `OutOfBoundAccess`, so a device
+  is only ever handed addresses it claims.
 - `main` takes a required `<ROM>` positional and an optional `-c/--max-cycles`, loads the
   image, unpauses, runs under that budget (1 Mi instructions by default), then prints
-  `Cpu`. A completed run prints the dump and exits 0; a trap prints the dump, then
-  `VM Error: UnrecoverableExecutionError(...)` on stderr, and exits 1; a usage error exits
-  2, reported by `clap` before the VM is constructed. See **Command line** below.
+  `Cpu`. A completed run prints the dump and exits 0; a trap prints the dump, then the
+  `VmError`'s `Display` on stderr behind a `VM Error -> ` prefix, and exits 1 — for example
+  `VM Error -> Unrecoverable execution error: MisalignedAccess`; a usage error exits 2,
+  reported by `clap` before the VM is constructed. See **Command line** below.
 
 ### Current output
 
@@ -75,7 +81,9 @@ asm/artisa.inc       customasm rules — the assembler's copy of the opcode tabl
 asm/examples/        hello.asm (smoke test), collatz.asm (register instruction sampler),
                      romdata.asm (ROM blobs, byte and word reads, RAM round-trip),
                      matmul.asm (blob-loaded matrices, RAM-staged self-modifying code),
-                     misaligned.asm (per-width alignment, a run that traps on purpose)
+                     misaligned.asm (per-width alignment, a run that traps on purpose),
+                     stdout.asm (the smallest StdoutDevice program: a string to MMIO),
+                     chacha20.asm (RFC 8439 ChaCha20 block function and encryption)
 ```
 
 ## Build
@@ -85,6 +93,8 @@ cargo build
 customasm asm/examples/collatz.asm            # writes collatz.bin next to the source
 cargo run -- asm/examples/collatz.bin         # the register sampler
 cargo run -- asm/examples/matmul.bin          # matrices printed via StdoutDevice
+cargo run -- asm/examples/stdout.bin          # smallest StdoutDevice program
+cargo run -- asm/examples/chacha20.bin        # RFC 8439 ChaCha20, both test vectors
 cargo run -- asm/examples/collatz.bin -c 100  # cut the run short, dump a live state
 cargo test                                    # 0 tests, still
 ```
@@ -94,9 +104,11 @@ required positional, so every run names its image and relative paths resolve aga
 working directory. `*.bin` is gitignored — assemble before the first run, or `main` exits
 1 with the command you need.
 
-Every example's header states the exact machine state `cargo run -- <image>.bin` should
-print, register by register — and `misaligned.asm`, which is meant to fail, states the trap
-it dies on. That comparison is the only test the project has today.
+Every example's header states what a run should produce: the dump register by register
+(`collatz.asm`, `romdata.asm`, `matmul.asm`, `chacha20.asm`), the bytes on stdout
+(`stdout.asm`, `matmul.asm`, `chacha20.asm`), or the state at which the run dies
+(`misaligned.asm`). `hello.asm` is the exception — three instructions and nothing to
+compare. Diffing whichever of those a run prints is the only test the project has today.
 
 ## Command line
 
@@ -227,8 +239,6 @@ Semantics that are decided now, and easy to get wrong:
       only at widths 1, 2, 4 and 8: the const generic accepts 3 as happily as 4, where the
       mask stops meaning anything. Either constrain the width or check data placement in the
       assembler.
-- [ ] Dispatch MMIO: region `0x02` returns `UnimplementedFeature` instead of forwarding to
-      `Memory.mmio`, which is never populated. `MmioDevice` is a trait with no implementors.
 - [ ] Validate `JTA`/`JRA` targets at jump time rather than on the next `step`. The jump
       helpers already return a `Result` and already hold the final byte address, so both the
       alignment check (`MisalignedAccess`) and a region check can be reported there instead
@@ -236,9 +246,10 @@ Semantics that are decided now, and easy to get wrong:
       link is written: checked-then-linked would leave `ACC` holding the bad target at the
       fault, as before the link existed, while today the link is already in place. Pick one
       and say why.
-- [ ] Give the new call convention an example. `matmul.asm` predates the link and keeps its
-      manual `r22` pairs, and nothing anywhere exercises `JRA` at all, so both exist only as
-      prose. A two-deep nest — `LDI #f; JTA`, `STA rRA` at entry, call `g`, then
+- [ ] Give the call convention a *nested* example. `chacha20.asm` is the first file to use
+      the link the jumps write themselves — `STA r27` at entry, `LDA r27; JTA` to return,
+      arguments and results kept out of `ACC` — but nothing nests a call, and `JRA` is still
+      prose-only. A two-deep nest — `LDI #f; JTA`, `STA rRA` at entry, call `g`, then
       `LDA rRA; JTA` — would pin save-on-entry, the clobber order, and the fact that a
       return's own link lands in `ACC`.
 - [ ] Tests. `cargo test` runs zero, partly because the crate is binary-only — integration
@@ -318,17 +329,20 @@ proportion to call sites per routine, and costs one save per invocation.
 
 ### Housekeeping
 
-- [ ] 7 dead-code warnings are expected scaffolding, now that the memory opcodes use
-      `read_byte`/`read_half`/`read_word`/`read_double`/`write`: the unused `MmioDevice` trait
-      with its `mmio` field, and the `DEV_*` constants. `Trap::MisalignedAccess` is no longer
-      among them — `Memory::read`/`write` construct it. What is gone: `InstructionError`,
-      `VmError::Trap`, `VmError::DeviceError`, `VmError::Io` and `Trap::InvalidAccessWidth` —
-      `decode` now returns `Trap` directly and every execution failure ends as
-      `VmError::UnrecoverableExecutionError`.
+`cargo build` is warning-clean. The scaffolding was deleted rather than suppressed:
+`Trap::UnimplementedFeature` and `DEV_SLOT_MASK` are gone, `MmioDevice::size` is consulted on
+every MMIO access, and `VmError` derives `thiserror`'s `Display`, which reads the two payloads
+that dead-code analysis had called unread. `Trap::MisalignedAccess` was never among them —
+`Memory::read`/`write` construct it.
+
+- [ ] Two doc comments in `src/memory.rs` outlived their subject. `Memory::read`'s error order
+      still lists `UnimplementedFeature` ("MMIO is not dispatched yet"), and the `MmioDevice`
+      trait still says nothing implements it and that `Memory` never populates `mmio`. The
+      size gate belongs in that error order too, between the region and the device.
 - [ ] Faults carry no context. `Trap` variants have no `pc` and no offending `word`, so
-      `VM Error: UnrecoverableExecutionError(IllegalInstruction)` names the kind of failure
-      but not where it happened. Restoring it costs one `u64` per variant; until then the
-      state dump printed alongside the message is the only location information.
+      `VM Error -> Unrecoverable execution error: IllegalInstruction` names the kind of
+      failure but not where it happened. Restoring it costs one `u64` per variant; until
+      then the state dump printed alongside the message is the only location information.
 
 ## License
 

@@ -13,12 +13,17 @@ const REGION_DEV: u8 = 0x02;
 const OFFSET_MASK: u64 = (1 << REGION_SHIFT) - 1;
 
 const DEV_SLOT_SHIFT: u32 = 48;
-const DEV_SLOT_MASK: u64 = 0xFF;
 const DEV_OFFSET_MASK: u64 = (1 << DEV_SLOT_SHIFT) - 1;
 
-/// A device attachable at region `0x02`. Nothing implements it yet and `Memory`
-/// never populates `mmio`, so a device access currently ends in
-/// `Trap::UnimplementedFeature` rather than reaching an implementation.
+/// A device attachable at region `0x02`, one per slot. `main` puts a
+/// `StdoutDevice` in slot 0; a slot with nothing in it is `OutOfBoundAccess`,
+/// not a silent no-op.
+///
+/// `size()` is what the device claims of its slot, and `Memory` enforces it: an
+/// offset at or past `size()` never reaches the device, it traps
+/// `OutOfBoundAccess` in `Memory` first. Only the start offset is checked there,
+/// so an access wide enough to straddle the end still arrives and the device
+/// decides.
 pub trait MmioDevice {
     fn size(&self) -> u64;
     fn read(&self, addr: u64, width: usize) -> Result<&[u8], Trap>;
@@ -37,10 +42,14 @@ pub trait MmioDevice {
 /// is a property of the offset alone. Fetching is `read::<4>` at `PC`, so the
 /// rule reaches jumps too: a target that is not a multiple of 4 traps on the
 /// next step, before anything is decoded.
+///
+/// Devices live in region `0x02`: the slot is bits 55..48 of the offset and the
+/// device sees only the low 48 bits. An access at or past the slot's `size()` is
+/// decided here, before the device is called.
 pub struct Memory {
     rom: Box<[u8]>, // [0x0000_0000_0000_0000 .. 0x0000_0000_03FF_FFFF] 64 MiB read-only memory where the first program is loaded on VM start
     ram: Box<[u8]>, // [0x0100_0000_0000_0000 .. + ram.len()] Main memory configurable up to 64 PiB address wise (almost impossible on real machine) during startup
-    mmio: Box<[Box<dyn MmioDevice>]>, // [0x02nn_0000_0000_0000 .. 0x02nn_FFFF_FFFF_FFFF] Attachable devices where [nn] is the index such as IO and the likes for the future
+    mmio: Box<[Box<dyn MmioDevice>]>, // [0x02nn_0000_0000_0000 .. 0x02nn_FFFF_FFFF_FFFF] Attachable devices where [nn] is the slot index; main attaches StdoutDevice at slot 0
 }
 
 impl Memory {
@@ -96,9 +105,11 @@ impl Memory {
     ///
     /// # Errors, in the order they are decided
     ///
-    /// `MisalignedAccess`, `UnsupportedHost` (offset does not fit a `usize`),
-    /// `UnimplementedFeature` (MMIO is not dispatched yet), `BusFault`
-    /// (unassigned region), `OutOfBoundAccess` (past the end of the region).
+    /// `MisalignedAccess` first, before the region gets a say. Then, per region:
+    /// `UnsupportedHost` (a ROM or RAM offset that does not fit a `usize`),
+    /// `OutOfBoundAccess` (past the end of ROM or RAM, past the last device slot,
+    /// or at or past the device's `size()`), `BusFault` (unassigned region, or a
+    /// device that refuses the read).
     fn read<const LEN_USIZE: usize>(&self, addr: u64) -> Result<&[u8; LEN_USIZE], Trap> {
         // Per-width alignment, decided before the region gets a say.
         if (addr & (LEN_USIZE as u64 - 1)) != 0 {
@@ -130,8 +141,14 @@ impl Memory {
                 let dev_offset = Self::device_offset(offset_u64);
                 let device_ref = self.mmio.get(dev_slot).ok_or(Trap::OutOfBoundAccess)?;
 
+                if dev_offset >= device_ref.size() {
+                    return Err(Trap::OutOfBoundAccess);
+                }
+
                 let raw_slice = device_ref.read(dev_offset, LEN_USIZE)?;
-                let array_ref = raw_slice.first_chunk::<LEN_USIZE>().ok_or(Trap::BusFault)?; // or Trap::OutOfBoundAccess / whatever fits a short device read
+                // A device that returns fewer bytes than it was asked for has
+                // broken the contract; there is no partial read to hand back.
+                let array_ref = raw_slice.first_chunk::<LEN_USIZE>().ok_or(Trap::BusFault)?;
 
                 Ok(array_ref)
             }
@@ -144,7 +161,8 @@ impl Memory {
     /// Same alignment contract and same error order as [`Self::read`], with one
     /// difference in the outcome: ROM is read-only, so a store there is a
     /// `BusFault` — unless the address is also misaligned, in which case
-    /// `MisalignedAccess` wins, because alignment is decided first.
+    /// `MisalignedAccess` wins, because alignment is decided first. A store into
+    /// region `0x02` is handed to the device, which accepts or refuses it.
     fn write<const LEN_USIZE: usize>(
         &mut self,
         addr: u64,
@@ -177,6 +195,10 @@ impl Memory {
                 let dev_slot = Self::device_slot(offset_u64) as usize;
                 let dev_offset = Self::device_offset(offset_u64);
                 let device_ref = self.mmio.get_mut(dev_slot).ok_or(Trap::OutOfBoundAccess)?;
+
+                if dev_offset >= device_ref.size() {
+                    return Err(Trap::OutOfBoundAccess);
+                }
 
                 device_ref.write(dev_offset, LEN_USIZE, data)?;
 

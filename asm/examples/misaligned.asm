@@ -41,7 +41,7 @@
 ;   R2  = 0x0100000000000004  &ram[4]: aligned for 4 bytes, not for 8
 ;   R31 = 0x0000000000000038 (56)  region shift: RAM's tag lives in bit 56
 ;
-;   stderr: VM Error: UnrecoverableExecutionError(MisalignedAccess)
+;   stderr: VM Error -> Unrecoverable execution error: MisalignedAccess
 ;
 ; Why the two word stores pass and the double does not, at addresses that
 ; differ by four bytes:

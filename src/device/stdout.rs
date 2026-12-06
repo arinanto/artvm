@@ -1,9 +1,18 @@
-use crate::error::Trap;
-use crate::memory::MmioDevice; // adjust module path to match your crate layout
+// SPDX-FileCopyrightText: 2026 Rinaldi Widianto
+// SPDX-License-Identifier: AGPL-3.0-only
 
-/// Minimal write-only MMIO character/register device backed by a fixed byte buffer.
-/// Writing to `addr == 0` emits bytes to stdout; reading returns a zero-padded slice
-/// backed by `read_buf` with lifetime `'self`.
+use crate::error::Trap;
+use crate::memory::MmioDevice;
+
+/// The VM's one MMIO device: a write-only character port.
+///
+/// Its whole surface is offset 0 of slot 0 — the 64-bit address
+/// `0x02_00_0000_0000_0000`. A write there prints the low byte of whatever
+/// value and width arrived, so one `WMB` emits one character and nothing adds
+/// line breaks on its own. Every read traps `BusFault`, and so does a write to
+/// any other offset below `size()`: the device holds no state, so there is
+/// nothing to read back. Offsets at or past `size()` never arrive — `Memory`
+/// refuses those before dispatch.
 pub struct StdoutDevice {}
 
 impl StdoutDevice {
@@ -14,7 +23,7 @@ impl StdoutDevice {
 
 impl MmioDevice for StdoutDevice {
     fn size(&self) -> u64 {
-        8 // Support u64 even if it's useless and discarded
+        8 // the port is 64-bit wide, but `write` accepts offset 0 only
     }
 
     fn read(&self, _addr: u64, _width: usize) -> Result<&[u8], Trap> {
@@ -38,7 +47,8 @@ impl MmioDevice for StdoutDevice {
                 if width == 1 {
                     print!("{}", slice[0] as char);
                 } else {
-                    // For wider writes, emit the low byte (or iterate bytes depending on device spec).
+                    // Still one character: a wider write is a caller's
+                    // convenience, not a second output channel.
                     print!("{}", slice[0] as char);
                 }
             }

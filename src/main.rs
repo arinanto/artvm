@@ -74,7 +74,7 @@ fn main() -> ExitCode {
         }
         Err(mve) => {
             println!("{cpu}");
-            eprintln!("VM Error: {mve:?}");
+            eprintln!("VM Error -> {mve}");
             ExitCode::FAILURE
         }
     }

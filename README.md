@@ -9,15 +9,14 @@ assembler's opcode table in `asm/artisa.inc`. Working and teaching conventions l
 
 ## Status
 
-**It runs real programs end to end, memory included.** The default image is Collatz(27) plus
-a sampler of every instruction class; it assembles, loads, executes 1971 instructions,
-halts, and dumps the machine state. Three further examples cover what the VM gained next:
-`romdata.asm` reads 32-bit blobs out of ROM and round-trips a value through RAM,
-`matmul.asm` loads two 3x3 matrices from a 64-bit ROM blob, multiplies them with
-self-modifying code staged into RAM, and prints all three matrices through the
-`StdoutDevice`, and `misaligned.asm` runs into
-`Trap::MisalignedAccess` on purpose, because `Memory` now enforces per-width alignment on
-every access.
+**It runs real programs end to end, memory included.** The image `asm/examples/collatz.asm`
+assembles to is Collatz(27) plus a sampler of every instruction class; it loads, executes
+1971 instructions, halts, and dumps the machine state. Three further examples cover what
+the VM gained next: `romdata.asm` reads 32-bit blobs out of ROM and round-trips a value
+through RAM, `matmul.asm` loads two 3x3 matrices from a 64-bit ROM blob, multiplies them
+with self-modifying code staged into RAM, and prints all three matrices through the
+`StdoutDevice`, and `misaligned.asm` runs into `Trap::MisalignedAccess` on purpose, because
+`Memory` now enforces per-width alignment on every access.
 
 - `Cpu`: `ACC` + `r0`–`r31` (all `u64`), `PC`, `SP`, an interval timer `it` and a
   halted flag. `step` reads the word at `PC` — bounds-checked, little-endian — executes it,
@@ -36,13 +35,15 @@ every access.
   through the same path as a load, so RAM is executable and the PC may point into it.
   That path also checks alignment: an access must sit on a multiple of its own width, and
   the check runs before the region is dispatched.
-- `main` loads the image, unpauses, runs with a 64 Ki-instruction budget, then prints
+- `main` takes a required `<ROM>` positional and an optional `-c/--max-cycles`, loads the
+  image, unpauses, runs under that budget (1 Mi instructions by default), then prints
   `Cpu`. A completed run prints the dump and exits 0; a trap prints the dump, then
-  `VM Error: UnrecoverableExecutionError(...)` on stderr, and exits 1.
+  `VM Error: UnrecoverableExecutionError(...)` on stderr, and exits 1; a usage error exits
+  2, reported by `clap` before the VM is constructed. See **Command line** below.
 
 ### Current output
 
-`cargo run` from the repo root, with the default image assembled:
+`cargo run -- asm/examples/collatz.bin` from the repo root, with that image assembled:
 
 ```
 Starting ArtVM on <repo>/asm/examples/collatz.bin (352 bytes)...
@@ -69,7 +70,7 @@ src/instruction.rs   ISA spec (module docs), Instruction enum, decode
 src/cpu.rs           Machine state, NextStep, step, run, interval timer, Display dump
 src/memory.rs        Region-tagged address space, ROM/RAM/MMIO, alignment and bounds checks
 src/error.rs         Trap and VmError
-src/main.rs          Entry point: load image, run, print state
+src/main.rs          CLI (clap derive), load image, run, print state
 asm/artisa.inc       customasm rules — the assembler's copy of the opcode table
 asm/examples/        hello.asm (smoke test), collatz.asm (register instruction sampler),
                      romdata.asm (ROM blobs, byte and word reads, RAM round-trip),
@@ -81,19 +82,53 @@ asm/examples/        hello.asm (smoke test), collatz.asm (register instruction s
 
 ```sh
 cargo build
-customasm asm/examples/collatz.asm      # writes collatz.bin next to the source
-cargo run                               # loads asm/examples/collatz.bin
-cargo run -- asm/examples/hello.bin     # any assembled image
-cargo test                              # 0 tests, still
+customasm asm/examples/collatz.asm            # writes collatz.bin next to the source
+cargo run -- asm/examples/collatz.bin         # the register sampler
+cargo run -- asm/examples/matmul.bin          # matrices printed via StdoutDevice
+cargo run -- asm/examples/collatz.bin -c 100  # cut the run short, dump a live state
+cargo test                                    # 0 tests, still
 ```
 
-The default image path is anchored to `CARGO_MANIFEST_DIR`, so `cargo run` works from any
-directory. `*.bin` is gitignored — assemble before the first run, or `main` exits 1 with
-the command you need.
+Nothing is defaulted and nothing is anchored to `CARGO_MANIFEST_DIR`: the ROM path is a
+required positional, so every run names its image and relative paths resolve against the
+working directory. `*.bin` is gitignored — assemble before the first run, or `main` exits
+1 with the command you need.
 
-Every example's header states the exact machine state `cargo run` should print, register by
-register — and `misaligned.asm`, which is meant to fail, states the trap it dies on. That
-comparison is the only test the project has today.
+Every example's header states the exact machine state `cargo run -- <image>.bin` should
+print, register by register — and `misaligned.asm`, which is meant to fail, states the trap
+it dies on. That comparison is the only test the project has today.
+
+## Command line
+
+One required positional and one option, so `clap`'s derive covers the whole surface:
+
+```
+Run an assembled ArtISA ROM image on the virtual machine
+
+Usage: artvm [OPTIONS] <ROM>
+
+Arguments:
+  <ROM>  Assembled ROM image to load, as emitted by `customasm`
+
+Options:
+  -c, --max-cycles <N>  Instruction budget for a single run; the VM faults once it is spent [default: 1048576]
+  -h, --help            Print help
+  -V, --version         Print version
+```
+
+- **`<ROM>` is required and has no default.** It is a `PathBuf`, so a non-UTF8 filename is
+  legal, and `--` still ends option parsing if the file itself begins with a `-`.
+- **`-c/--max-cycles` feeds `Cpu::run`**, which re-arms `it` on every call: this is a
+  per-run budget, not a lifetime one. `-c 0` is legal and useful — it executes nothing and
+  dumps the state an image loads into, without a second code path for "load only".
+- **The budget bounds a run, it does not extend one.** `HLT` still ends the run early, and
+  exhausting the limit is `MaxAllowedCycleExceeded`, never a hang. Collatz needs 1971
+  instructions, so the old 64 Ki budget was never the binding constraint; the 1 Mi default
+  is sized for `matmul.asm` and its successors, and remains a `u32` because that is what
+  `run` takes.
+- **Exit codes**: 0 completed, 1 trap or unreadable image, 2 usage error. The last is
+  `clap`'s, reported before any VM state exists — with the offending value named, a range
+  for a number that does not fit, and a suggestion for a near miss such as `--max-cycle`.
 
 ## ISA at a glance
 

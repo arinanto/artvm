@@ -6,3 +6,4 @@ description = "(ArtISA & ArtVM) Toy ISA & VM for my double learning of both Rust
 license = "AGPL-3.0-only AND MPL-2.0"
 
 [dependencies]
+clap = { version = "4.6.10", features = ["derive"] }

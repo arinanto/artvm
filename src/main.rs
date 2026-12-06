@@ -10,19 +10,40 @@ mod memory;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use clap::Parser;
+
 use crate::cpu::Cpu;
 use crate::device::stdout::StdoutDevice;
 use crate::memory::{Memory, MmioDevice};
 
-// Assembled by `customasm` from asm/examples/collatz.asm. The expected
-// register dump is documented at the top of that file.
-const DEFAULT_ROM: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/asm/examples/collatz.bin");
+/// Execution budget used when `--max-cycles` is not given. The Collatz example
+/// needs 1971 instructions, so the old hardcoded 64KiB budget was ample but
+/// arbitrary; this one is roomy enough for the heavier examples (matmul).
+const DEFAULT_MAX_CYCLES: u32 = 1_048_576;
+
+/// Run an assembled ArtISA ROM image on the virtual machine.
+#[derive(Debug, Parser)]
+#[command(version)]
+struct Args {
+    /// Assembled ROM image to load, as emitted by `customasm`.
+    #[arg(value_name = "ROM")]
+    rom_path: PathBuf,
+
+    /// Instruction budget for a single run; the VM faults once it is spent.
+    #[arg(
+        short = 'c',
+        long = "max-cycles",
+        value_name = "N",
+        default_value_t = DEFAULT_MAX_CYCLES
+    )]
+    max_cycles: u32,
+}
 
 fn main() -> ExitCode {
-    let rom_path = std::env::args_os()
-        .nth(1)
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(DEFAULT_ROM));
+    let Args {
+        rom_path,
+        max_cycles,
+    } = Args::parse();
 
     let rom_image = std::fs::read(&rom_path).unwrap_or_else(|err| {
         eprintln!("cannot read ROM image {}: {err}", rom_path.display());
@@ -42,12 +63,11 @@ fn main() -> ExitCode {
     let mut memory = Memory::new(&rom_image, ram_size, devices).unwrap();
     let mut cpu = Cpu::new(&mut memory);
 
-    // Run VM. The Collatz example executes exactly 1971 instructions
-    // (measured by bisecting this budget), so the old 1024 could never have
-    // finished it. At ~13 ns per step that is ~27 us of work.
+    // Run VM. The budget is re-armed by `run` on every call, so this is a
+    // per-run limit rather than a lifetime one; the caller picks it.
     cpu.unpause();
 
-    match cpu.run(64 * 1024) {
+    match cpu.run(max_cycles) {
         Ok(()) => {
             println!("{cpu}\n");
             ExitCode::SUCCESS

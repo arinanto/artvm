@@ -94,7 +94,7 @@ pub struct Cpu<'a> {
 }
 
 impl<'a> Cpu<'a> {
-    pub fn init(memory: &'a mut Memory) -> Self {
+    pub fn new(memory: &'a mut Memory) -> Self {
         let top_of_ram = memory.top_of_ram();
         Cpu {
             acc: 0,             // The Accumulator

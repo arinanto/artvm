@@ -21,8 +21,8 @@ const DEV_OFFSET_MASK: u64 = (1 << DEV_SLOT_SHIFT) - 1;
 /// `Trap::UnimplementedFeature` rather than reaching an implementation.
 pub trait MmioDevice {
     fn size(&self) -> u64;
-    fn read(&mut self, offset: u64, width: usize) -> Result<u64, Trap>;
-    fn write(&mut self, offset: u64, width: usize, val: u64) -> Result<(), Trap>;
+    fn read(&self, addr: u64, width: usize) -> Result<&[u8], Trap>;
+    fn write(&mut self, addr: u64, width: usize, data: &[u8]) -> Result<(), Trap>;
 }
 
 /// Region-tagged 64-bit address space: bits 63..56 pick the region (ROM `0x00`,
@@ -40,11 +40,15 @@ pub trait MmioDevice {
 pub struct Memory {
     rom: Box<[u8]>, // [0x0000_0000_0000_0000 .. 0x0000_0000_03FF_FFFF] 64 MiB read-only memory where the first program is loaded on VM start
     ram: Box<[u8]>, // [0x0100_0000_0000_0000 .. + ram.len()] Main memory configurable up to 64 PiB address wise (almost impossible on real machine) during startup
-    mmio: Vec<Box<dyn MmioDevice>>, // [0x02nn_0000_0000_0000 .. 0x02nn_FFFF_FFFF_FFFF] Attachable devices where [nn] is the index such as IO and the likes for the future
+    mmio: Box<[Box<dyn MmioDevice>]>, // [0x02nn_0000_0000_0000 .. 0x02nn_FFFF_FFFF_FFFF] Attachable devices where [nn] is the index such as IO and the likes for the future
 }
 
 impl Memory {
-    pub fn init(rom_image: &[u8], ram_size: usize) -> Result<Self, VmError> {
+    pub fn new(
+        rom_image: &[u8],
+        ram_size: usize,
+        devices: Vec<Box<dyn MmioDevice>>,
+    ) -> Result<Self, VmError> {
         if rom_image.len() > ROM_SIZE {
             return Err(VmError::InitializationFailure(format!(
                 "ROM image is too large: {} bytes > {} bytes",
@@ -60,16 +64,24 @@ impl Memory {
         Ok(Memory {
             rom: rom_init,
             ram: vec![0; ram_size].into_boxed_slice(),
-            mmio: Vec::new(),
+            mmio: devices.into_boxed_slice(),
         })
     }
 
-    fn region(addr: u64) -> u8 {
+    fn memory_region(addr: u64) -> u8 {
         (addr >> REGION_SHIFT) as u8
     }
 
-    fn offset(addr: u64) -> u64 {
+    fn memory_offset(addr: u64) -> u64 {
         addr & OFFSET_MASK
+    }
+
+    fn device_slot(addr: u64) -> u8 {
+        (addr >> DEV_SLOT_SHIFT) as u8
+    }
+
+    fn device_offset(addr: u64) -> u64 {
+        addr & DEV_OFFSET_MASK
     }
 
     /// Reads `LEN_USIZE` bytes at `addr`, borrowing them straight out of the
@@ -93,26 +105,38 @@ impl Memory {
             return Err(Trap::MisalignedAccess);
         }
 
-        let offset_u64 = Self::offset(addr);
-        let offset_usize = usize::try_from(offset_u64).map_err(|_| Trap::UnsupportedHost)?;
+        let region = Self::memory_region(addr);
+        let offset_u64 = Self::memory_offset(addr);
 
-        let region = match Self::region(addr) {
-            REGION_ROM => &self.rom,
-            REGION_RAM => &self.ram,
+        match region {
+            REGION_ROM | REGION_RAM => {
+                let offset_usize =
+                    usize::try_from(offset_u64).map_err(|_| Trap::UnsupportedHost)?;
+                let region_ref = if region == REGION_ROM {
+                    &self.rom
+                } else {
+                    &self.ram
+                };
+
+                let slice = region_ref
+                    .get(offset_usize..)
+                    .and_then(<[u8]>::first_chunk::<LEN_USIZE>)
+                    .ok_or(Trap::OutOfBoundAccess)?;
+
+                Ok(slice)
+            }
             REGION_DEV => {
-                return Err(Trap::UnimplementedFeature);
-            }
-            _ => {
-                return Err(Trap::BusFault);
-            }
-        };
+                let dev_slot = Self::device_slot(offset_u64) as usize;
+                let dev_offset = Self::device_offset(offset_u64);
+                let device_ref = self.mmio.get(dev_slot).ok_or(Trap::OutOfBoundAccess)?;
 
-        let slice = region
-            .get(offset_usize..)
-            .and_then(<[u8]>::first_chunk::<LEN_USIZE>)
-            .ok_or(Trap::OutOfBoundAccess)?;
+                let raw_slice = device_ref.read(dev_offset, LEN_USIZE)?;
+                let array_ref = raw_slice.first_chunk::<LEN_USIZE>().ok_or(Trap::BusFault)?; // or Trap::OutOfBoundAccess / whatever fits a short device read
 
-        Ok(slice)
+                Ok(array_ref)
+            }
+            _ => Err(Trap::BusFault),
+        }
     }
 
     /// Writes `LEN_USIZE` bytes over `addr`, in place.
@@ -131,24 +155,35 @@ impl Memory {
             return Err(Trap::MisalignedAccess);
         }
 
-        let offset_u64 = Self::offset(addr);
-        let offset_usize = usize::try_from(offset_u64).map_err(|_| Trap::UnsupportedHost)?;
+        let offset_u64 = Self::memory_offset(addr);
 
-        let region = match Self::region(addr) {
-            REGION_ROM => return Err(Trap::BusFault),
-            REGION_RAM => &mut self.ram,
-            REGION_DEV => return Err(Trap::UnimplementedFeature),
-            _ => return Err(Trap::BusFault),
-        };
+        match Self::memory_region(addr) {
+            REGION_ROM => Err(Trap::BusFault),
+            REGION_RAM => {
+                let offset_usize =
+                    usize::try_from(offset_u64).map_err(|_| Trap::UnsupportedHost)?;
+                let ram = &mut self.ram;
 
-        let slice = region
-            .get_mut(offset_usize..)
-            .and_then(<[u8]>::first_chunk_mut::<LEN_USIZE>)
-            .ok_or(Trap::OutOfBoundAccess)?;
+                let slice = ram
+                    .get_mut(offset_usize..)
+                    .and_then(<[u8]>::first_chunk_mut::<LEN_USIZE>)
+                    .ok_or(Trap::OutOfBoundAccess)?;
 
-        slice.copy_from_slice(data);
+                slice.copy_from_slice(data);
 
-        Ok(())
+                Ok(())
+            }
+            REGION_DEV => {
+                let dev_slot = Self::device_slot(offset_u64) as usize;
+                let dev_offset = Self::device_offset(offset_u64);
+                let device_ref = self.mmio.get_mut(dev_slot).ok_or(Trap::OutOfBoundAccess)?;
+
+                device_ref.write(dev_offset, LEN_USIZE, data)?;
+
+                Ok(())
+            }
+            _ => Err(Trap::BusFault),
+        }
     }
 
     pub fn top_of_ram(&self) -> u64 {

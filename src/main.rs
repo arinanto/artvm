@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 mod cpu;
+mod device;
 mod error;
 mod instruction;
 mod memory;
@@ -10,7 +11,8 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use crate::cpu::Cpu;
-use crate::memory::Memory;
+use crate::device::stdout::StdoutDevice;
+use crate::memory::{Memory, MmioDevice};
 
 // Assembled by `customasm` from asm/examples/collatz.asm. The expected
 // register dump is documented at the top of that file.
@@ -36,8 +38,9 @@ fn main() -> ExitCode {
 
     // Init VM
     let ram_size = 256 * 1024 * 1024; // 256 MiB
-    let mut memory = Memory::init(&rom_image, ram_size).unwrap();
-    let mut cpu = Cpu::init(&mut memory);
+    let devices: Vec<Box<dyn MmioDevice>> = vec![Box::new(StdoutDevice::new())];
+    let mut memory = Memory::new(&rom_image, ram_size, devices).unwrap();
+    let mut cpu = Cpu::new(&mut memory);
 
     // Run VM. The Collatz example executes exactly 1971 instructions
     // (measured by bisecting this budget), so the old 1024 could never have

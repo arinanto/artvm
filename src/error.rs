@@ -19,6 +19,8 @@ pub enum Trap {
     IllegalInstruction,
     IllegalOperand,
     JumpRelativeToBeyondAddress,
+    ReturnToEmptyStack,
+    JumpLinkEmpty,
     OutOfBoundAccess,
     BusFault,
     /// `addr & (len - 1) != 0` on a load, a store, or an instruction fetch, which

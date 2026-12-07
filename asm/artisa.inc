@@ -99,6 +99,16 @@
         $le(0x24`8 @ offset`24)
     }
 
+    ; --- Special register based control flow (R-Type: 8-bit Opcode, 5-bit Rs1, 19-bit 0) ---
+    ; CAL jumps to the address in Rs1 and pushes the address of the instruction
+    ; after itself (PC + 4) onto the stack at SP, growing the stack down by 8
+    ; bytes per call. JLP (jump link to register) jumps the same way but puts
+    ; PC + 4 in LR instead of on the stack. Neither reads nor writes ACC, which
+    ; is the point of the pair: unlike JTA/JRA they cannot hijack a value that
+    ; is already in the accumulator.
+    CAL {rs1: reg}  => $le(0x40`8 @ rs1 @ 0`19)
+    JLP {rs1: reg}  => $le(0x41`8 @ rs1 @ 0`19)
+
     ; --- Memory Operations (R-Type: 8-bit Opcode, 5-bit Rs1, 19-bit 0) ---
     ; Rs1 holds the address, not the data: put the address in a register first
     ; (`LDI #label` / `STA rN`) and pass that register. Widths are byte (8),
@@ -176,7 +186,10 @@
     ;   * the link is written on every JTA and JRA that reaches its jump,
     ;     unconditionally: a routine that calls something has to save its own
     ;     incoming link before it does, and a result cannot come back in ACC,
-    ;     because the returning jump's link lands there too. One slot, no stack;
+    ;     because the returning jump's link lands there too. One slot, and only
+    ;     these two jumps use it: CAL puts its link on the stack at SP instead,
+    ;     and JLP puts it in LR, so a routine called by CAL or JLP needs no
+    ;     save-the-link prologue at all;
     ;   * the link is a byte address in both, even though JRA's offset is in
     ;     words, so a return is `JTA`, never `JRA`;
     ;   * the link is written before the target is looked at, so a jump to a bad
@@ -188,15 +201,23 @@
     ; LPC/LSP copy a machine register into ACC. LPC yields the address of the
     ; LPC instruction itself (its own address while it executes), the base JRA
     ; and the assembler both use -- it is the only way to read the PC, and so
-    ; the only way to write position-independent code. LSP yields SP, which is
-    ; set once at init to the top of RAM and never written. There is no LLR and
-    ; no link register: the call/return convention is the two jumps above, and
-    ; ../README.md records why it was chosen.
+    ; the only way to write position-independent code. LSP yields SP: it starts
+    ; at the top of RAM, CAL and RET move it down and back up 8 bytes at a time,
+    ; and nothing else touches it.
+    ;
+    ; RET is the return half of CAL: it reads the double at SP, jumps to it and
+    ; raises SP by 8. LLR copies LR into ACC. JLR jumps to LR and leaves ACC
+    ; alone -- the return half of JLP, and unlike the JTA/JRA family it writes
+    ; nothing, so a value in ACC survives a JLP ... JLR pair intact.
     ZERO => $le(0xF0`8 @ 0`24)
     NOT  => $le(0xF1`8 @ 0`24)
     JTA  => $le(0xF2`8 @ 0`24)
     JRA  => $le(0xF3`8 @ 0`24)
     LPC  => $le(0xF4`8 @ 0`24)
     LSP  => $le(0xF5`8 @ 0`24)
+    RET  => $le(0xF6`8 @ 0`24)
+    LLR  => $le(0xF7`8 @ 0`24)
+    JLR  => $le(0xF8`8 @ 0`24)
+    NOP  => $le(0xFE`8 @ 0`24)
     HLT  => $le(0xFF`8 @ 0`24)
 }

@@ -45,14 +45,20 @@
 ;   R8  = c75c7a29  R9  = 72166e06  R10 = b2d04ea9  R11 = 0c600074
 ;   R12 = 037463f1  R13 = a11a2073  R14 = 9ebcfb88  R15 = edc49139
 ;
-; and PC = 0x00000134, R16 = 0x00000000ffffffff (the mask), R17 =
-; 0x0200000000000000 (the device), R27 = the last print_fn link, R28 = 0,
-; R29 = &state_2_4_2_b, R30 = RAM base + 128, R31 = a digit-table address that
-; ACC also happens to hold.
+; and PC = 0x00000148, R16 = 0x00000000ffffffff (the mask), R17 =
+; 0x0200000000000000 (the device), R27 = 0 (it is free now), R28 = 0,
+; R29 = &state_2_4_2_b, R30 = RAM base + 128, R31 = &print_fn (the last call
+; target any site loaded), and ACC = 0 -- print_fn's loop exits on
+; `LDA r20; JEZ`, and JLR leaves ACC alone where the returning JTA used to
+; overwrite it with a fresh link.
 ;
-; The run costs 22852 instructions, over half of it the 240 quarter rounds of
+; The run costs 22847 instructions, over half of it the 240 quarter rounds of
 ; the three blocks (60 instructions each) and about 25 per printed byte. The
-; default 1 Mi budget covers it 45 times over; -c 22851 stops one short.
+; default 1 Mi budget covers it 45 times over; -c 22846 stops one short. The
+; count moves whenever a call site or a routine's header does: it fell by 5
+; here because each of the five call sites grew by one instruction (the target
+; now has to be in a register) and each of the five invocations got back two
+; (save the link, and `LDA r27; JTA` in place of one RET or JLR).
 ;
 ; --- 32 bits on a 64-bit machine ---
 ;
@@ -88,8 +94,9 @@
 ;   r18         second rotate temporary, then print_fn's nibble shift count
 ;   r19 .. r26  block_fn's eight rotate shift counts; print_fn reuses them for
 ;               its table base, masks, column counter and scratches
-;   r27         the link slot: whichever routine is running saves its return
-;               address here, because JTA puts it in ACC and then clobbers ACC
+;   r27         free. It was the link slot when the calls used JTA; the stack
+;               (CAL/RET) and LR (JLP/JLR) hold the links now, and no routine
+;               writes it. start never initialises it, so it stays 0.
 ;   r28         block_fn's double-round counter
 ;   r29         block_fn's argument: address of the initial-state table
 ;   r30         block_fn's output pointer into RAM, advanced by 64 per block
@@ -98,20 +105,37 @@
 ;
 ; --- Calling convention ---
 ;
-; Two routines, both entered with `LDI #routine; JTA` and both returning with
-; `LDA r27; JTA`. Neither takes an argument in ACC, because JTA reads its
-; target out of ACC and then writes the link over it; neither returns anything
-; in ACC, for the same reason. Results travel in registers (r30, advanced) or
-; in RAM (the keystream and the ciphertext). One slot, no stack: neither
-; routine calls anything, so one save at each entry is enough -- but a routine
-; that called another would have to save its own incoming link first.
+; No routine is called with JTA any more. The two mechanisms here are the
+; stack and the link register, and which one a routine uses is a property of
+; the routine, not of the call site:
+;
+;   block_fn    entered with `LDI #block_fn; STA r31; CAL r31`, returns RET
+;   print_fn    entered with `LDI #print_fn; STA r31; JLP r31`, returns JLR
+;
+; CAL needs its target in a register, which is why every call site spends an
+; extra STA on r31 -- the sanctioned scratch register, and one both routines
+; clobber anyway. In exchange neither routine saves or restores a link, and
+; neither can lose one: the return address is not in ACC while the routine
+; runs. Neither takes an argument in ACC (arguments travel in r29/r30 and
+; r17/r19/r20, as before) and neither returns one, though both mechanisms
+; would now allow it -- another JTA-only restriction that is gone.
+;
+; The split is deliberate rather than forced: both routines are leaves called
+; only from `start`, so either mechanism would work for either of them. Using
+; both keeps each one exercised on a program whose output is checked against
+; the RFC. The difference that matters if this file grows: CAL/RET nests to
+; any depth because the stack does, while LR is one slot -- a routine reached
+; by JLP that calls anything must stash LR before it does, which is exactly
+; the hazard JTA had.
 ;
 ;   block_fn    in: r29 = initial-state table, r30 = RAM output, r16 = mask
 ;               out: 16 keystream words at the old r30, r30 += 64
-;               clobbers r0..r15, r17, r18, r19..r26, r28, r31
+;               clobbers r0..r15, r17, r18, r19..r26, r28, r31; preserves r16,
+;               r27, r29, r30 (advanced), LR and the stack
 ;   print_fn    in: r17 = device register, r19 = RAM address, r20 = byte count
 ;               out: hex digits on stdout, 16 bytes per line
-;               clobbers r18, r21..r26, r31
+;               clobbers r18, r19..r24, r26; leaves ACC alone, and touches LR
+;               only through the JLR that returns
 ;
 ; --- The three macros ---
 ;
@@ -214,7 +238,8 @@ start:
     LDI #state_2_3_2
     STA r29
     LDI #block_fn
-    JTA                 ; 64 keystream bytes at RAM base
+    STA r31
+    CAL r31             ; 64 keystream bytes at RAM base
 
     ; --- print them: r17 = device register, r19 = cursor, r20 = count ---
     LDI #dev_reg
@@ -228,7 +253,8 @@ start:
     LDI #64
     STA r20
     LDI #print_fn
-    JTA
+    STA r31
+    JLP r31
 
     LDI #10
     WMB r17             ; blank line between the two vectors
@@ -247,11 +273,13 @@ start:
     LDI #state_2_4_2_a
     STA r29
     LDI #block_fn
-    JTA
+    STA r31
+    CAL r31
     LDI #state_2_4_2_b
     STA r29
     LDI #block_fn
-    JTA
+    STA r31
+    CAL r31
 
     ; --- ciphertext = plaintext XOR keystream, in place, 114 bytes ---
     ; 114 is one full 64-byte block plus 50, so the last block contributes
@@ -298,7 +326,8 @@ xor_done:
     LDI #114
     STA r20
     LDI #print_fn
-    JTA
+    STA r31
+    JLP r31
 
     HLT
 
@@ -307,11 +336,13 @@ xor_done:
 ;
 ; In:  r29 = address of a 16-word initial state in ROM, r30 = RAM output
 ;      pointer, r16 = 0xFFFF_FFFF. Out: 16 keystream words at the old r30,
-;      r30 advanced by 64. Preserves r16, r27 (the link) and r29; clobbers the
-;      rest, r31 included.
+;      r30 advanced by 64. Entered with CAL, returns with RET, so it preserves
+;      the stack's depth and leaves ACC alone. Preserves r16, r27 and r29;
+;      clobbers the rest, r31 included.
 ; =========================================================================
 block_fn:
-    STA r27             ; the link first: JTA left it in ACC
+    ; Nothing to save: CAL pushed the return address and RET pops it, so no
+    ; amount of ACC traffic inside this routine can lose the way back.
 
     ; The eight rotate counts, rebuilt on every call: print_fn borrows these
     ; same registers, so a second block cannot assume what the first left.
@@ -461,18 +492,22 @@ bf_rounds:
     keystream r14
     keystream r15
 
-    LDA r27
-    JTA                 ; return; this JTA writes a fresh link into ACC
+    RET                 ; pop the address CAL pushed; ACC is left alone
 
 ; =========================================================================
 ; print_fn: bytes in RAM as hex, 16 per line.
 ;
 ; In: r17 = StdoutDevice character register, r19 = RAM address, r20 = count.
 ; Out: digits on stdout, a newline after every 16 bytes and after the last
-;      one, whatever the count. Clobbers r18, r21..r26, r27, r31.
+;      one, whatever the count. Entered with JLP, returns with JLR: it reads
+;      no link and saves none, and it leaves ACC alone. Clobbers r18, r19 and
+;      r20 (both consumed), r21..r24, r26.
 ; =========================================================================
 print_fn:
-    STA r27             ; the link
+    ; JLP left the return address in LR, out of reach of anything below, so
+    ; there is no prologue either. LR is one slot though: if this routine ever
+    ; called something, it would have to stash LR first, and the stack -- not
+    ; this register -- is the way to make that nest.
     LDI #hex_digits
     STA r26             ; digit table: nibble + base is the character's address
     LDI #4
@@ -530,12 +565,15 @@ pf_eol:
     JMP pf_loop
 
 pf_done:
-    LDA r27
-    JTA
+    JLR                 ; jump to LR; ACC is left alone
 
 ; =========================================================================
-; Data. Nothing after HLT is fetched; the code above is whole words, so
-; #align only makes the intent explicit.
+; Data. Nothing after HLT is fetched, but the `#align` directives here are not
+; cosmetic: `#align` counts BITS, not bytes, so 8-byte alignment is `#align 64`
+; and 4-byte alignment is `#align 32`. The code above is whole words, which only
+; fixes the location counter modulo 4 -- whether it is 8-aligned depends on
+; whether the instruction count is even, so without these directives a single
+; added word slides this block to `4 mod 8` and every RMD on it traps.
 ;
 ; Every word is wrapped in $le(): customasm's #d32 emits most-significant byte
 ; first, while the VM reads little-endian, so the backtick-32 gives each
@@ -543,14 +581,14 @@ pf_done:
 ; for 0x04030201 -- a byte-swapped state, and a wrong answer that still looks
 ; like a state.
 ; =========================================================================
-#align 8
+#align 64
 ; The two 64-bit addresses the ISA cannot build with a single immediate.
 ram_base:
     #d64 $le(0x0100000000000000`64)     ; RAM, offset 0: where output goes
 dev_reg:
     #d64 $le(0x0200000000000000`64)     ; MMIO region 2, slot 0, offset 0
 
-#align 4
+#align 32
 ; Section 2.3.2's state: counter 1, nonce 00:00:00:09:00:00:00:4a:00:00:00:00.
 state_2_3_2:
     #d32 $le(0x61707865`32), $le(0x3320646e`32), $le(0x79622d32`32), $le(0x6b206574`32)

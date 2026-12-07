@@ -349,7 +349,7 @@ start:
     HLT
 
 ; --- data ---
-#align 4
+#align 32                       ; #align counts BITS: 32 bits = 4 bytes
 table:
     #d32 $le(0x11223344`32)
 ```
@@ -368,9 +368,13 @@ table:
 
 ### Things the assembler will not do for you
 
-- **Align anything.** Multi-byte values land wherever the location counter is. A word
-  instruction after `#d8` starts on an odd offset unless you `#align 4`, and the fetch then
-  traps `MisalignedAccess`. `#align` in the examples is discipline, not enforcement.
+- **Align anything, or count in bytes.** Multi-byte values land wherever the location
+  counter is. A word instruction after `#d8` starts on an odd offset unless you `#align 32`,
+  and the fetch then traps `MisalignedAccess`. And `#align` counts **bits**, not bytes: on
+  this 8-bit bank `#align 4` pads to half a byte and therefore does nothing, while 4 bytes
+  is `#align 32` and 8 bytes is `#align 64`. A silent no-op is the failure mode to watch
+  for, because whether the block happened to land aligned already depends on the length of
+  the code above it. `#align` in the examples is discipline, not enforcement.
 - **Check that a jump target is a multiple of 4.** `(target - $) / 4` truncates with
   integer division, so an unaligned label silently assembles a jump into the middle of a
   word — usually an `IllegalInstruction` or `MisalignedAccess` at the next fetch. Only the
@@ -388,7 +392,7 @@ table:
 | `#d "text"` | one 8-bit unit per character, no terminator |
 | `#d8 1, 2, 0` | bytes |
 | `#d32 …` / `#d64 …` | 4- and 8-byte values, **most-significant byte first by default** |
-| `#align 4` | pad to a multiple of 4 |
+| `#align 32` | pad to a multiple of 32 **bits** = 4 bytes (`#align 64` for 8) |
 | `#assert(expr)` | fail the assembly when `expr` is false (used for alignment and sizes) |
 
 **The endianness trap:** `#d32`/`#d64` emit big-endian, while the VM reads little-endian,

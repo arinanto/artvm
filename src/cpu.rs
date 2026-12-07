@@ -98,7 +98,8 @@ pub struct Cpu<'a> {
     registers: [u64; 32],   // R0 to R31
     memory: &'a mut Memory, // Byte-addressable main memory (e.g., initialized to a fixed size like 65536)
     pc: u64,                // Program Counter: address of the instruction being executed
-    sp: u64,                // Stack Pointer (not used for now)
+    sp: u64,                // Stack Pointer (just for call and return for now)
+    lr: u64,                // Stack Pointer (for the new JLR = jump link to register)
     it: u64,                // Interval timer: instructions left in this run's budget
     halted: bool,           // Set by HLT, cleared only by unpause()
 }
@@ -112,7 +113,8 @@ impl<'a> Cpu<'a> {
             memory, // Byte-addressable main memory (e.g., initialized to a fixed size like 65536)
             pc: 0,  // Program Counter: address of the instruction being executed
             sp: top_of_ram, // Stack Pointer init to top of RAM (not used for now)
-            it: 0,  // armed by run(); unreachable from bytecode
+            lr: 0,
+            it: 0,        // armed by run(); unreachable from bytecode
             halted: true, // init stays halted until the caller unpauses it
         }
     }
@@ -140,6 +142,27 @@ impl<'a> Cpu<'a> {
             .ok_or(Trap::JumpRelativeToBeyondAddress)?;
 
         Ok(NextStep::Jump(target))
+    }
+
+    fn push_sp(&mut self, value: u64) -> Result<(), Trap> {
+        // Grow stack downward by 8 bytes to preserve 64-bit alignment
+        let next_sp = self.sp.checked_sub(8).ok_or(Trap::OutOfBoundAccess)?;
+
+        // Write 64-bit value to RAM
+        self.memory.write_double(next_sp, value)?;
+        self.sp = next_sp;
+        Ok(())
+    }
+
+    fn pop_sp(&mut self) -> Result<u64, Trap> {
+        if self.sp >= self.memory.top_of_ram() {
+            return Err(Trap::ReturnToEmptyStack);
+        }
+
+        // Read 64-bit return address from RAM, then shrink stack back up
+        let value = self.memory.read_double(self.sp)?;
+        self.sp = self.sp.checked_add(8).ok_or(Trap::OutOfBoundAccess)?;
+        Ok(value)
     }
 
     /// Executes the instruction at `PC` and reports what the loop should do
@@ -218,6 +241,18 @@ impl<'a> Cpu<'a> {
             Instruction::WMH(r) => write_mem!(self, word, r, write_half, u16),
             Instruction::WMW(r) => write_mem!(self, word, r, write_word, u32),
             Instruction::WMD(r) => write_mem!(self, word, r, write_double, u64),
+
+            // Special register based control flow (no ACC clobbering)
+            Instruction::CAL(reg_id) => {
+                let target = reg!(self, reg_id, word);
+                self.push_sp(self.pc + 4)?; // Next instruction address before the jump
+                Ok(NextStep::Jump(target))
+            }
+            Instruction::JLP(reg_id) => {
+                let target = reg!(self, reg_id, word);
+                self.lr = self.pc + 4; // Next instruction address before the jump
+                Ok(NextStep::Jump(target))
+            }
 
             // R-Type
             Instruction::LDA(reg_id) => {
@@ -343,6 +378,24 @@ impl<'a> Cpu<'a> {
                 self.acc = self.sp;
                 Ok(NextStep::Continue)
             }
+            Instruction::RET => {
+                let target = self.pop_sp()?;
+                Ok(NextStep::Jump(target))
+            }
+            Instruction::LLR => {
+                self.acc = self.lr;
+                Ok(NextStep::Continue)
+            }
+            Instruction::JLR => {
+                if self.lr > 0 {
+                    let target = self.lr;
+                    self.lr = 0;
+                    Ok(NextStep::Jump(target))
+                } else {
+                    Err(Trap::JumpLinkEmpty)
+                }
+            }
+            Instruction::NOP => Ok(NextStep::Continue),
             Instruction::HLT => {
                 self.halted = true;
                 Ok(NextStep::Continue)

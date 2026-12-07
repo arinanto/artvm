@@ -94,6 +94,10 @@ pub enum Instruction {
     WMW(RegId),  // [0x39] Store from ACC to memory word (32-bit)
     WMD(RegId),  // [0x3A] Store from ACC to memory double (64-bit)
 
+    // Special register based control flow (no ACC clobbering)
+    CAL(RegId), // [0x40] Jump to address in register and push to SP
+    JLP(RegId), // [0x41] Jump link to address in register and update LR
+
     // --- R-Type (8-bit Opcode, 5-bit Rs1, 19-bit Unused/Sub-op) ---
     LDA(RegId),  // [0x50] Load ACC from Register
     STA(RegId),  // [0x51] Store ACC into Register
@@ -119,7 +123,11 @@ pub enum Instruction {
     JTA,  // [0xF2] Jump to the absolute byte address in ACC; ACC = next address
     JRA,  // [0xF3] Jump by ACC words, relative to this JRA; ACC = next address
     LPC,  // [0xF4] ACC = address of this LPC instruction (PC while it executes)
-    LSP,  // [0xF5] ACC = SP (top of RAM at init, never written)
+    LSP,  // [0xF5] ACC = SP
+    RET,  // [0xF6] Return to where SP is pointing
+    LLR,  // [0xF7] ACC = LR
+    JLR,  // [0xF8] Jump to address in LR without clobbering ACC
+    NOP,  // [0xFE] No-op
     HLT,  // [0xFF] Halt
 }
 
@@ -172,6 +180,10 @@ impl Instruction {
             0x39 => Ok(Self::WMW(Self::decode_r(word))),
             0x3A => Ok(Self::WMD(Self::decode_r(word))),
 
+            // Special register based control flow (no ACC clobbering)
+            0x40 => Ok(Self::CAL(Self::decode_r(word))),
+            0x41 => Ok(Self::JLP(Self::decode_r(word))),
+
             // --- R-Type (8-bit opcode, 5-bit Rs1, 19-bit unused) ---
             0x50 => Ok(Self::LDA(Self::decode_r(word))),
             0x51 => Ok(Self::STA(Self::decode_r(word))),
@@ -195,6 +207,10 @@ impl Instruction {
             0xF3 => Ok(Self::JRA),
             0xF4 => Ok(Self::LPC),
             0xF5 => Ok(Self::LSP),
+            0xF6 => Ok(Self::RET),
+            0xF7 => Ok(Self::LLR),
+            0xF8 => Ok(Self::JLR),
+            0xFE => Ok(Self::NOP),
             0xFF => Ok(Self::HLT),
 
             // Fallback for unimplemented or invalid opcodes

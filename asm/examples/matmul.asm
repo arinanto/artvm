@@ -450,6 +450,13 @@ next_element:
 ; be worth re-deriving the step counts and the dump this file documents to the
 ; instruction. README.md has the general rule: a link pays in proportion to call
 ; sites per routine.
+;
+; CAL/RET (and JLP/JLR) exist now and would be *cheaper* here -- `LDI #print_str;
+; STA r31; CAL r31` is three instructions against the four above, and `RET` is one
+; against `LDA r22; JTA`'s two. Two things keep this file on the JTA link anyway:
+; every converted site and entry changes the step counts and the register dump the
+; header documents, and the engine's 27 invocations would each pay a stack write
+; and read, which is the one thing a register-held link does not cost.
     LDI #label_a
     STA r21                 ; argument: the string
     LDI #ret_label_a

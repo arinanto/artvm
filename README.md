@@ -12,24 +12,26 @@ teaching conventions live in `AGENTS.md`.
 
 **It runs real programs end to end, memory included.** The image `asm/examples/collatz.asm`
 assembles to is Collatz(27) plus a sampler of every instruction class; it loads, executes
-1971 instructions, halts, and dumps the machine state. Five more examples cover what the VM
+1971 instructions, halts, and dumps the machine state. Six more examples cover what the VM
 gained next: `romdata.asm` reads 32-bit blobs out of ROM and round-trips a value through
 RAM, `matmul.asm` loads two 3x3 matrices from a 64-bit ROM blob, multiplies them with
 self-modifying code staged into RAM, and prints all three matrices through the
 `StdoutDevice`, `misaligned.asm` runs into `Trap::MisalignedAccess` on purpose because
 `Memory` enforces per-width alignment on every access, `stdout.asm` is the smallest program
-that touches the device at all, and `chacha20.asm` is the largest: RFC 8439's ChaCha20, its
-block function and its encryption, both test vectors off one shared block routine, 22852
-instructions.
+that touches the device at all, `call.asm` checks the call machinery against itself — stack
+frames, two-deep nesting and the link register — and prints one letter per passing check,
+and `chacha20.asm` is the largest: RFC 8439's ChaCha20, its block function and its
+encryption, both test vectors off one shared block routine, 22847 instructions.
 
-- `Cpu`: `ACC` + `r0`–`r31` (all `u64`), `PC`, `SP`, an interval timer `it` and a
+- `Cpu`: `ACC` + `r0`–`r31` (all `u64`), `PC`, `SP`, `LR`, an interval timer `it` and a
   halted flag. `step` reads the word at `PC` — bounds-checked, little-endian — executes it,
   and returns `Result<NextStep, Trap>`. `run` commits that result: `NextStep::Continue` adds
   4 to `PC`, `NextStep::Jump(addr)` loads `addr` verbatim. `PC` therefore holds the address
-  of the instruction being executed, never the next one. `SP` is never written by any
-  instruction; a call's return address lives in `ACC`, put there by the jump that made the
-  call — see the call/return section below.
-- `decode` covers all 42 assigned opcodes and `step` implements all of them; the match has
+  of the instruction being executed, never the next one. Calls come in three shapes: `CAL`
+  and `RET` move `SP` by 8 and keep the return address on the stack, `JLP` and `JLR` keep it
+  in `LR` and erase it on the way back, and `JTA`/`JRA` write it into `ACC` — see
+  **Three ways to keep a link** under Open work for why all three exist.
+- `decode` covers all 48 assigned opcodes and `step` implements all of them; the match has
   no catch-all arm, so an unimplemented variant would not compile. An unassigned opcode is
   a `Trap::IllegalInstruction` with no payload yet — no panic. There is no `encode`:
   going from instructions back to bytes is customasm's job.
@@ -54,7 +56,7 @@ instructions.
 
 ```
 Starting ArtVM on <repo>/asm/examples/collatz.bin (352 bytes)...
-CPU State | PC: 0x00000160 (352) | SP: 0x0100000010000000 | ACC: 0xffffffffffffffff | Halted: true
+CPU State | PC: 0x00000160 (352) | SP: 0x0100000010000000 | LR: 0x0000000000000000 | ACC: 0xffffffffffffffff | Halted: true
  R0 : 0x0000000000000001 | R1 : 0x000000000000006f | R2 : 0x0000000000002410 | R3 : 0x0000000000000001
  R4 : 0x0000000000000000 | R5 : 0x0000000000007777 | R6 : 0x0000000000000000 | R7 : 0x0000000000000000
  R8 : 0x0000000000000000 | R9 : 0x0000000000000000 | R10: 0x0000000000000015 | R11: 0x0000000000000000
@@ -66,9 +68,11 @@ CPU State | PC: 0x00000160 (352) | SP: 0x0100000010000000 | ACC: 0xfffffffffffff
 ```
 
 `PC` is one word past the `HLT` because `HLT` is an ordinary `Continue` and the loop
-advances `PC` after it. `SP` is the top of the 256 MiB RAM window, set at init and never
-written. The dump is hex, so negative values wear their two's complement. The comment block
-at the top of `asm/examples/collatz.asm` decodes every number here.
+advances `PC` after it. `SP` is the top of the 256 MiB RAM window and `LR` is 0 here
+because `collatz.asm` calls nothing: `CAL` is the only instruction that lowers `SP`, `RET`
+the only one that raises it, and only `JLP`/`JLR` touch `LR`. The dump is hex, so negative
+values wear their two's complement. The comment block at the top of
+`asm/examples/collatz.asm` decodes every number here.
 
 ## Layout
 
@@ -84,6 +88,7 @@ asm/examples/        hello.asm (smoke test), collatz.asm (register instruction s
                      matmul.asm (blob-loaded matrices, RAM-staged self-modifying code),
                      misaligned.asm (per-width alignment, a run that traps on purpose),
                      stdout.asm (the smallest StdoutDevice program: a string to MMIO),
+                     call.asm (CAL/RET frames, nesting, JLP/JLR — self-checking),
                      chacha20.asm (RFC 8439 ChaCha20 block function and encryption)
 ```
 
@@ -95,6 +100,7 @@ customasm asm/examples/collatz.asm            # writes collatz.bin next to the s
 cargo run -- asm/examples/collatz.bin         # the register sampler
 cargo run -- asm/examples/matmul.bin          # matrices printed via StdoutDevice
 cargo run -- asm/examples/stdout.bin          # smallest StdoutDevice program
+cargo run -- asm/examples/call.bin            # prints 123456789ABCDE when the calls work
 cargo run -- asm/examples/chacha20.bin        # RFC 8439 ChaCha20, both test vectors
 cargo run -- asm/examples/collatz.bin -c 100  # cut the run short, dump a live state
 cargo test                                    # 0 tests, still
@@ -107,8 +113,9 @@ working directory. `*.bin` is gitignored — assemble before the first run, or `
 
 Every example's header states what a run should produce: the dump register by register
 (`collatz.asm`, `romdata.asm`, `matmul.asm`, `chacha20.asm`), the bytes on stdout
-(`stdout.asm`, `matmul.asm`, `chacha20.asm`), or the state at which the run dies
-(`misaligned.asm`). `hello.asm` is the exception — three instructions and nothing to
+(`stdout.asm`, `matmul.asm`, `chacha20.asm`), the state at which the run dies
+(`misaligned.asm`), or a line of check letters (`call.asm`, which checks itself and prints
+`123456789ABCDE`). `hello.asm` is the exception — three instructions and nothing to
 compare. Diffing whichever of those a run prints is the only test the project has today.
 
 ## Command line
@@ -154,10 +161,12 @@ are 64-bit and region-tagged (bits 63..56 select ROM, RAM or MMIO).
 | Immediate    | `0x01`–`0x05`          | 8-bit opcode, 24-bit sign-extended immediate       |
 | Jumps        | `0x20`–`0x24`          | 8-bit opcode, 24-bit signed **word** offset        |
 | Memory       | `0x30`–`0x3A`          | 8-bit opcode, 5-bit register, 19 bits unused       |
+| Calls        | `0x40`–`0x41`          | 8-bit opcode, 5-bit register, 19 bits unused       |
 | Register     | `0x50`–`0x5D`          | 8-bit opcode, 5-bit `Rs1`, 19 bits unused          |
-| Zero-operand | `0xF0`–`0xF5`, `0xFF`  | 8-bit opcode, 24 bits unused                       |
+| Zero-operand | `0xF0`–`0xF8`, `0xFE`, `0xFF` | 8-bit opcode, 24 bits unused                |
 
-42 assigned, 214 free. `0x00` is deliberately unassigned and traps.
+48 assigned, 208 free. `0x00` is deliberately unassigned and traps — a zero word is a bug,
+not a no-op, which is why `NOP` sits at `0xFE` next to `HLT` rather than at 0.
 
 Semantics that are decided now, and easy to get wrong:
 
@@ -179,8 +188,20 @@ Semantics that are decided now, and easy to get wrong:
   written unconditionally, so a routine that calls something must save its own incoming
   link before it does; a function cannot return a result in `ACC`, because the returning
   `JTA` overwrites it with a fresh link; and the link is a byte address even for `JRA`,
-  whose offset is in words, so a return is `JTA`. One slot, no stack — nesting depth is
-  still the programmer's registers.
+  whose offset is in words, so a return is `JTA`. One slot, and nothing detects a clobber —
+  nesting depth is still the programmer's registers. `matmul.asm` uses this convention.
+- **The calls that do not touch `ACC`.** `CAL` pushes `PC + 4` at `SP -= 8` and jumps to the
+  address in a register; `RET` reads the double at `SP`, raises `SP` by 8 and jumps there.
+  `JLP` writes `PC + 4` into `LR` instead, and `JLR` jumps to `LR` and then erases it. Both
+  pairs read their target from a register rather than from `ACC`, so an argument can ride in
+  and a result can ride out — the two things the `JTA` link forbids. `CAL`/`RET` is the one
+  that nests, because the stack does. `chacha20.asm` uses both.
+- **A return with no link traps, and only a return can.** `RET` with `SP` at the top of RAM
+  is `ReturnToEmptyStack`; `JLR` with `LR == 0` is `JumpLinkEmpty`, which is a sound test
+  only because `JLP` writes `PC + 4` and a fetched `PC` is never negative, so 0 cannot be a
+  real return address. Both are decided before the jump, so a fault leaves `PC`, `SP` and
+  `LR` describing the bad call. Every other branch is unchecked: `JTA`, `JRA`, `CAL` and
+  `JLP` accept any target and are caught by the next fetch if it is a bad one.
 - **Arithmetic wraps.** `ADD`/`SUB`/`MUL` and their immediate forms use wrapping ops; there
   is no flags register and no overflow trap.
 - **Division by zero yields 0**, AArch64 style, rather than trapping. `DIV`/`DIVS` leave the
@@ -206,19 +227,22 @@ Semantics that are decided now, and easy to get wrong:
   `asm/examples/misaligned.asm` for the width table and a run that dies on it.
 - **`LPC` reads the PC and nothing else does.** It yields the address of the `LPC`
   instruction itself — the same base `JRA` and the assembler use, and the manual link
-  (`LPC; ADDI #8`) that the computed jumps replaced. `LSP` yields `SP`, the top of RAM as
-  set at init, which no instruction moves: a software stack has to live in a general
-  register, and a return address lives in `ACC`, not on a stack.
+  (`LPC; ADDI #8`) that the computed jumps replaced. `LSP` and `LLR` are the other two
+  machine-register reads: `SP` is the top of RAM while the stack is empty and 8 bytes lower
+  per outstanding `CAL`, and `LR` is 0 until a `JLP` arms it and 0 again once a `JLR` has
+  spent it. Nothing else in the ISA can write either — only `CAL`/`RET` move `SP`, only
+  `JLP`/`JLR` touch `LR`.
 - **RAM is executable.** The instruction word is read through the same region-tagged path
   as a load, so the PC may point into region `0x01`. ROM stores trap, which keeps a
   program's own image immutable; RAM has no such protection, which is what makes
   self-modifying code possible at all.
 - **A step either advances or branches, never both.** `NextStep::Continue` adds 4 to `PC`,
   `NextStep::Jump(addr)` assigns it, and nothing else writes `PC` — no `-4` compensation
-  anywhere. A branch is not a state-free step, though: `JTA`/`JRA` write their link
-  into `ACC` before returning it. A taken jump is `Ok`, not a `Trap`: control flow and
-  faults travel in separate channels, so `?` inside `step` stays reserved for memory and
-  decode failures.
+  anywhere. A branch is not a state-free step, though: `JTA`/`JRA` write their link into
+  `ACC` before returning it, `CAL`/`JLP` write `SP`/`LR`, and `RET`/`JLR` do so on the way
+  out. A taken jump is `Ok`, not a `Trap`: control flow and faults travel in separate
+  channels, so `?` inside `step` stays reserved for memory and decode failures — with the
+  two exceptions above, which have to report the bad call rather than jump to it.
 - **`it` is the budget, and it is spent per instruction.** `run(max_cycle)` arms it, `step`
   refuses to begin a cycle once it reaches 0 (`Trap::MaxAllowedCycleExceeded`), and `run`
   spends one tick per instruction — branches included, so an infinite `JMP #0` is caught
@@ -240,70 +264,81 @@ Semantics that are decided now, and easy to get wrong:
       only at widths 1, 2, 4 and 8: the const generic accepts 3 as happily as 4, where the
       mask stops meaning anything. Either constrain the width or check data placement in the
       assembler.
-- [ ] Validate `JTA`/`JRA` targets at jump time rather than on the next `step`. The jump
-      helpers already return a `Result` and already hold the final byte address, so both the
-      alignment check (`MisalignedAccess`) and a region check can be reported there instead
-      of surfacing one instruction later as a fetch fault. Doing it also moves where the
-      link is written: checked-then-linked would leave `ACC` holding the bad target at the
-      fault, as before the link existed, while today the link is already in place. Pick one
-      and say why.
-- [ ] Give the call convention a *nested* example. `chacha20.asm` is the first file to use
-      the link the jumps write themselves — `STA r27` at entry, `LDA r27; JTA` to return,
-      arguments and results kept out of `ACC` — but nothing nests a call, and `JRA` is still
-      prose-only. A two-deep nest — `LDI #f; JTA`, `STA rRA` at entry, call `g`, then
-      `LDA rRA; JTA` — would pin save-on-entry, the clobber order, and the fact that a
-      return's own link lands in `ACC`.
+- [ ] Validate call and jump targets at transfer time rather than on the next `step`.
+      `JTA`, `JRA`, `CAL` and `JLP` all accept any address; a misaligned or out-of-region one
+      is reported by the fetch that follows, one instruction later, with the link already
+      written (`CAL` has even moved `SP`). The jump helpers already return a `Result` and
+      already hold the final byte address, so both the alignment check (`MisalignedAccess`)
+      and a region check fit there. Pick one behaviour and state why, because it also
+      decides what the state dump shows at the fault.
+- [ ] `JRA` is still prose-only: no example uses it. `call.asm` pins `CAL`, `RET`, `JLP`,
+      `LLR` and `JLR`; nothing pins a computed relative jump or its link.
 - [ ] Tests. `cargo test` runs zero, partly because the crate is binary-only — integration
       tests need `src/lib.rs` plus a thin `main.rs`. Without an `encode` the cheap check is
-      no longer a round trip: it is a table of `word -> Instruction` cases over all 42
+      no longer a round trip: it is a table of `word -> Instruction` cases over all 48
       opcodes, plus the example dumps as golden values. The control-flow unit matters more
       today: a taken `Jxx` must land exactly on its label and a not-taken one on `pc + 4`
       (the off-by-one-word bug this loop already had), `JMP #0` must burn the budget rather
-      than escape it, and `HLT` must leave `PC` one word past the end. The link needs the
+      than escape it, and `HLT` must leave `PC` one word past the end. The links need the
       same treatment: `JTA` and `JRA` must each land on their target with `ACC` equal to
-      their own address + 4, and `JRA` must leave `ACC` alone when its offset overflows.
+      their own address + 4 and `JRA` must leave `ACC` alone when its offset overflows;
+      `CAL`/`RET` must nest and must trap `ReturnToEmptyStack` on an empty stack; `JLR` must
+      trap `JumpLinkEmpty` both before any `JLP` and on a second return. `call.asm` covers
+      the success half of the last two from the outside; the traps need the harness.
       `NextStep` is private, so these belong in `#[cfg(test)] mod tests` inside `cpu.rs`.
 
-### Decided: no link register — the computed jumps link instead
+### Decided: three ways to keep a link, and the `ACC` one stays
 
-`lr` and `LLR` are gone. `SP` is left as the only readable machine register no instruction
-writes, and the return address of a call now lives in `ACC`: `JTA` and `JRA` write the
-address of the instruction after themselves (`PC + 4`, a byte address) into `ACC` and then
-transfer control. The call is `LDI #routine; JTA`; the return is `LDA rRA; JTA`.
+The ISA records `PC + 4` in three different places, and this is deliberate rather than
+half-finished: `JTA`/`JRA` write it into `ACC`, `CAL`/`RET` keep it on a stack at `SP`, and
+`JLP`/`JLR` keep it in `LR`. Each pair is the cheapest thing that does its job.
 
-Of the three options that were on the table — manual links only, a new linking-jump opcode, or
-leaving a dead register in place — this takes the deletion from the first and the write half
-of the second, without spending an opcode: the write half landed on the only two instructions
-that can transfer to a computed address. What it buys is the `LDI #ret; STA rRA` pair at
-every call site. What it costs is a `STA rRA` at the top of any routine that touches `ACC`
-before returning — which, since the target has to be read out of `ACC` first, means every
-routine that calls anything.
+- **`CAL`/`RET` is the default.** It is the only one that nests to any depth, the only one
+  a nested routine cannot ruin, and it leaves `ACC` free, so an argument can ride in and a
+  result can ride out. The price is 8 bytes of RAM and a memory write and read per call.
+- **`JLP`/`JLR` is for leaves.** No memory traffic, one slot. A routine reached by `JLP`
+  that calls anything must stash `LR` first, which is exactly the `JTA` discipline — so it
+  buys `ACC` freedom, not safety.
+- **`JTA`/`JRA` keep their link because it costs nothing to have.** The link rides on the
+  only two jumps that take a computed address, so it spends no opcode and gives the
+  cheapest call site (2 instructions, no register for the target) and a return that can go
+  anywhere `ACC` points. It costs `ACC` at both ends, which is why a routine called this
+  way has to save the link before it touches `ACC`, cannot take an argument in `ACC`, and
+  cannot return one there either.
 
-The consequences look like omissions and are not:
+Removing the side effect from `JTA`/`JRA` was on the table and is not free: it is a
+breaking ISA change (`matmul.asm` and every example that calls with `JTA` would start
+falling through to the next block instead of returning — silently, since nothing would
+trap), and it would leave computed jumps as the one control-flow instruction that cannot
+express a call. So the link stays, and the convention is a choice the programmer makes per
+routine rather than something the ISA forces.
 
-- **One slot, unconditionally overwritten.** No stack, and nothing detects the clobber. A
-  routine that calls something must save its incoming link before its first `JTA`/`JRA`;
-  nesting depth is the programmer's registers, exactly as `matmul.asm` already does it with
-  `r22`. Recursion still needs a software stack, and `SP` still never moves.
-- **No return values in `ACC`.** Every return path is `LDA rRA; JTA`, and that `JTA` links:
-  on the way out it overwrites `ACC` with the address after itself. Results come back in
-  registers, or in RAM as `matmul.asm` does. Nothing in the ISA can return a value in `ACC`.
-- **The link is a byte address in both jumps**, even though `JRA`'s offset is in words. A
-  return is `JTA`, never `JRA`.
-- **`JTA` cannot carry an argument.** It reads its target out of `ACC` and then overwrites
-  it, so arguments travel in registers — `r21` and `r18` in `matmul.asm`.
-- **The link precedes validation.** `JTA` checks nothing, so a bad target is caught by the
-  next fetch with the link already in `ACC`; `JRA` traps on offset overflow *before* writing
-  its link, so that path leaves `ACC` holding the offset.
+What the three do not share is detectability, and that asymmetry is the real cost of
+keeping all three. `RET` with `SP` at the top of RAM is `ReturnToEmptyStack`; `JLR` with
+`LR == 0` is `JumpLinkEmpty`, and the sentinel is sound only because `JLP` writes `PC + 4`
+and a fetched `PC` is never negative. A clobbered `ACC` slot has no such test — nothing in
+the machine can tell a stale return address from a fresh one — so a routine called with
+`JTA` that forgets to save its link returns to the wrong place and reports nothing.
+
+The recorded history is worth keeping straight, because the ISA has been both ways: the
+first version had an `lr` and no stack, then dropped both and let the computed jumps link,
+and now has the stack and `LR` back *without* taking the link away from `JTA`/`JRA`. The
+first `LR` was removed for the same reason `CAL`/`RET` is preferred now — one slot with no
+stack behind it is a discipline, not a mechanism — and it is only worth having again
+because the stack arrived alongside it and covers the nesting case.
 
 Cost check against the code that exists: `matmul.asm` calls two leaf routines from six call
-sites, 8 instructions per invocation today (argument, return address, target, `JTA`, plus
-`LDA rRA; JTA` to return). With the link those six sites drop 12 instructions and the two
-routines gain 6 `STA` prologues — a net 6, which is the honest reason that example still
-uses the manual pair: not enough to be worth re-deriving the step counts and the dump it
-documents. The staged engine is the other shape, 27 entries from a single site, so one
-`STA r22` in the driver amortises 27 ways and beats a save on every entry. The link pays in
-proportion to call sites per routine, and costs one save per invocation.
+sites with `LDI #ret; STA rRA; LDI #target; JTA`, 8 instructions per invocation. Converting
+to `CAL`/`RET` would be *cheaper* — one instruction less per site, because the return
+address no longer has to be loaded, and two less per invocation, because there is no
+prologue and `RET` replaces `LDA rRA; JTA`. It was left alone anyway: converting moves
+`r22`, `r31` and `SP`, so the register dump and the step counts the header documents would
+all have to be re-derived, and the file says so where the convention is introduced. The
+staged engine is the other shape — 27 entries from a single site, so one `STA r22` in the
+driver amortises 27 ways, while those same 27 invocations would each pay a stack write and
+read, which is the one cost a register-held link does not have. `chacha20.asm` did convert,
+and five call sites plus five invocations left it 5 instructions cheaper. The rule: a link
+pays in proportion to call sites per routine, and costs one save per invocation.
 
 ### ISA decisions still open
 
@@ -317,7 +352,7 @@ proportion to call sites per routine, and costs one save per invocation.
       below rather than re-adding a field to one variant only.
 - [ ] `MUL`/`MULS` clobber `Rs1` with the high half and `DIV`/`DIVS` with the remainder,
       while `DIVI` discards it. That was an opcode-budget compromise made when the space
-      looked tight; with 214 opcodes free, `MOD`/`MULH` cost nothing and would make the
+      looked tight; with 208 opcodes free, `MOD`/`MULH` cost nothing and would make the
       operand non-destructive.
 - [ ] `run(max_cycle)` re-arms `it` on every call, so two calls get two full budgets, and it
       reports nothing about consumption: neither cycles used nor the remaining `it` leaves
@@ -325,8 +360,10 @@ proportion to call sites per routine, and costs one save per invocation.
       `max_cycle` instructions execute and the next attempt traps — but the counter is still
       private and reset per call.
 - [ ] Write down the block reservations and what the free ranges are held for
-      (`ANDI`/`ORI`/`XORI` near `0x06`, the rest of `0x25`–`0x2F`, `0x3B`–`0x4F`,
-      `0x5E`–`0xEF`, `0xF6`–`0xFE`), so future additions have a rule.
+      (`ANDI`/`ORI`/`XORI` near `0x06`, the rest of `0x25`–`0x2F`, `0x3B`–`0x3F`,
+      `0x42`–`0x4F`, `0x5E`–`0xEF`, `0xF9`–`0xFD`), so future additions have a rule.
+      `0x00` is not free in that sense: it is held unassigned on purpose, so a zero word
+      traps instead of executing as a `NOP`. That is why `NOP` went to `0xFE`.
 
 ### Housekeeping
 
@@ -336,10 +373,6 @@ every MMIO access, and `VmError` derives `thiserror`'s `Display`, which reads th
 that dead-code analysis had called unread. `Trap::MisalignedAccess` was never among them —
 `Memory::read`/`write` construct it.
 
-- [ ] Two doc comments in `src/memory.rs` outlived their subject. `Memory::read`'s error order
-      still lists `UnimplementedFeature` ("MMIO is not dispatched yet"), and the `MmioDevice`
-      trait still says nothing implements it and that `Memory` never populates `mmio`. The
-      size gate belongs in that error order too, between the region and the device.
 - [ ] Faults carry no context. `Trap` variants have no `pc` and no offending `word`, so
       `VM Error -> Unrecoverable execution error: IllegalInstruction` names the kind of
       failure but not where it happened. Restoring it costs one `u64` per variant; until

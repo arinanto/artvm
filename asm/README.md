@@ -25,12 +25,19 @@ changes with it; a mismatch does not produce a wrong answer, it produces
 | `ACC`            | 64    | the accumulator: every ALU result lands here, and it is implicit    |
 | `r0`–`r31`       | 64    | general purpose; the only operands instructions can name            |
 | `PC`             | 64    | address of the instruction *being executed*, not the next one       |
-| `SP`             | 64    | top of RAM, set at init; **no instruction writes it**               |
+| `SP`             | 64    | stack pointer: starts at the top of RAM, `CAL` lowers it 8, `RET` raises it 8 |
+| `LR`             | 64    | link register: 0 when empty, `JLP` writes `PC + 4`, `JLR` erases it |
 | `it`             | 64    | instruction budget for the run; no instruction can read or write it |
 | halted           | 1     | set by `HLT`, cleared by the driver before a run                    |
 
 All of it is plain `u64`. There is no flags register, no status word, and no exception
 mode: signedness is a property of individual instructions (§4), and faults end the run.
+
+The stack starts at the top of RAM and grows down, one 8-byte word per `CAL`; `RET` reads
+that word and gives it back. Nothing else moves it, and nothing reserves space for it — a
+program's deep recursion and its data share RAM, and the machine has no opinion about
+which wins. The link register is a single slot with no stack behind it, so it only helps a
+routine that returns before it calls.
 
 `ACC` is the destination of almost everything and the implicit first operand of
 everything, so most instructions are 2-address with `ACC` fixed:
@@ -72,8 +79,10 @@ zero-operand     31      24 23                                 0
 ```
 
 `Rs1` is a 5-bit register index, so `r0`–`r31` only; the decoder masks with `0x1F`, so a
-register field can never name something that does not exist. 42 opcodes are assigned and
-214 are free; `0x00` is deliberately unassigned and traps.
+register field can never name something that does not exist. 48 opcodes are assigned and
+208 are free; `0x00` is deliberately unassigned and traps — a zero word is a bug (an
+unwritten table entry, a jump into cleared memory), and this machine reports it rather
+than stepping over it. `NOP` is at `0xFE`, next to `HLT`.
 
 ---
 
@@ -136,6 +145,27 @@ them while `JEZ`/`JNZ` only look at the bits.
 Multi-byte accesses must be aligned to their own width or they trap `MisalignedAccess`
 (§5). Loads never sign-extend unless the mnemonic ends in `S`; stores truncate.
 
+### Special-register control flow — `R-type`
+
+| Op  | Mnemonic | Semantics |
+| --- | -------- | --------- |
+| 40  | `CAL`    | push `PC + 4` at `SP -= 8`, then jump to the address in `Rs1` |
+| 41  | `JLP`    | `LR = PC + 4`, then jump to the address in `Rs1` |
+
+The target comes from a register, so **neither touches `ACC`** — that is the whole point
+of the pair, and the one thing the `JTA`/`JRA` link cannot do. `CAL` grows the stack
+downward by 8 bytes and is the only instruction that lowers `SP`; if the push leaves RAM
+it traps, and `SP` is left unchanged. `JLP` overwrites `LR` unconditionally, so the
+previous link is gone whether or not it had been used. Both take a *byte* address and
+validate nothing about it: a misaligned target is caught by the next fetch, one
+instruction later, with the link already written.
+
+```
+    LDI #routine            ; the target has to live in a register
+    STA r31
+    CAL r31                 ; push the way back, jump
+```
+
 ### Register ALU and transfers — `R-type`
 
 | Op  | Mnemonic | Semantics |
@@ -168,11 +198,21 @@ instructions (`LDI #16; STA r1` … `SHL r1`). Four instructions here destroy `R
 | F2  | `JTA`    | jump to absolute byte address `ACC`; **`ACC = PC + 4`** first |
 | F3  | `JRA`    | jump by `(i64)ACC` words relative to itself; **`ACC = PC + 4`** |
 | F4  | `LPC`    | `ACC = address of this LPC instruction` |
-| F5  | `LSP`    | `ACC = SP` (top of RAM) |
+| F5  | `LSP`    | `ACC = SP` (top of RAM when the stack is empty) |
+| F6  | `RET`    | jump to the double at `SP`, `SP += 8`; empty stack traps `ReturnToEmptyStack` |
+| F7  | `LLR`    | `ACC = LR` (0 once the link is spent) |
+| F8  | `JLR`    | jump to `LR`, then `LR = 0`; no link traps `JumpLinkEmpty`; `ACC` untouched |
+| FE  | `NOP`    | `PC += 4` and nothing else |
 | FF  | `HLT`    | stop; `PC` advances past it like any other instruction |
 
-`JTA`/`JRA` link: they write the return address into `ACC` before transferring. That is
-the whole calling convention — see §6.
+Three link mechanisms now, and the table above plus `CAL`/`JLP` covers all of them: `JTA`
+and `JRA` write the return address into `ACC` (the original convention, and still what
+`matmul.asm` uses), `CAL`/`RET` keep it on the stack, `JLP`/`JLR` keep it in `LR`. §6 lays
+out which to pick.
+
+`LLR` reads `LR`, which is only useful as a diagnostic — nothing needs the value except
+the jump that consumes it. `NOP` costs one word and one tick; it is what you leave behind
+when a patch removes an instruction but not its slot.
 
 ---
 
@@ -193,6 +233,15 @@ the whole calling convention — see §6.
 - **A shift count above 63 traps** `IllegalOperand` — it is not masked and not saturated.
   Counts are `u64`, so a negative count is unrepresentable; `SHRS` is what makes a value
   negative, not the count.
+- **A return with no link traps**, and the two mechanisms test different things: `RET`
+  compares `SP` against the top of RAM, `JLR` compares `LR` against 0. Both refuse before
+  they read or jump, so the fault leaves `SP`, `LR` and `PC` describing the bad call
+  rather than a destination. `JLR` also erases `LR` after jumping, so a link is spent at
+  most once; a routine that returns twice is `JumpLinkEmpty`, not a second return.
+- **A call and a return are branches that can fail.** `CAL` traps if the push would leave
+  RAM, `RET` traps when empty, `JLR` traps when spent — the only branches in the ISA with
+  a failure mode of their own. Every other jump is unchecked and is caught, if at all, by
+  the next fetch.
 - **Immediate literals alias past `0x7FFFFF`.** `#`-immediates accept every 24-bit bit
   pattern, so `LDI #0xFFFFFF` is −1 and `LDI #0x800000` is −8,388,608 rather than the
   positive values those hex strings suggest; only above `0xFFFFFF` (or below
@@ -221,8 +270,11 @@ the whole calling convention — see §6.
 - **A label is a ROM offset**, i.e. an address with tag 0, so `LDI #msg` produces a value
   the memory instructions accept directly.
 - **RAM starts at `0x0100_0000_0000_0000`** and `SP` is its top
-  (`0x0100_0000_1000_0000` with the 256 MiB `main` builds). `SP` never moves, so a stack
-  is yours to implement in a register if you need one.
+  (`0x0100_0000_1000_0000` with the 256 MiB `main` builds). `CAL` and `RET` are the only
+  instructions that move it, 8 bytes per call and per return, so an empty stack is
+  exactly that top value — which is what `RET` tests. Nothing checks the other end: a
+  push that crosses below the RAM base is refused by `Memory`, so deep recursion dies as
+  `BusFault` (the address wraps into ROM's tag) rather than as a stack-specific trap.
 - **Alignment is per access width**, checked before the region is dispatched:
   `addr & (width − 1)` must be 0 for widths 1, 2, 4 and 8. A byte access can never trap
   this way. Because the check precedes dispatch, a misaligned store to ROM reports
@@ -238,20 +290,49 @@ the whole calling convention — see §6.
 
 ## 6. Control flow
 
-Three families, three different units and bases. Mixing them up is the most common
-source of mystery jumps.
+Three jump families and two call families, in three different units and bases. Mixing
+them up is the most common source of mystery jumps.
 
-| Family        | Opcodes       | Unit       | Base                          | Source of the target |
-| ------------- | ------------- | ---------- | ----------------------------- | -------------------- |
+| Family        | Opcodes       | Unit       | Base                          | Source of the target  |
+| ------------- | ------------- | ---------- | ----------------------------- | --------------------- |
 | relative      | `JEZ`–`JMP`   | words      | the jump's own address        | instruction immediate |
-| absolute      | `JTA`         | bytes      | —                             | `ACC` |
-| computed rel. | `JRA`         | words      | the `JRA`'s own address       | `ACC` |
+| absolute      | `JTA`         | bytes      | —                             | `ACC`                 |
+| computed rel. | `JRA`         | words      | the `JRA`'s own address       | `ACC`                 |
+| call          | `CAL`, `JLP`  | bytes      | —                             | a register            |
+| return        | `RET`, `JLR`  | bytes      | —                             | the double at `SP`, or `LR` |
 
 Only `JTA` can leave a memory region, because only it carries a full byte address.
 
 ### Call and return
 
-`JTA` and `JRA` write `PC + 4` into `ACC` before transferring, so:
+Three mechanisms. All three write `PC + 4`, and they differ in where that value lives,
+which decides everything else:
+
+| | call site | return | link lives in | nests | detects a missing link |
+| --- | --- | --- | --- | --- | --- |
+| `CAL` / `RET` | `LDI`+`STA`+`CAL` | `RET` | the stack, 8 bytes of RAM per call | yes | `ReturnToEmptyStack` |
+| `JLP` / `JLR` | `LDI`+`STA`+`JLP` | `JLR` | `LR`, one slot | no | `JumpLinkEmpty` |
+| `LDI #f; JTA` | `LDI`+`JTA` | `LDA r; JTA` | a register the routine picks | no | nothing |
+
+```
+        LDI #routine            ; CAL: the target has to be in a register
+        STA r31
+        CAL r31                 ; push the way back, jump
+
+routine:
+        ...                     ; nothing to save: the link is on the stack
+        RET                     ; pop and jump; ACC is left alone
+```
+
+**Prefer `CAL`/`RET` unless something argues otherwise.** It is the only one that nests,
+the only one a nested routine cannot ruin, and it leaves `ACC` free at both ends, so an
+argument can ride in and a result can ride out. It costs 8 bytes of RAM and a memory write
+and read per call. `JLP`/`JLR` buys that back for leaf routines — no memory traffic at all
+— at the price of a single slot: a routine reached by `JLP` that calls anything must stash
+`LR` first, which is exactly the discipline the `JTA` link imposes.
+
+**The `JTA` link is the original convention and still works.** It writes the return
+address into `ACC` before transferring, so:
 
 ```
         LDI #routine            ; call
@@ -275,9 +356,17 @@ Four consequences, all load-bearing:
 4. **The link is a byte address even for `JRA`**, whose offset is in words. A return is
    always `JTA`.
 
+What it still buys: the cheapest call site (2 instructions, no register spent on the
+target) and a return that can go anywhere `ACC` points, because the return *is* a computed
+jump. `chacha20.asm` used it until the stack arrived, and now uses `CAL`/`RET` and
+`JLP`/`JLR`; `matmul.asm` keeps it, because its engine is entered from 27 places and one
+`STA r22` in the driver beats a save on every entry. That is the rule: a link pays in
+proportion to call sites per routine.
+
 `JTA` validates nothing: a bad target is caught by the next fetch, one instruction later,
 with the link already in `ACC`. `JRA` checks its multiplication and addition first, so an
-overflowing offset traps with `ACC` untouched.
+overflowing offset traps with `ACC` untouched. `CAL` and `JLP` validate nothing about
+their target either — only `RET` and `JLR` can fail before transferring.
 
 ### Position independence
 
@@ -439,6 +528,8 @@ to make the difference visible at a glance.
 | `IllegalInstruction` | an unassigned opcode (including `0x00`) |
 | `IllegalOperand` | a shift count above 63 (also a malformed register index, unreachable via the assembler) |
 | `JumpRelativeToBeyondAddress` | a relative jump whose target overflows the address space |
+| `ReturnToEmptyStack` | `RET` with `SP` at the top of RAM, i.e. nothing pushed |
+| `JumpLinkEmpty` | `JLR` with `LR == 0`: no `JLP` has run, or the link was already spent |
 | `OutOfBoundAccess` | past the end of ROM or RAM, past the last device slot, or at/past a device's `size()` |
 | `BusFault` | an unassigned region, a store into ROM, or a device that refuses |
 | `MisalignedAccess` | a load, store or instruction fetch off its width boundary |
@@ -455,6 +546,14 @@ failing run should reach.
 
 There is no test harness. The convention, and the only check the project has, is that
 every example's header states what a run must produce, and the run is compared against it.
+`call.asm` is the one file that checks itself: it compares against addresses and stack
+depths it computes at runtime (`LPC`, `LSP`), prints one letter per passing check, and
+prints `!` plus the failing letter and halts — so a run must produce `123456789ABCDE`.
+That shape is worth copying for anything with more than a dump to compare.
+
+A trap ends the run, so a trap cannot be checked *inside* the program that dies of it: an
+example that is supposed to trap documents the state it dies in, and that state is the
+comparison (`misaligned.asm` does exactly this).
 
 ```sh
 customasm asm/examples/foo.asm

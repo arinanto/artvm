@@ -208,6 +208,11 @@ impl Memory {
         }
     }
 
+    /// One past the last byte of RAM, i.e. the value `SP` holds while the stack
+    /// is empty. `Cpu::pop_sp` compares against it rather than trusting the word
+    /// it is about to read, and a read at exactly this address is
+    /// `OutOfBoundAccess` — which is why the comparison exists rather than
+    /// letting the load decide.
     pub fn top_of_ram(&self) -> u64 {
         return 0x0100_0000_0000_0000 + self.ram.len() as u64;
     }

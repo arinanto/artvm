@@ -206,9 +206,16 @@
     ; and nothing else touches it.
     ;
     ; RET is the return half of CAL: it reads the double at SP, jumps to it and
-    ; raises SP by 8. LLR copies LR into ACC. JLR jumps to LR and leaves ACC
-    ; alone -- the return half of JLP, and unlike the JTA/JRA family it writes
-    ; nothing, so a value in ACC survives a JLP ... JLR pair intact.
+    ; raises SP by 8, trapping ReturnToEmptyStack when SP is already at the top
+    ; of RAM. LLR copies LR into ACC. JLR jumps to LR, leaves ACC alone and
+    ; erases LR, trapping JumpLinkEmpty when LR is 0 -- so a link can be spent at
+    ; most once. Unlike the JTA/JRA family neither writes ACC, which is what lets
+    ; an argument ride in ACC into a CAL or JLP and a result ride back out.
+    ;
+    ; NOP is the identity: PC advances one word and nothing else changes. It sits
+    ; at 0xFE next to HLT, leaving 0x00 unassigned on purpose, so a zero word is
+    ; IllegalInstruction rather than a silent no-op -- a whole ROM or RAM page of
+    ; zeros is a bug, and this machine says so.
     ZERO => $le(0xF0`8 @ 0`24)
     NOT  => $le(0xF1`8 @ 0`24)
     JTA  => $le(0xF2`8 @ 0`24)

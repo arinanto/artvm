@@ -32,6 +32,13 @@
 ; pair in `a_back`, which measures the distance from an LPC to the word before
 ; it -- keep STA r11 and LPC adjacent there.
 ;
+; Not covered, and not coverable here: the two return traps. A trap ends the run,
+; so this program cannot catch one -- `RET` with an empty stack
+; (ReturnToEmptyStack) and `JLR` with no pending link (JumpLinkEmpty) need a
+; separate image each, or a harness inside cpu.rs. The balanced case above is
+; the only thing this file can prove, and `SP` back at the top of RAM at HLT is
+; how it proves it.
+;
 ; Assemble and run:
 ;     customasm asm/examples/call.asm
 ;     cargo run --release -- asm/examples/call.bin

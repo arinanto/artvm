@@ -33,6 +33,20 @@
 //! the offset arithmetic runs first and can trap; that path returns before the
 //! link is written, leaving `ACC` holding the offset.
 //!
+//! CAL, JLP, RET and JLR branch without touching `ACC` at all. What they write
+//! is the machine state that owns the link: CAL and RET move `SP` by 8 and go
+//! through memory, and JLP and JLR set and erase `LR`. Both returns therefore
+//! test their own emptiness before jumping -- `SP` against the top of RAM,
+//! `LR` against 0 -- because a return with no link has no sensible target and
+//! the alternative is a jump to whatever the slot happens to hold. Those are the
+//! only two branches in the ISA that can fail *as* a branch; the others are
+//! unchecked and are caught, if at all, by the next fetch.
+//!
+//! `LR == 0` is a trustworthy sentinel because JLP writes `PC + 4` and a fetched
+//! `PC` is a ROM or RAM address, so no real link can be 0. `SP` has no such
+//! property, which is why `pop_sp` compares against `Memory::top_of_ram` instead
+//! of trusting the value it is about to read.
+//!
 //! Control flow and faults travel in separate channels: a taken jump is `Ok`,
 //! not a `Trap`, so `Trap` stays a fault type and `?` stays available for
 //! memory and decode failures.
@@ -98,8 +112,8 @@ pub struct Cpu<'a> {
     registers: [u64; 32],   // R0 to R31
     memory: &'a mut Memory, // Byte-addressable main memory (e.g., initialized to a fixed size like 65536)
     pc: u64,                // Program Counter: address of the instruction being executed
-    sp: u64,                // Stack Pointer (just for call and return for now)
-    lr: u64,                // Stack Pointer (for the new JLR = jump link to register)
+    sp: u64,                // Stack Pointer: starts at the top of RAM, CAL lowers it 8, RET raises it 8
+    lr: u64,                // Link register: 0 when empty, JLP writes PC+4, JLR erases it
     it: u64,                // Interval timer: instructions left in this run's budget
     halted: bool,           // Set by HLT, cleared only by unpause()
 }
@@ -112,8 +126,8 @@ impl<'a> Cpu<'a> {
             registers: [0; 32], // R0 to R31
             memory, // Byte-addressable main memory (e.g., initialized to a fixed size like 65536)
             pc: 0,  // Program Counter: address of the instruction being executed
-            sp: top_of_ram, // Stack Pointer init to top of RAM (not used for now)
-            lr: 0,
+            sp: top_of_ram, // empty stack is exactly this value; RET tests against it
+            lr: 0,          // no pending link; 0 is unreachable as a real JLP link
             it: 0,        // armed by run(); unreachable from bytecode
             halted: true, // init stays halted until the caller unpauses it
         }
@@ -144,6 +158,13 @@ impl<'a> Cpu<'a> {
         Ok(NextStep::Jump(target))
     }
 
+    /// Push `value` onto the stack: move `SP` down 8 bytes and store it there.
+    ///
+    /// The store comes before `SP` moves, so a refused push leaves the stack
+    /// exactly as it was -- which is what makes the state dump after the trap
+    /// readable. A push that would leave RAM is not detected here: the base is
+    /// `Memory`'s business, so the write is what refuses, reporting whichever
+    /// region (or `BusFault`) the address fell into.
     fn push_sp(&mut self, value: u64) -> Result<(), Trap> {
         // Grow stack downward by 8 bytes to preserve 64-bit alignment
         let next_sp = self.sp.checked_sub(8).ok_or(Trap::OutOfBoundAccess)?;
@@ -154,6 +175,14 @@ impl<'a> Cpu<'a> {
         Ok(())
     }
 
+    /// Pop the stack: read the double at `SP`, raise `SP` by 8, return what was
+    /// read. The caller jumps to it.
+    ///
+    /// An empty stack is `SP` at the top of RAM, and it is rejected *before* the
+    /// read, so the fault reports the stack rather than whatever `Memory` would
+    /// have said about the address. `>=` because `SP` above the top is just as
+    /// empty and should not read memory; `SP` cannot get there through this pair,
+    /// so it is there for whatever writes `SP` next.
     fn pop_sp(&mut self) -> Result<u64, Trap> {
         if self.sp >= self.memory.top_of_ram() {
             return Err(Trap::ReturnToEmptyStack);
@@ -455,11 +484,16 @@ impl<'a> Cpu<'a> {
 }
 
 impl<'a> fmt::Display for Cpu<'a> {
+    /// The dump order is PC, SP, LR, ACC, halted, then the register file. `SP`
+    /// and `LR` sit next to `PC` because they are the other two pointers the
+    /// machine owns, and reading them together is what makes a call-related
+    /// fault legible: `SP` above the top of RAM or an `LR` of 0 names the
+    /// missing link without decoding a single instruction.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         writeln!(
             f,
-            "CPU State | PC: {:#010x} ({}) | SP: {:#018x} | ACC: {:#018x} | Halted: {}",
-            self.pc, self.pc, self.sp, self.acc, self.halted
+            "CPU State | PC: {:#010x} ({}) | SP: {:#018x} | LR: {:#018x} | ACC: {:#018x} | Halted: {}",
+            self.pc, self.pc, self.sp, self.lr, self.acc, self.halted
         )?;
 
         for (i, chunk) in self.registers.chunks(4).enumerate() {

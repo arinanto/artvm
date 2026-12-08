@@ -309,8 +309,8 @@
     ; `JTA` fails to assemble instead of quietly building something else.
     ZERO => $le(0xF0`8 @ 0`24)
     NOT  => $le(0xF1`8 @ 0`24)
-    LPC  => $le(0xF4`8 @ 0`24)
-    RTL  => $le(0xF5`8 @ 0`24)
+    LPC  => $le(0xF2`8 @ 0`24)
+    RTL  => $le(0xF3`8 @ 0`24)
     NOP  => $le(0xFE`8 @ 0`24)
     HLT  => $le(0xFF`8 @ 0`24)
 }

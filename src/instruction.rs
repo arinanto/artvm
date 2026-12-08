@@ -164,8 +164,8 @@ pub enum Instruction {
 
     // LR specific ops. RLR/WLR take the same {register, pre/post, imm18} operand
     // as the memory ops, and adjust the register the same way.
-    LLR(RegId),     // [0xE0] Load LR from register
-    SLR(RegId),     // [0xE1] Store LR to register
+    LLR(RegId),      // [0xE0] Load LR from register
+    SLR(RegId),      // [0xE1] Store LR to register
     RLR(RegIdImm18), // [0xE2] Load LR from memory address at register with immediate increment or decrement
     WLR(RegIdImm18), // [0xE3] Write LR to memory address at register with immediate increment or decrement
 
@@ -175,8 +175,8 @@ pub enum Instruction {
     // what LR means when it holds 0.
     ZERO, // [0xF0] Zero out ACC (ACC = 0)
     NOT,  // [0xF1] Bitwise ACC NOT
-    LPC,  // [0xF4] ACC = address of this LPC instruction (PC while it executes)
-    RTL,  // [0xF5] Jump to LR and clear it; LR == 0 traps JumpLinkEmpty
+    LPC,  // [0xF2] ACC = address of this LPC instruction (PC while it executes)
+    RTL,  // [0xF3] Jump to LR and clear it; LR == 0 traps JumpLinkEmpty
     NOP,  // [0xFE] PC += 4 and nothing else
     HLT,  // [0xFF] Halt
 }
@@ -289,8 +289,8 @@ impl Instruction {
             // --- Zero-Operand ---
             0xF0 => Ok(Self::ZERO),
             0xF1 => Ok(Self::NOT),
-            0xF4 => Ok(Self::LPC),
-            0xF5 => Ok(Self::RTL),
+            0xF2 => Ok(Self::LPC),
+            0xF3 => Ok(Self::RTL),
             0xFE => Ok(Self::NOP),
             0xFF => Ok(Self::HLT),
 

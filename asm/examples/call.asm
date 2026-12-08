@@ -4,10 +4,11 @@
 ; Link jumps, and a stack built out of a general-purpose register:
 ; JLW, JLR, RTL, WLR, RLR.
 ;
-; The ISA has no SP register, no push and no pop. What it has is LR -- one slot
-; -- and r31, a plain register that Cpu::new happens to seed with one past the
-; end of RAM. This file treats r31 as the stack pointer by convention and shows
-; the three ways in and out of a routine:
+; The ISA has no SP register and no push or pop *instruction*. What it has is LR
+; -- one slot -- and r31, a plain register that Cpu::new seeds with one past the
+; end of RAM; the pre/post flag on the memory ops turns that register into a
+; push and a pop, one instruction each. This file treats r31 as the stack
+; pointer by convention and shows the three ways in and out of a routine:
 ;
 ;   JLW label   LR = PC + 4, jump to a label          (relative, immediate)
 ;   JLR rN      LR = PC + 4, jump to the address in a register
@@ -19,30 +20,30 @@
 ;
 ; Nesting is where one slot runs out. JLR and JLW overwrite LR unconditionally,
 ; so a routine that calls anything has to move its own incoming link somewhere
-; first. WLR stores LR to memory and RLR loads it back, each with a trailing
-; signed immediate that moves the address register *after* the access:
+; first. WLR stores LR to memory and RLR loads it back, and the pre/post flag
+; decides which side of the access the address register moves on:
 ;
-;   WLR r31         *(r31) = LR   then r31 += 0
-;   RLR r31 #8      LR = *(r31)   then r31 += 8
+;   WLR [r31, #-8]!     r31 -= 8,   then *(r31) = LR      pre:  a push
+;   RLR [r31], #8       LR = *(r31) then r31 += 8          post: a pop
 ;
-; Read the order carefully: memory is touched at the address the register held
-; before the immediate is applied. There is no pre-decrement form, so the
-; classic "SP -= 8, then store" push has to be an explicit subtract, while
-; "load, then SP += 8" is what RLR's immediate gives you for free. That
-; asymmetry -- push costs a reserve, pop is one instruction -- is the shape of
-; the frame code below. A `WLR r31 #-8` does *not* push: it stores into the slot
-; the register still points at, and leaves the pointer one slot below the value
-; it just wrote.
+; The `!` is the writeback marker borrowed from ARM64, and it is what selects
+; the flag: with it the register moves first and the access uses the new
+; address, without it the access uses the old address and the register moves
+; afterwards. Both halves are one instruction and neither touches ACC, so a
+; nested callee can still take its argument in the accumulator -- check 8 is
+; that claim. `WLR r31 #-8`, with no brackets and no bang, is not a push: it
+; stores at the address the register still holds and leaves the pointer one
+; slot below the value it just wrote. The bracket forms are the ones that move.
 ;
 ; SP convention here: r31 points at the top occupied slot and the stack grows
-; down. Empty means r31 holds the highest 8-byte slot in RAM, one slot below
-; top_of_ram -- top_of_ram itself is the address a load there would trap on, so
-; the first thing this program does is step down onto real memory.
+; down. Empty means r31 holds one past the end of RAM, which is where the VM
+; leaves it -- an address no access can touch, and therefore a usable empty
+; mark, because the push moves before it stores.
 ;
 ; Every check prints one character as it passes. The first failure prints '!'
 ; followed by the letter of the check that failed, then halts. So
 ;
-;     expected  123456789A
+;     expected  123456789AB
 ;     got 12!3   checks 1 and 2 passed, check 3 failed
 ;     got ""     the program never reached a print: it trapped (see the error)
 ;
@@ -52,17 +53,18 @@
 ;   3  RTL spent the link: LR is 0 again
 ;   4  JLR put the address of the word after itself into LR
 ;   5  JLR jumped through the register, and RTL returned, ACC untouched
-;   6  the frame reserve moved SP down exactly one slot
-;   7  WLR stored the *live* link: the double on the stack is the return address
-;   8  a leaf callee owes the stack nothing: the inner call left SP alone
-;   9  back from inner, SP is on the outer frame and its link survived the call
-;   A  RLR popped the frame, so the outer return left SP on the empty mark
+;   6  the pre-index push moved SP down exactly one slot
+;   7  the same instruction stored the *live* link: the double is the return address
+;   8  the push left ACC alone, so a nested callee can still take its argument there
+;   9  a leaf callee owes the stack nothing: the inner call left SP alone
+;   A  back from inner, SP is on the outer frame and its link survived the call
+;   B  RLR popped the frame, so the outer return left SP on the empty mark
 ;
 ; Nothing is checked against a number baked into the source: expected links come
 ; from labels and stack levels from comparing against r20, the empty mark, so
 ; inserting instructions or relocating the image does not invalidate the
 ; expectations. One register is shared across frames on purpose: fn_inner reads
-; outer's frame address out of r21, and check 8 would be measuring the wrong
+; outer's frame address out of r21, and check 9 would be measuring the wrong
 ; thing if fn_outer had not set it first.
 ;
 ; Not covered, and not coverable here: the two traps this file walks past. A
@@ -72,10 +74,9 @@
 ; has written, which in a fresh run is 0, and the RTL after it traps
 ; JumpLinkEmpty -- the same fault as an empty link, one instruction later.
 ;
-; The reserve is three words (LDA/SUBI/STA) because the only way to subtract
-; from a register is through ACC, which is why a routine with a frame cannot
-; receive its argument in ACC: reserve first, then load registers. Carrying an
-; argument in ACC is what the leaf calls below show, and they need no frame.
+; A frame is two instructions and no ACC traffic: `WLR [r31, #-8]!` on entry,
+; `RLR [r31], #8` before the return. That is the whole reason the pre/post flag
+; lives on the memory ops instead of a pair of dedicated push and pop opcodes.
 ;
 ; Assemble and run:
 ;     customasm asm/examples/call.asm
@@ -92,13 +93,11 @@ start:
     STA r0
 
     ; --- the pseudo-SP: a general-purpose register, moved by hand -----------
-    ; r31 arrives one past the end of RAM, which is not a slot any access can
-    ; touch, so step down onto the last real 8-byte slot before using it.
+    ; r31 arrives one past the end of RAM. Nothing has to be adjusted first:
+    ; the pre-index push below moves before it stores, so the VM's own value is
+    ; already a usable empty-stack mark. r20 keeps a copy for the checks.
     LDA r31
-    SUBI #8
-    STA r31
-    LDA r31
-    STA r20                 ; r20 = the empty-stack mark, for the checks below
+    STA r20                 ; r20 = the empty-stack mark
 
 ; ===========================================================================
 ; 1. JLW / RTL: a leaf call by label. No stack, no frame, ACC carried through.
@@ -163,8 +162,8 @@ r_back:                     ; RTL must land here
     JLW fn_outer            ; outer's own link lives in LR from here
 
 n_back:                     ; outer's RTL must land here
-    ; (A) the frame is gone: SP is back on the empty mark
-    LDI #0x41 ; 'A'
+    ; (B) the frame is gone: SP is back on the empty mark
+    LDI #0x42 ; 'B'
     STA r9
     LDA r31
     SUB r20
@@ -232,23 +231,19 @@ fn_reg:
 ;
 ; Frame layout, growing down from main's empty mark M:
 ;
-;   M - 8   outer's frame slot: the link pushed by WLR
+;   M - 8   outer's frame slot: the link pushed by the pre-index WLR
 ;   M - 16  unused
 ;
 ; SP (r31) points at M - 8 for the whole of fn_outer, which is what makes the
-; single `RLR r31 #8` in the epilogue both the load and the unwind.
+; single `RLR [r31], #8` in the epilogue both the load and the unwind.
 ; ===========================================================================
 fn_outer:
-    ; Reserve one slot, then push on it. Reserve first: SUBI works on ACC, so
-    ; this clobbers whatever ACC held on entry.
-    LDA r31
-    SUBI #8
-    STA r31                 ; r31 = outer's frame slot
-    WLR r31                 ; *(r31) = LR: the incoming link, now in memory
+    STA r8                  ; r8 = ACC on entry: the push must not disturb it
+    WLR [r31, #-8]!         ; push: r31 -= 8, then *(r31) = LR
     LDA r31
     STA r21                 ; r21 = outer's frame address, read by fn_inner too
 
-    ; (6) the reserve moved SP down exactly one slot
+    ; (6) the pre-index push moved SP down exactly one slot
     LDI #0x36 ; '6'
     STA r9
     LDA r20
@@ -271,15 +266,25 @@ fn_outer:
     LDA r9
     WMB r0
 
+    ; (8) the push left ACC alone: a nested callee can still take its argument
+    ; in the accumulator, which the three-word reserve could not
+    LDI #0x38 ; '8'
+    STA r9
+    LDA r8
+    SUB r17
+    JNZ fail
+    LDA r9
+    WMB r0
+
     ; --- the nested call: this JLW is what makes the push necessary ---------
     ; Landing on o_back at all is the check on inner's link; the letter below
     ; then asks whether outer's own link survived the trip through LR.
     JLW fn_inner            ; LR = PC+4, overwriting outer's link in LR
 
 o_back:                     ; inner's RTL must land here
-    ; (9) inner returned, SP is still on outer's frame, and outer's own link
+    ; (A) inner returned, SP is still on outer's frame, and outer's own link
     ; came through the call unharmed -- reload it from the stack
-    LDI #0x39 ; '9'
+    LDI #0x41 ; 'A'
     STA r9
     LDA r31
     SUB r21
@@ -303,8 +308,8 @@ o_back:                     ; inner's RTL must land here
 ; frame of its own -- its link can stay in LR for the whole of its body.
 ; ===========================================================================
 fn_inner:
-    ; (8) a leaf costs the stack nothing: SP is untouched by the call
-    LDI #0x38 ; '8'
+    ; (9) a leaf costs the stack nothing: SP is untouched by the call
+    LDI #0x39 ; '9'
     STA r9
     LDA r31
     SUB r21                 ; outer's frame address, set before the call

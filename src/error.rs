@@ -19,10 +19,12 @@ pub enum Trap {
     IllegalInstruction,
     IllegalOperand,
     JumpRelativeToBeyondAddress,
-    /// `JLR` with no pending link: `LR` is 0, either because no `JLP` has run or
-    /// because the link was already spent. `JLP` writes `PC + 4` and a fetched
-    /// `PC` is never negative, so 0 cannot be a real return address and is safe
-    /// as the sentinel.
+    /// `RTL` with no pending link: `LR` is 0, either because no `JLW`/`JLR` has
+    /// run or because `RTL` already spent it. `JLW` and `JLR` write `PC + 4` and
+    /// a fetched `PC` is never negative, so 0 cannot be a real return address and
+    /// is safe as the sentinel. Nothing else tests for an empty link: `JLR`
+    /// overwrites `LR` without looking at it, so a clobbered link is a wrong jump
+    /// on the next return rather than a fault.
     JumpLinkEmpty,
     OutOfBoundAccess,
     BusFault,

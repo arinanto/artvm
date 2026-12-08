@@ -13,8 +13,7 @@
 //!     word past the halt.
 //!   * `NextStep::Jump(addr)` -> `PC = addr` verbatim. `addr` arrives as an
 //!     absolute byte address, already scaled from a word offset on the relative
-//!     paths and already checked for arithmetic overflow there. Whether it
-//!     points at anything sensible is `JTA`'s open question, not this loop's:
+//!     paths. Whether it points at anything sensible is nobody's question here:
 //!     the next fetch is what notices a bad target.
 //!
 //! Because `PC` still points at the instruction while it runs, a relative jump
@@ -22,30 +21,31 @@
 //! computes from `$`, so neither side needs a bias. `LPC` reads that same value.
 //! Nothing here subtracts 4.
 //!
-//! `JTA` and `JRA` are why "the loop is the only writer of `PC`" is not the same
-//! claim as "a branch changes nothing else": both write `ACC` themselves, with
-//! the address of the instruction after themselves -- `PC + 4`, the address the
-//! loop would have reached on a `Continue` -- and then return their branch. So
-//! `ACC` is a live output of a branching step, and `NextStep` says only where to
-//! go next. The write goes through `+ 4` rather than `checked_add` because `PC`
-//! can only hold an address a successful fetch returned, and every region ends
-//! far below the top of the address space, so the sum cannot overflow. In `JRA`
-//! the offset arithmetic runs first and can trap; that path returns before the
-//! link is written, leaving `ACC` holding the offset.
+//! "The loop is the only writer of `PC`" is not the same claim as "a step
+//! changes nothing else". Three kinds of arm have side effects the loop does not
+//! see: the linking jumps (`JLW`, `JLR`) write `LR` with `PC + 4` before they
+//! branch, `RTL` clears `LR` as it returns, and every memory op moves its address
+//! register through `indexed_addr`. So `NextStep` says only where to go next, and
+//! a branch is never a state-free step.
 //!
-//! CAL, JLP, RET and JLR branch without touching `ACC` at all. What they write
-//! is the machine state that owns the link: CAL and RET move `SP` by 8 and go
-//! through memory, and JLP and JLR set and erase `LR`. Both returns therefore
-//! test their own emptiness before jumping -- `SP` against the top of RAM,
-//! `LR` against 0 -- because a return with no link has no sensible target and
-//! the alternative is a jump to whatever the slot happens to hold. Those are the
-//! only two branches in the ISA that can fail *as* a branch; the others are
-//! unchecked and are caught, if at all, by the next fetch.
+//! JTR, JLR, JLW and RTL branch without touching `ACC` at all. `LR` is one slot
+//! and the only return state there is, so `RTL` tests it before jumping: 0 means
+//! no link, which traps `JumpLinkEmpty` rather than jumping to whatever the slot
+//! holds. That is the only branch in the ISA that can fail *as* a branch; every
+//! other one is unchecked and is caught, if at all, by the next fetch.
 //!
-//! `LR == 0` is a trustworthy sentinel because JLP writes `PC + 4` and a fetched
-//! `PC` is a ROM or RAM address, so no real link can be 0. `SP` has no such
-//! property, which is why `pop_sp` compares against `Memory::top_of_ram` instead
-//! of trusting the value it is about to read.
+//! `LR == 0` is a trustworthy sentinel because `JLW` and `JLR` write `PC + 4` and
+//! a fetched `PC` is a ROM or RAM address, so no real link can be 0. There is no
+//! equivalent for nesting: `LR` holds one link, the ISA has no stack pointer, and
+//! r31 is only a convention -- so depth is the programmer's business, and saving
+//! `LR` is `WLR`/`RLR` (through memory) or `SLR`/`LLR` (through a register).
+//!
+//! `indexed_addr` is the one place the pre/post flag means anything. It computes
+//! the address *and* moves the register, in that order of decision: the register
+//! is written first, unconditionally, and the returned address is either the old
+//! value (post) or the new one (pre). A faulting access therefore always leaves
+//! the pointer already moved -- the same visible thing in either mode, which is
+//! what the dump after a trap shows.
 //!
 //! Control flow and faults travel in separate channels: a taken jump is `Ok`,
 //! not a `Trap`, so `Trap` stays a fault type and `?` stays available for
@@ -114,7 +114,7 @@ pub struct Cpu<'a> {
     registers: [u64; 32],   // R0 to R31
     memory: &'a mut Memory, // Byte-addressable main memory (e.g., initialized to a fixed size like 65536)
     pc: u64,                // Program Counter: address of the instruction being executed
-    lr: u64,                // Link register: 0 when empty, JLP writes PC+4, JLR erases it
+    lr: u64,                // Link register: 0 when empty, JLW/JLR write PC+4, RTL erases it
     it: u64,                // Interval timer: instructions left in this run's budget
     halted: bool,           // Set by HLT, cleared only by unpause()
 }
@@ -128,7 +128,7 @@ impl<'a> Cpu<'a> {
             registers,    // R0 to R31
             memory, // Byte-addressable main memory (e.g., initialized to a fixed size like 65536)
             pc: 0,  // Program Counter: address of the instruction being executed
-            lr: 0,  // no pending link; 0 is unreachable as a real JLP link
+            lr: 0,  // no pending link; 0 is unreachable as a real JLW/JLR link
             it: 0,  // armed by run(); unreachable from bytecode
             halted: true, // init stays halted until the caller unpauses it
         }
@@ -159,6 +159,12 @@ impl<'a> Cpu<'a> {
         Ok(NextStep::Jump(target))
     }
 
+    /// Computes the address for a memory operand and applies the register
+    /// adjustment on the side the flag asks for: `pre` moves the register and
+    /// returns where it now points, `post` returns where it pointed and moves it
+    /// afterwards. Wrapping, and unconditional -- the register is written even
+    /// when the immediate is 0, and before the caller attempts the access, so a
+    /// faulting load or store leaves the pointer already moved.
     fn indexed_addr(&mut self, reg: u8, pre: bool, imm: i32) -> Result<u64, Trap> {
         let base = reg!(self, reg);
         let updated = base.wrapping_add_signed(imm as i64);
@@ -450,11 +456,12 @@ impl<'a> Cpu<'a> {
 }
 
 impl<'a> fmt::Display for Cpu<'a> {
-    /// The dump order is PC, SP, LR, ACC, halted, then the register file. `SP`
-    /// and `LR` sit next to `PC` because they are the other two pointers the
-    /// machine owns, and reading them together is what makes a call-related
-    /// fault legible: `SP` above the top of RAM or an `LR` of 0 names the
-    /// missing link without decoding a single instruction.
+    /// The dump order is PC, LR, ACC, halted, then the register file. `LR` sits
+    /// next to `PC` because it is the other pointer the machine owns, and reading
+    /// the two together is what makes a control-flow fault legible: `LR` of 0 on
+    /// a return names the missing link without decoding a single instruction.
+    /// There is no `SP` column, because there is no `SP` -- a stack lives in a
+    /// register of the program's choosing, and r31 is only a convention.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         writeln!(
             f,

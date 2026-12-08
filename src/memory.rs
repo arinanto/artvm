@@ -208,11 +208,11 @@ impl Memory {
         }
     }
 
-    /// One past the last byte of RAM, i.e. the value `SP` holds while the stack
-    /// is empty. `Cpu::pop_sp` compares against it rather than trusting the word
-    /// it is about to read, and a read at exactly this address is
-    /// `OutOfBoundAccess` — which is why the comparison exists rather than
-    /// letting the load decide.
+    /// One past the last byte of RAM, which is what `Cpu::new` seeds r31 with.
+    /// That is the whole of the stack-pointer convention on the VM's side: the
+    /// register starts one step above any address an access can touch, and a
+    /// read or write at exactly this address is `OutOfBoundAccess`, so a program
+    /// that wants a stack has to step r31 down onto real memory first.
     pub fn top_of_ram(&self) -> u64 {
         return 0x0100_0000_0000_0000 + self.ram.len() as u64;
     }

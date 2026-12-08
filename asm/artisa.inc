@@ -305,11 +305,8 @@
     ; zeros is a bug, and this machine says so. 0xF2, 0xF3 and 0xF6..0xF8 are
     ; unassigned for the same reason: they were JTA/JRA and LSP/RET/LLR before
     ; the control flow rewrite, `Instruction::decode` no longer accepts them, and
-    ; there is no mnemonic for them here either.
-    ;
-    ; One documentation trap: the enum's own comments in src/instruction.rs still
-    ; label LPC as 0xF2 and RTL as 0xF3, left over from that rewrite. decode() is
-    ; the referee, and it says 0xF4 and 0xF5, which is what this file encodes.
+    ; there is no mnemonic for them here either, so an old source that still says
+    ; `JTA` fails to assemble instead of quietly building something else.
     ZERO => $le(0xF0`8 @ 0`24)
     NOT  => $le(0xF1`8 @ 0`24)
     LPC  => $le(0xF4`8 @ 0`24)

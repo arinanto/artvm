@@ -6,38 +6,40 @@ history, see the [root README](../README.md).
 
 Three files are normative, in this order:
 
-| File                | What it settles                                                     |
-| ------------------- | ------------------------------------------------------------------- |
+| File                 | What it settles                                                     |
+| -------------------- | ------------------------------------------------------------------- |
 | `src/instruction.rs` | the ISA (module docs), the `Instruction` enum, `decode`             |
 | `src/cpu.rs`         | what each instruction *does* — `step` is the referee for semantics  |
 | `asm/artisa.inc`     | the assembler's copy of the opcode table: mnemonics and encodings   |
 
 `artisa.inc` and `instruction.rs` must agree bit for bit. When one changes, the other
-changes with it; a mismatch does not produce a wrong answer, it produces
-`Trap::IllegalInstruction`, because `decode` is what the VM actually consults.
+changes with it, and a stale image does not produce a wrong answer by accident — it
+decodes to a different instruction, because `decode` is what the VM actually consults.
 
 ---
 
 ## 1. Machine model
 
-| State            | Width | Notes                                                              |
-| ---------------- | ----- | ------------------------------------------------------------------ |
-| `ACC`            | 64    | the accumulator: every ALU result lands here, and it is implicit    |
-| `r0`–`r31`       | 64    | general purpose; the only operands instructions can name            |
-| `PC`             | 64    | address of the instruction *being executed*, not the next one       |
-| `SP`             | 64    | stack pointer: starts at the top of RAM, `CAL` lowers it 8, `RET` raises it 8 |
-| `LR`             | 64    | link register: 0 when empty, `JLP` writes `PC + 4`, `JLR` erases it |
-| `it`             | 64    | instruction budget for the run; no instruction can read or write it |
-| halted           | 1     | set by `HLT`, cleared by the driver before a run                    |
+| State    | Width | Notes                                                              |
+| -------- | ----- | ------------------------------------------------------------------ |
+| `ACC`    | 64    | the accumulator: every ALU result lands here, and it is implicit    |
+| `r0`–`r31` | 64  | general purpose; the only operands instructions can name            |
+| `PC`     | 64    | address of the instruction *being executed*, not the next one       |
+| `LR`     | 64    | link register: 0 when empty, `JLW`/`JLR` write `PC + 4`, `RTL` clears it |
+| `it`     | 64    | instruction budget for the run; no instruction can read or write it |
+| halted   | 1     | set by `HLT`, cleared by the driver before a run                    |
 
-All of it is plain `u64`. There is no flags register, no status word, and no exception
-mode: signedness is a property of individual instructions (§4), and faults end the run.
+All of it is plain `u64`. There is no flags register, no status word, no exception
+mode and **no stack pointer**: signedness is a property of individual instructions
+(§4), and faults end the run.
 
-The stack starts at the top of RAM and grows down, one 8-byte word per `CAL`; `RET` reads
-that word and gives it back. Nothing else moves it, and nothing reserves space for it — a
-program's deep recursion and its data share RAM, and the machine has no opinion about
-which wins. The link register is a single slot with no stack behind it, so it only helps a
-routine that returns before it calls.
+`r31` is not special. `Cpu::new` seeds it with one past the end of RAM, and that is
+the entire extent of the machine's opinion about stacks — an address register that
+starts where a descending stack would begin. A stack exists because a program keeps
+one in a register and moves it with the memory instructions, which is what `WLR`/
+`RLR` and their pre/post flag are for (§3, §6). Nothing checks the depth, nothing
+reserves the space, and a program's stack and its data share RAM with the machine
+having no opinion about which wins.
 
 `ACC` is the destination of almost everything and the implicit first operand of
 everything, so most instructions are 2-address with `ACC` fixed:
@@ -58,19 +60,25 @@ the mod-2³² reduction.
 ## 2. Encoding
 
 Instructions are 32-bit words, stored little-endian, fetched as a 4-byte read at `PC`.
-The top 8 bits are always the opcode; the remaining 24 bits are either an immediate or a
-register field plus zero padding.
+The top 8 bits are always the opcode; the remaining 24 bits are one of four shapes.
 
 ```
 R-type           31      24 23   19 18                          0
                  +---------+-------+-----------------------------+
-                 | opcode  |  Rs1  |  0 ... 0  (19 bits, unused) |
+                 | opcode  |  Rs1  |  0 ... 0  (19 bits, unused)  |
                  +---------+-------+-----------------------------+
 
 I-type           31      24 23                                 0
                  +---------+------------------------------------+
                  | opcode  |  imm24: signed, sign-extended to 64 |
                  +---------+------------------------------------+
+
+memory op        31      24 23   19 18 17                      0
+                 +---------+-------+---+------------------------+
+                 | opcode  |  Rs1  | p | imm18: signed byte     |
+                 |         |       |   | count for Rs1          |
+                 +---------+-------+---+------------------------+
+                                     ^ pre/post flag
 
 zero-operand     31      24 23                                 0
                  +---------+------------------------------------+
@@ -110,26 +118,37 @@ assembles to the same word as `LDI #-1`. Anything outside that window is refused
 
 ### Relative jumps — `I-type`, signed 24-bit **word** offset
 
-| Op  | Mnemonic | Taken when |
-| --- | -------- | ---------- |
-| 20  | `JEZ`    | `ACC == 0` |
-| 21  | `JNZ`    | `ACC != 0` |
-| 22  | `JGZ`    | `(i64)ACC > 0` |
-| 23  | `JLZ`    | `(i64)ACC < 0` |
-| 24  | `JMP`    | always |
+| Op  | Mnemonic | Taken when | Links |
+| --- | -------- | ---------- | ----- |
+| 20  | `JEZ`    | `ACC == 0` | no |
+| 21  | `JNZ`    | `ACC != 0` | no |
+| 22  | `JGZ`    | `(i64)ACC > 0` | no |
+| 23  | `JLZ`    | `(i64)ACC < 0` | no |
+| 24  | `JMP`    | always | no |
+| 25  | `JLW`    | always | **yes**: `LR = PC + 4` |
 
 Target = `PC + imm × 4`, where `PC` is the jump's *own* address (it still holds that while
-the instruction runs). Reach is −8,388,608 … 8,388,607 words, about ±32 MiB; overflow
-traps `JumpRelativeToBeyondAddress`. The assembler computes the same expression from `$`,
-so neither side needs a bias, and a not-taken jump is an ordinary fall-through to `PC + 4`.
+the instruction runs). Reach is −8,388,608 … 8,388,607 words, about ±32 MiB. The assembler
+computes the same expression from `$`, so neither side needs a bias, and a not-taken jump
+is an ordinary fall-through to `PC + 4`.
 
 `JGZ`/`JLZ` are the only signed tests. `LDI #-1` therefore reads as *less than zero* to
 them while `JEZ`/`JNZ` only look at the bits.
 
-### Memory — `R-type`, `Rs1` holds the **address**, not the data
+`JLW` is the whole of a leaf call: it writes the address of the word after itself into
+`LR`, then branches. `RTL` is the return (§3, zero-operand). Neither touches `ACC`, so a
+leaf can take its argument in `ACC` and hand its result back the same way.
 
-| Op  | Mnemonic | Semantics |
-| --- | -------- | --------- |
+### Memory — `R-type` plus a pre/post flag and an 18-bit immediate
+
+`Rs1` holds the **address**, not the data. Every one of these accesses memory at the
+address in `Rs1` and then applies `imm18` to `Rs1` on the side the flag selects:
+
+- **post** (flag 0, the default): access at `Rs1`, *then* `Rs1 += imm`.
+- **pre** (flag 1, written with a trailing `!`): `Rs1 += imm`, *then* access at `Rs1`.
+
+| Op  | Mnemonic | Access |
+| --- | -------- | ------ |
 | 30  | `RMB`    | `ACC = zero_extend(u8[Rs1])` |
 | 31  | `RMBS`   | `ACC = sign_extend(i8[Rs1])` |
 | 32  | `RMH`    | `ACC = zero_extend(u16[Rs1])` |
@@ -145,25 +164,45 @@ them while `JEZ`/`JNZ` only look at the bits.
 Multi-byte accesses must be aligned to their own width or they trap `MisalignedAccess`
 (§5). Loads never sign-extend unless the mnemonic ends in `S`; stores truncate.
 
-### Special-register control flow — `R-type`
+The immediate is a *byte* count, not an index and not a scale: `RMD [r5], #1` walks by one
+byte even though a double is eight wide, and the stride that matches the width is the
+program's to state. Four spellings, and three of them are one word:
+
+| Source | Flag | Meaning |
+| ------ | ---- | ------- |
+| `RMD r21` | post | alias for `RMD [r21]`, kept so a plain access stays terse |
+| `RMD [r21]` | post | access at r21, move nothing |
+| `RMD [r21], #8` | post | access at r21, then `r21 += 8` |
+| `RMD [r21, #-8]!` | pre | `r21 -= 8`, then access at r21 |
+
+The brackets and the `!` are the assembler's spelling, borrowed from ARM64's
+`[sp, #-16]!` / `[sp], #16`; only the flag bit is encoded. This is the instruction pair
+that makes a stack cheap:
+
+```
+        WLR [r31, #-8]!         ; push: r31 -= 8, then mem[r31] = LR
+        RLR [r31], #8           ; pop:  LR = mem[r31], then r31 += 8
+```
+
+### Register-based control flow — `R-type`
 
 | Op  | Mnemonic | Semantics |
 | --- | -------- | --------- |
-| 40  | `CAL`    | push `PC + 4` at `SP -= 8`, then jump to the address in `Rs1` |
-| 41  | `JLP`    | `LR = PC + 4`, then jump to the address in `Rs1` |
+| 40  | `JTR`    | jump to the byte address in `Rs1`; no link |
+| 41  | `JLR`    | `LR = PC + 4`, then jump to the byte address in `Rs1` |
 
-The target comes from a register, so **neither touches `ACC`** — that is the whole point
-of the pair, and the one thing the `JTA`/`JRA` link cannot do. `CAL` grows the stack
-downward by 8 bytes and is the only instruction that lowers `SP`; if the push leaves RAM
-it traps, and `SP` is left unchanged. `JLP` overwrites `LR` unconditionally, so the
-previous link is gone whether or not it had been used. Both take a *byte* address and
-validate nothing about it: a misaligned target is caught by the next fetch, one
-instruction later, with the link already written.
+The target comes from a register, so **neither touches `ACC`** — an argument can ride in
+and a result can ride out. `JLR` is a call to a target computed at runtime (a jump table,
+a handler, a frame-relative return); `JTR` is the same jump without the link.
+
+Neither validates its target: a misaligned or out-of-region address is caught by the next
+fetch, one instruction later, with `LR` already written. `JLR` overwrites `LR`
+unconditionally, so a routine entered this way that calls anything must save `LR` first.
 
 ```
-    LDI #routine            ; the target has to live in a register
-    STA r31
-    CAL r31                 ; push the way back, jump
+        LDI #routine            ; the target has to live in a register
+        STA r2
+        JLR r2                  ; LR = PC+4, jump
 ```
 
 ### Register ALU and transfers — `R-type`
@@ -189,30 +228,53 @@ Shift counts travel in a register, so a shift constant costs a register and two
 instructions (`LDI #16; STA r1` … `SHL r1`). Four instructions here destroy `Rs1`:
 `MUL`, `MULS`, `DIV`, `DIVS`. Plan register allocation around that.
 
+### Link register ops — `R-type` (two of them) and the same memory operand
+
+| Op  | Mnemonic | Semantics |
+| --- | -------- | --------- |
+| E0  | `LLR`    | `LR = Rs1` |
+| E1  | `SLR`    | `Rs1 = LR` |
+| E2  | `RLR`    | `LR = u64[Rs1]`, with the pre/post adjustment |
+| E3  | `WLR`    | `u64[Rs1] = LR`, with the pre/post adjustment |
+
+Read the mnemonics as load-LR and store-LR: `LLR` loads `LR` *from* `Rs1`, `SLR` stores
+`LR` *into* `Rs1`. `Rs1` is the source of the first and the destination of the second.
+`RLR`/`WLR` take the same `{Rs1, pre/post, imm18}` operand as the memory ops, and a
+double needs an 8-aligned address.
+
+These four exist for exactly one job: `LR` is a single slot, so a routine that calls
+anything has to move its incoming link somewhere. `SLR`/`LLR` do it through a register,
+which costs nothing and covers shallow nesting. `WLR`/`RLR` do it through memory, which
+is what makes a real stack (§6).
+
+```
+        SLR r30                 ; save the incoming link in a register
+        JLW inner               ; this clobbers LR
+        LLR r30                 ; put it back
+        RTL
+```
+
 ### Zero-operand
 
 | Op  | Mnemonic | Semantics |
 | --- | -------- | --------- |
 | F0  | `ZERO`   | `ACC = 0` |
 | F1  | `NOT`    | `ACC = !ACC` |
-| F2  | `JTA`    | jump to absolute byte address `ACC`; **`ACC = PC + 4`** first |
-| F3  | `JRA`    | jump by `(i64)ACC` words relative to itself; **`ACC = PC + 4`** |
 | F4  | `LPC`    | `ACC = address of this LPC instruction` |
-| F5  | `LSP`    | `ACC = SP` (top of RAM when the stack is empty) |
-| F6  | `RET`    | jump to the double at `SP`, `SP += 8`; empty stack traps `ReturnToEmptyStack` |
-| F7  | `LLR`    | `ACC = LR` (0 once the link is spent) |
-| F8  | `JLR`    | jump to `LR`, then `LR = 0`; no link traps `JumpLinkEmpty`; `ACC` untouched |
+| F5  | `RTL`    | jump to `LR`, then `LR = 0`; `LR == 0` traps `JumpLinkEmpty` |
 | FE  | `NOP`    | `PC += 4` and nothing else |
 | FF  | `HLT`    | stop; `PC` advances past it like any other instruction |
 
-Three link mechanisms now, and the table above plus `CAL`/`JLP` covers all of them: `JTA`
-and `JRA` write the return address into `ACC` (the original convention, and still what
-`matmul.asm` uses), `CAL`/`RET` keep it on the stack, `JLP`/`JLR` keep it in `LR`. §6 lays
-out which to pick.
+`LPC` is the only instruction that reads `PC`, and it yields its own address — the same
+base the relative jumps count from, which is what makes position-independent code
+possible (§6). `RTL` is the return half of `JLW` and `JLR`: it jumps to the byte address
+in `LR` and then clears it, so one link buys exactly one return. 0x00 is unassigned, and
+`0xF2`, `0xF3` and `0xF6`–`0xF8` are unassigned now too — they belonged to a previous
+control-flow layout, and a source that still says `JTA` or `RET` fails to assemble rather
+than building something else.
 
-`LLR` reads `LR`, which is only useful as a diagnostic — nothing needs the value except
-the jump that consumes it. `NOP` costs one word and one tick; it is what you leave behind
-when a patch removes an instruction but not its slot.
+`NOP` costs one word and one tick; it is what you leave behind when a patch removes an
+instruction but not its slot.
 
 ---
 
@@ -233,25 +295,26 @@ when a patch removes an instruction but not its slot.
 - **A shift count above 63 traps** `IllegalOperand` — it is not masked and not saturated.
   Counts are `u64`, so a negative count is unrepresentable; `SHRS` is what makes a value
   negative, not the count.
-- **A return with no link traps**, and the two mechanisms test different things: `RET`
-  compares `SP` against the top of RAM, `JLR` compares `LR` against 0. Both refuse before
-  they read or jump, so the fault leaves `SP`, `LR` and `PC` describing the bad call
-  rather than a destination. `JLR` also erases `LR` after jumping, so a link is spent at
-  most once; a routine that returns twice is `JumpLinkEmpty`, not a second return.
-- **A call and a return are branches that can fail.** `CAL` traps if the push would leave
-  RAM, `RET` traps when empty, `JLR` traps when spent — the only branches in the ISA with
-  a failure mode of their own. Every other jump is unchecked and is caught, if at all, by
-  the next fetch.
-- **Immediate literals alias past `0x7FFFFF`.** `#`-immediates accept every 24-bit bit
-  pattern, so `LDI #0xFFFFFF` is −1 and `LDI #0x800000` is −8,388,608 rather than the
-  positive values those hex strings suggest; only above `0xFFFFFF` (or below
-  −8,388,608) does the assembler complain. Anything wider has to be built at runtime (§7).
+- **Only `RTL` can fail as a branch.** It tests `LR` against 0 before jumping, so an
+  never-armed or already-spent link traps `JumpLinkEmpty`. Nothing else tests anything:
+  `JTR`, `JLR` and `JLW` accept any target, and a bad one is caught by the next fetch,
+  one instruction later. `JLR`/`JLW` also overwrite `LR` without looking at it, so a
+  clobbered link is not a fault — it is a wrong jump on the next return.
+- **The pre/post adjustment happens before the access is attempted**, in both modes, and
+  wrapping. A faulting load or store therefore leaves the pointer already moved, which is
+  what the state dump after the trap shows. With `pre` that move is the only thing that
+  happened; with `post` it is the access that failed and the pointer moved anyway.
+- **Immediate literals alias past the signed maximum.** `#`-immediates accept every bit
+  pattern of their field, so `LDI #0xFFFFFF` is −1 and `LDI #0x800000` is −8,388,608. The
+  memory operand is worse: `#0x3FFFF` is −1 and `#0x20000` is −131,072. `artisa.inc`
+  asserts the memory window (−131,072 … 131,071) precisely because 18 bits is small enough
+  to overrun by accident; the `i24` window is not asserted and is documented instead.
+  Anything wider than a field has to be built at runtime (§7).
 - **An instruction fetch is a 4-byte read at `PC`**, so a jump target that is not a
-  multiple of 4 is `MisalignedAccess` on the *next* step, with the jump already taken
-  (and, for `JTA`/`JRA`, the link already in `ACC`).
+  multiple of 4 is `MisalignedAccess` on the *next* step, with the jump already taken.
 - **`PC` is the current instruction, not the next.** Relative jumps count from it, `LPC`
-  reads it, and the link written by `JTA`/`JRA` is `PC + 4`. Nothing anywhere
-  compensates with `− 4`.
+  reads it, and the link written by `JLW`/`JLR` is `PC + 4`. Nothing anywhere compensates
+  with `− 4`.
 
 ---
 
@@ -269,12 +332,14 @@ when a patch removes an instruction but not its slot.
 
 - **A label is a ROM offset**, i.e. an address with tag 0, so `LDI #msg` produces a value
   the memory instructions accept directly.
-- **RAM starts at `0x0100_0000_0000_0000`** and `SP` is its top
-  (`0x0100_0000_1000_0000` with the 256 MiB `main` builds). `CAL` and `RET` are the only
-  instructions that move it, 8 bytes per call and per return, so an empty stack is
-  exactly that top value — which is what `RET` tests. Nothing checks the other end: a
-  push that crosses below the RAM base is refused by `Memory`, so deep recursion dies as
-  `BusFault` (the address wraps into ROM's tag) rather than as a stack-specific trap.
+- **RAM starts at `0x0100_0000_0000_0000`** and `r31` arrives holding one past its end
+  (`0x0100_0000_1000_0000` with the 256 MiB `main` builds). That address traps
+  `OutOfBoundAccess` on first touch — it is the first byte *past* the window — so a program
+  that wants a stack either steps `r31` down once, or starts every frame with a `pre` push
+  such as `WLR [r31, #-8]!`, which moves before it stores and therefore lands the first
+  slot just inside RAM. Nothing checks the other end: a frame that walks below the RAM base
+  is refused by `Memory`, so deep recursion dies as `BusFault` (the address wraps into ROM's
+  tag) rather than as a stack-specific trap.
 - **Alignment is per access width**, checked before the region is dispatched:
   `addr & (width − 1)` must be 0 for widths 1, 2, 4 and 8. A byte access can never trap
   this way. Because the check precedes dispatch, a misaligned store to ROM reports
@@ -284,96 +349,75 @@ when a patch removes an instruction but not its slot.
   trap `BusFault`, an access at or past the device's `size()` traps `OutOfBoundAccess` in
   `Memory` before the device is called, and an empty slot is `OutOfBoundAccess` too.
 - **ROM is immutable, RAM is not**, which is the only reason self-modifying code works:
-  stage instructions into RAM and `JTA` to them.
+  stage instructions into RAM and `JTR` to them.
 
 ---
 
 ## 6. Control flow
 
-Three jump families and two call families, in three different units and bases. Mixing
-them up is the most common source of mystery jumps.
+Five families, and only the first two share a unit and a base. Mixing them up is the most
+common source of mystery jumps.
 
-| Family        | Opcodes       | Unit       | Base                          | Source of the target  |
-| ------------- | ------------- | ---------- | ----------------------------- | --------------------- |
-| relative      | `JEZ`–`JMP`   | words      | the jump's own address        | instruction immediate |
-| absolute      | `JTA`         | bytes      | —                             | `ACC`                 |
-| computed rel. | `JRA`         | words      | the `JRA`'s own address       | `ACC`                 |
-| call          | `CAL`, `JLP`  | bytes      | —                             | a register            |
-| return        | `RET`, `JLR`  | bytes      | —                             | the double at `SP`, or `LR` |
+| Family            | Opcodes       | Unit  | Base                    | Target comes from     |
+| ----------------- | ------------- | ----- | ----------------------- | --------------------- |
+| relative          | `JEZ`–`JMP`   | words | the jump's own address  | instruction immediate |
+| relative, linking | `JLW`         | words | the jump's own address  | instruction immediate |
+| register          | `JTR`         | bytes | —                       | a register            |
+| register, linking | `JLR`         | bytes | —                       | a register            |
+| return            | `RTL`         | bytes | —                       | `LR`                  |
 
-Only `JTA` can leave a memory region, because only it carries a full byte address.
+No jump takes its target from `ACC`. That is the deliberate part: the accumulator stays
+free to carry an argument in and a result out, which is what the previous `JTA`/`JRA`
+design could not do because it overwrote `ACC` with the return address.
 
 ### Call and return
 
-Three mechanisms. All three write `PC + 4`, and they differ in where that value lives,
-which decides everything else:
+There is one link register and no stack instruction, so a call is a choice of *where the
+link goes* rather than a choice of instruction:
 
-| | call site | return | link lives in | nests | detects a missing link |
-| --- | --- | --- | --- | --- | --- |
-| `CAL` / `RET` | `LDI`+`STA`+`CAL` | `RET` | the stack, 8 bytes of RAM per call | yes | `ReturnToEmptyStack` |
-| `JLP` / `JLR` | `LDI`+`STA`+`JLP` | `JLR` | `LR`, one slot | no | `JumpLinkEmpty` |
-| `LDI #f; JTA` | `LDI`+`JTA` | `LDA r; JTA` | a register the routine picks | no | nothing |
-
-```
-        LDI #routine            ; CAL: the target has to be in a register
-        STA r31
-        CAL r31                 ; push the way back, jump
-
-routine:
-        ...                     ; nothing to save: the link is on the stack
-        RET                     ; pop and jump; ACC is left alone
-```
-
-**Prefer `CAL`/`RET` unless something argues otherwise.** It is the only one that nests,
-the only one a nested routine cannot ruin, and it leaves `ACC` free at both ends, so an
-argument can ride in and a result can ride out. It costs 8 bytes of RAM and a memory write
-and read per call. `JLP`/`JLR` buys that back for leaf routines — no memory traffic at all
-— at the price of a single slot: a routine reached by `JLP` that calls anything must stash
-`LR` first, which is exactly the discipline the `JTA` link imposes.
-
-**The `JTA` link is the original convention and still works.** It writes the return
-address into `ACC` before transferring, so:
+| Routine is… | Call | Save the incoming link | Return |
+| ----------- | ---- | ---------------------- | ------ |
+| a leaf (calls nothing) | `JLW f` / `JLR r2` | nothing to save | `RTL` |
+| shallow-nested | `JLW f` / `JLR r2` | `SLR r30`, restore with `LLR r30` | `RTL` |
+| arbitrarily nested | `JLW f` / `JLR r2` | `WLR [r31, #-8]!`, restore with `RLR [r31], #8` | `RTL` |
 
 ```
-        LDI #routine            ; call
-        JTA                     ; ACC = return address, jump
+        ; leaf
+        LDI #0x1234
+        JLW putc                ; ACC carries the argument; LR = PC+4
+putc:
+        WMB [r0]                ; print it
+        RTL                     ; back to the word after the JLW
+```
 
-routine:
-        STA r27                 ; save the link FIRST: ACC is the return address
+```
+        ; nested: the push is one instruction and does not touch ACC
+outer:
+        WLR [r31, #-8]!         ; r31 -= 8, then mem[r31] = LR
         ...
-        LDA r27                 ; return
-        JTA
+        JLW inner               ; clobbers LR, which is why the push exists
+        ...
+        RLR [r31], #8           ; LR = mem[r31], then r31 += 8
+        RTL
 ```
 
-Four consequences, all load-bearing:
+Both halves of the frame are one instruction, and neither touches `ACC`, so an argument
+or a result can still ride in the accumulator across the call. The `pre` flag does the
+push: it moves `r31` before storing, which is exactly what makes `r31`'s initial
+"one past the end of RAM" value usable as an empty-stack mark.
 
-1. **The target leaves `ACC` first**, then the link overwrites it — so `ACC` cannot carry
-   an argument into a call. Arguments travel in registers (`LDI #7; STA r21`).
-2. **The link is written unconditionally** and there is one slot, no stack. A routine
-   that calls another must save its own incoming link before it does.
-3. **A result cannot come back in `ACC`**: every return path is `LDA rLink; JTA`, and that
-   `JTA` writes a fresh link into `ACC`. Return values in registers or in RAM.
-4. **The link is a byte address even for `JRA`**, whose offset is in words. A return is
-   always `JTA`.
-
-What it still buys: the cheapest call site (2 instructions, no register spent on the
-target) and a return that can go anywhere `ACC` points, because the return *is* a computed
-jump. `chacha20.asm` used it until the stack arrived, and now uses `CAL`/`RET` and
-`JLP`/`JLR`; `matmul.asm` keeps it, because its engine is entered from 27 places and one
-`STA r22` in the driver beats a save on every entry. That is the rule: a link pays in
-proportion to call sites per routine.
-
-`JTA` validates nothing: a bad target is caught by the next fetch, one instruction later,
-with the link already in `ACC`. `JRA` checks its multiplication and addition first, so an
-overflowing offset traps with `ACC` untouched. `CAL` and `JLP` validate nothing about
-their target either — only `RET` and `JLR` can fail before transferring.
+What the ISA does *not* do: check depth. An unbalanced pop reads a slot the stack never
+wrote — zeros in a fresh RAM — and the `RTL` after it traps `JumpLinkEmpty`, which is the
+same fault an empty `LR` produces, one instruction later. A push below the base of RAM is
+refused by `Memory` as `BusFault`. Deep recursion is the programmer's bookkeeping, not the
+machine's.
 
 ### Position independence
 
 `LPC` is the only way to read `PC`, and its value is the address of the `LPC` itself — the
-same base the relative jumps use. `LPC; ADDI #8` is the manual link, which is what
-`JTA`/`JRA` replaced. There is no other way to learn an address without being handed a
-label.
+same base the relative jumps use. `LPC; SUBI #8` gives the word before the `LPC`,
+`LPC; ADDI #12` the word after. There is no other way to learn an address without being
+handed a label.
 
 ---
 
@@ -394,7 +438,7 @@ or read out of a `#d64` blob, which costs three instructions and no register:
 ```
     LDI #dev_reg            ; label of the constant, aligned to 8
     STA r31
-    RMD r31                 ; ACC = 0x0200_0000_0000_0000
+    RMD [r31]               ; ACC = 0x0200_0000_0000_0000
 ```
 
 Cheap idioms worth remembering:
@@ -404,7 +448,7 @@ Cheap idioms worth remembering:
 | all ones | `LDI #-1` (sign extension) |
 | `0xFFFF_FFFF` | `LDI #-1` then `SHR` by a register holding 32 |
 | any small negative | `LDI #-n` — immediates sign-extend, so `ADDI #-1` decrements |
-| a 64-bit address | shift into place, or `RMD` a `#d64` from ROM |
+| a 64-bit address | shift into place, or `RMD [r31]` a `#d64` from ROM |
 | `RAM base + off` | build the base once, `ADDI #off` (offsets are small and positive) |
 
 ---
@@ -449,11 +493,13 @@ table:
 | ---- | ------ |
 | `#bankdef rom { #bits 8; #outp 0 }` | 8-bit output units from address 0: labels are byte offsets |
 | ``#subruledef reg { r{n: u5} => n`5 }`` | `r0`–`r31` in the 5-bit field; `r32` is an assembly error |
+| ``#subruledef memop`` | the four memory spellings: `rN`, `[rN]`, `[rN], #imm`, `[rN, #imm]!` |
 | ``LDI #{imm: i24} => $le(0x01`8 @ imm`24)`` | opcode then immediate, little-endian |
 | ``JMP {target: u32} => offset = (target - $) / 4`` | word offset from `$`, via a `$assert`ed range |
 
 `$` is the address of the instruction being assembled. Jumps are emitted as
-`(target - $) / 4`, which is exactly what the VM computes at runtime.
+`(target - $) / 4`, which is exactly what the VM computes at runtime, and the memory
+operand is `(Rs1 << 19) | (pre << 18) | imm18`, which is exactly what `decode_ri` splits.
 
 ### Things the assembler will not do for you
 
@@ -470,7 +516,9 @@ table:
   −8,388,608 … 8,388,607-word range is asserted.
 - **Widen an immediate.** `LDI #0x01000000` is an error ("argument is out of range for type
   `i24`"), never a truncation; values between `0x800000` and `0xFFFFFF` assemble and turn
-  negative, which §3 and §4 explain.
+  negative, which §3 and §4 explain. The memory operand has the same trap one bit lower:
+  its window is −131,072 … 131,071, and `artisa.inc` asserts it, so `RMD [r5], #0x20000`
+  is an assembly error rather than a silent `−131072`.
 - **Provide pseudo-instructions, a stack, or register allocation.** What you write is what
   the machine gets.
 
@@ -493,7 +541,9 @@ so every multi-byte literal is wrapped in `$le(...)` with a width suffix:
 ```
 
 Without `$le`, `#d32 0x04030201` stores `04 03 02 01` and `RMW` hands back `0x01020304` —
-a byte-swapped value that still looks like data. Strings (`#d "…"`) need no wrapper.
+a byte-swapped value that still looks like data. Strings (`#d "…"`) need no wrapper, and
+the same applies to a raw instruction word: `#d32 0xF8FF2F36` is the word `0x362FFFF8` on
+the bus.
 
 ### Macros
 
@@ -525,11 +575,10 @@ to make the difference visible at a glance.
 
 | Trap | Raised by |
 | ---- | --------- |
-| `IllegalInstruction` | an unassigned opcode (including `0x00`) |
+| `IllegalInstruction` | an unassigned opcode (including `0x00`, and the retired `0xF2`/`0xF3`/`0xF6`–`0xF8`) |
 | `IllegalOperand` | a shift count above 63 (also a malformed register index, unreachable via the assembler) |
-| `JumpRelativeToBeyondAddress` | a relative jump whose target overflows the address space |
-| `ReturnToEmptyStack` | `RET` with `SP` at the top of RAM, i.e. nothing pushed |
-| `JumpLinkEmpty` | `JLR` with `LR == 0`: no `JLP` has run, or the link was already spent |
+| `JumpRelativeToBeyondAddress` | never, on the current path: `jump_relative_if` uses `checked_add_signed`, and the 24-bit offset cannot reach past a 64-bit address space |
+| `JumpLinkEmpty` | `RTL` with `LR == 0`: no `JLW`/`JLR` has run, or the link was already spent |
 | `OutOfBoundAccess` | past the end of ROM or RAM, past the last device slot, or at/past a device's `size()` |
 | `BusFault` | an unassigned region, a store into ROM, or a device that refuses |
 | `MisalignedAccess` | a load, store or instruction fetch off its width boundary |
@@ -546,10 +595,11 @@ failing run should reach.
 
 There is no test harness. The convention, and the only check the project has, is that
 every example's header states what a run must produce, and the run is compared against it.
-`call.asm` is the one file that checks itself: it compares against addresses and stack
-depths it computes at runtime (`LPC`, `LSP`), prints one letter per passing check, and
-prints `!` plus the failing letter and halts — so a run must produce `123456789ABCDE`.
-That shape is worth copying for anything with more than a dump to compare.
+`call.asm` is the one file that checks itself: it compares links against labels it loaded
+before the call and stack depths against the empty mark it recorded at startup, prints one
+letter per passing check, and prints `!` plus the failing letter and halts — so a run must
+produce `123456789AB`. That shape is worth copying for anything with more than a dump to
+compare.
 
 A trap ends the run, so a trap cannot be checked *inside* the program that dies of it: an
 example that is supposed to trap documents the state it dies in, and that state is the

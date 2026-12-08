@@ -6,50 +6,58 @@
 //!
 //! Single accumulator ACC with 32 general-purpose scratchpad registers (r0 to r31)
 //! Registers and memory values are 64-bit wide (i64/u64), memory is byte-addressable
-//! Instructions are 32-bit wide: 8-bit Opcode, 5-bit Rs1, 19-bit Unused/Sub-op (R-Type)
-//!                          or: 8-bit Opcode, 24-bit Immediate (I-Type)
+//! Instructions are 32-bit wide: 8-bit Opcode, 24-bit Immediate (I-Type)
+//!                          or: 8-bit Opcode, 5-bit Rs1, 19-bit Unused (R-Type)
 //!                          or: 8-bit Opcode, 5-bit Rs1, 1-bit pre/post, 18-bit Immediate
 //!                              (memory ops and the two LR memory ops)
 //!
-//! Machine state is ACC, r0..r31, PC, SP and LR, all u64. SP starts at the top
-//! of RAM and only CAL and RET move it, 8 bytes per call and per return. LR
-//! starts at 0 and only JLP writes it, with `PC + 4`; JLR erases it again, so 0
-//! means "no pending link" -- a value JLP can never produce, because a fetched
-//! PC is at least 0 and `PC + 4` is therefore at least 4.
+//! Machine state is ACC, r0..r31, PC and LR, all u64. There is no SP: r31 is an
+//! ordinary register that the VM seeds with one past the end of RAM, and a stack
+//! is something a program builds out of it plus the memory ops below. That is a
+//! convention, not a mechanism -- the ISA neither knows nor checks that anything
+//! is a stack pointer.
 //!
-//! Control flow has five shapes. The first three do not share units or bases:
+//! LR starts at 0 and is the one place a return address can live without memory:
+//! JLW and JLR write `PC + 4` into it, RTL reads it and clears it, so a nonzero
+//! value means a link is pending. 0 is a sound sentinel because a fetched PC is
+//! at least 0, so no real link can be 0.
+//!
+//! Control flow has three shapes:
 //!   * JEZ..JMP: 24-bit signed WORD offset, relative to the jump itself.
-//!   * JTA: absolute BYTE address taken from ACC.
-//!   * JRA: WORD offset taken from ACC, relative to the jump itself.
-//! and the last two are the calls, which differ only in where the link lives:
-//!   * CAL/RET: the return address goes on the stack at SP, off by 8 each way.
-//!   * JLP/JLR: the return address goes in LR, which JLR then erases.
+//!   * JLW: that same offset, and it links.
+//!   * JTR/JLR: an absolute BYTE address taken from a register; JLR links.
+//! plus RTL, which is not a jump so much as the return half of the two that
+//! link. Nothing here jumps to an address it did not get from a label, an
+//! instruction word or a register: ACC is never a target source, which is what
+//! frees the accumulator to carry an argument in and a result out at the same
+//! time.
 //!
-//! JTA and JRA also link: before transferring control, each overwrites ACC with
-//! the byte address of the instruction after itself (PC + 4), which is what
-//! makes `LDA rRA; JTA` a return. The target is read out of ACC first and the
-//! link written second, so ACC cannot also carry an argument into a call --
-//! arguments travel in registers -- and JRA's offset arithmetic, the only part
-//! of the two that can fail, runs before the link is written. JTA has nothing to
-//! check at all. One slot, overwritten unconditionally: a routine that calls
-//! something must save its own incoming link before it does, and a result cannot
-//! be handed back in ACC, because the returning jump's link lands there too.
-//! CAL/RET and JLP/JLR are the alternatives that do not have those two limits:
-//! their target comes from a register, so ACC is free to carry an argument in
-//! and a result out, and neither clobbers ACC at all.
+//! LR is one slot and every linking jump overwrites it unconditionally, so a
+//! routine that calls anything must move its own incoming link somewhere first.
+//! RLR and WLR are that somewhere: they read and write LR as a double at a
+//! register, so a frame is `WLR [r31, #-8]!` on entry and `RLR [r31], #8` on the
+//! way out. LLR and SLR move LR through a general register instead, which costs
+//! no memory traffic and is enough for nesting that stays shallow.
 //!
-//! The three link mechanisms are not equally safe, and the difference is what
-//! each can detect. RET traps `ReturnToEmptyStack` when SP is at the top of RAM,
-//! JLR traps `JumpLinkEmpty` when LR is 0, and the JTA/JRA link has no such state
-//! to test -- a clobbered slot is simply a wrong jump on the next return. CAL and
-//! RET nest to any depth because the stack does; LR is one slot, so a routine
-//! reached by JLP that calls anything must stash LR itself first.
+//! The links are not equally safe, and the difference is what each can detect.
+//! RTL traps `JumpLinkEmpty` when LR is 0, so a link that was never armed or was
+//! already spent is caught at the return instead of jumped through. JLR has
+//! nothing to test: it overwrites LR and jumps to whatever its register held.
+//! Nesting depth is the programmer's stack; the ISA checks the slot's emptiness,
+//! never its depth.
 //!
-//! Only JTA can leave a memory region, being the only absolute one. The ISA does
-//! not say when PC advances or what it holds while an instruction runs; that is
-//! the VM's step contract, documented at the top of `src/cpu.rs`. It holds the
-//! address of the instruction being executed, which is why a relative jump and
-//! `LPC` can both count from it with no bias.
+//! Memory ops take {Rs1, pre/post, imm18}: the register holds the address, and
+//! the 18-bit signed immediate is a byte count applied to that register on the
+//! side of the access the flag selects. Post moves it afterwards, pre moves it
+//! first and then accesses where it points -- ARM64's pre/post-index writeback,
+//! in one bit. A pre-decrement store is a push, a post-increment load is a walk,
+//! and there is no displacement-from-base form at all: an access is always "at
+//! the register", which is also why the field never needed scaling.
+//!
+//! The ISA does not say when PC advances or what it holds while an instruction
+//! runs; that is the VM's step contract, documented at the top of `src/cpu.rs`.
+//! It holds the address of the instruction being executed, which is why a
+//! relative jump and `LPC` can both count from it with no bias.
 //!
 //! Executable memory is not a special case: the instruction word is read through
 //! the same region-tagged path as any load, so PC may point into RAM. That path
@@ -59,14 +67,13 @@
 //! own image is immutable; RAM does not, which is the only reason self-modifying
 //! code is possible.
 //!
-//! Two zero-operand instructions read a machine register into ACC: LPC gives
-//! the address of the LPC instruction itself, LSP gives the current stack
-//! pointer. LPC is what makes position-independent code possible, and its value
-//! is the same base the relative jumps count from; `LPC; ADDI #8` was the manual
-//! link before the computed jumps linked, and remains the only way to learn an
-//! address without being handed a label. LLR is the third reader, giving LR.
-//! HLT stops the run; NOP is the identity, one word of PC for nothing, which is
-//! what makes a patched-out instruction cheap to leave in place.
+//! LPC is the only instruction that reads PC: it yields the address of the LPC
+//! itself, which is what makes position-independent code possible and what a
+//! hand-built relative offset counts from. It is the only way to learn an
+//! address without being handed a label. SLR reads LR and LLR writes it, both
+//! through a general register rather than through memory. HLT stops the run; NOP
+//! is the identity, one word of PC for nothing, which is what makes a
+//! patched-out instruction cheap to leave in place.
 use crate::error::Trap;
 
 // Using a type alias makes the code self-documenting.
@@ -106,7 +113,7 @@ pub enum Instruction {
     JGZ(Imm24), // [0x22] Jump relative word if ACC > 0
     JLZ(Imm24), // [0x23] Jump relative word if ACC < 0
     JMP(Imm24), // [0x24] Unconditional Jump relative word
-    JLW(Imm24), // [0x25] Jump link immediate relative word
+    JLW(Imm24), // [0x25] Unconditional relative word jump, LR = PC + 4
 
     // Memory operations (R-Type only). Rs1 holds the address, not the data, and
     // multi-byte accesses must be aligned to their own width or the VM traps
@@ -133,10 +140,9 @@ pub enum Instruction {
 
     // Special register based control flow (no ACC clobbering). The target is
     // read out of Rs1, so ACC is untouched and may carry an argument in or a
-    // result out -- the two limits the JTA/JRA link imposes. CAL pushes PC + 4
-    // onto the stack at SP and traps OutOfBoundAccess if that write leaves RAM;
-    // JLP writes PC + 4 into LR instead, overwriting the previous link without
-    // complaint.
+    // result out. JLR also writes PC + 4 into LR -- overwriting the previous
+    // link without complaint, which is why a routine entered this way that calls
+    // again has to save LR first; JTR links nothing at all.
     JTR(RegId), // [0x40] Jump to address at register
     JLR(RegId), // [0x41] Jump and link to address at register
 
@@ -164,13 +170,13 @@ pub enum Instruction {
     WLR(RegIdImm18), // [0xE3] Write LR to memory address at register with immediate increment or decrement
 
     // --- Zero-Operand ---
-    // No operand fields. JTA/JRA are the two computed jumps and both link,
-    // LPC/LSP/LLR the three machine-register reads; the module docs cover their
-    // units, what the link writes into ACC, and what moves SP and LR.
+    // No operand fields. ZERO and NOT rewrite ACC in place; LPC is the only PC
+    // reader and RTL the only return; the module docs cover what RTL tests and
+    // what LR means when it holds 0.
     ZERO, // [0xF0] Zero out ACC (ACC = 0)
     NOT,  // [0xF1] Bitwise ACC NOT
-    LPC,  // [0xF2] ACC = address of this LPC instruction (PC while it executes)
-    RTL,  // [0xF3] Return to link register and clear it
+    LPC,  // [0xF4] ACC = address of this LPC instruction (PC while it executes)
+    RTL,  // [0xF5] Jump to LR and clear it; LR == 0 traps JumpLinkEmpty
     NOP,  // [0xFE] PC += 4 and nothing else
     HLT,  // [0xFF] Halt
 }

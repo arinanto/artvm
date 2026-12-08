@@ -16,9 +16,10 @@ use crate::cpu::Cpu;
 use crate::device::stdout::StdoutDevice;
 use crate::memory::{Memory, MmioDevice};
 
-/// Execution budget used when `--max-cycles` is not given. The Collatz example
-/// needs 1971 instructions, so the old hardcoded 64KiB budget was ample but
-/// arbitrary; this one is roomy enough for the heavier examples (matmul).
+/// Execution budget used when `--max-cycles` is not given. A few thousand
+/// instructions covers the heaviest example, so the default sits far above that
+/// on purpose: a run is supposed to end at `HLT`, not on the budget, and `-c` is
+/// the knob for cutting one short.
 const DEFAULT_MAX_CYCLES: u32 = 1_048_576;
 
 /// Run an assembled ArtISA ROM image on the virtual machine.

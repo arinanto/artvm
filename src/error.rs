@@ -19,11 +19,6 @@ pub enum Trap {
     IllegalInstruction,
     IllegalOperand,
     JumpRelativeToBeyondAddress,
-    /// `RET` with nothing on the stack: `SP` is at the top of RAM, which is
-    /// where it starts. Rejected before the read, so the trap names the stack
-    /// rather than reporting a memory fault at an address one past the end of
-    /// RAM. Raised by `Cpu::pop_sp`.
-    ReturnToEmptyStack,
     /// `JLR` with no pending link: `LR` is 0, either because no `JLP` has run or
     /// because the link was already spent. `JLP` writes `PC + 4` and a fetched
     /// `PC` is never negative, so 0 cannot be a real return address and is safe

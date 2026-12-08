@@ -1,43 +1,81 @@
 ; SPDX-FileCopyrightText: 2026 Rinaldi Widianto
 ; SPDX-License-Identifier: MPL-2.0
 ;
-; Stack and link control flow: CAL, RET, JLP, LLR, JLR.
+; Link jumps, and a stack built out of a general-purpose register:
+; JLW, JLR, RTL, WLR, RLR.
+;
+; The ISA has no SP register, no push and no pop. What it has is LR -- one slot
+; -- and r31, a plain register that Cpu::new happens to seed with one past the
+; end of RAM. This file treats r31 as the stack pointer by convention and shows
+; the three ways in and out of a routine:
+;
+;   JLW label   LR = PC + 4, jump to a label          (relative, immediate)
+;   JLR rN      LR = PC + 4, jump to the address in a register
+;   RTL         jump to LR and clear it; LR == 0 traps JumpLinkEmpty
+;
+; None of the three reads or writes ACC, so ACC carries an argument into a call
+; and a result back out. The old JTA/JRA link could not: it wrote the return
+; address into ACC, which is exactly the value an argument would have used.
+;
+; Nesting is where one slot runs out. JLR and JLW overwrite LR unconditionally,
+; so a routine that calls anything has to move its own incoming link somewhere
+; first. WLR stores LR to memory and RLR loads it back, each with a trailing
+; signed immediate that moves the address register *after* the access:
+;
+;   WLR r31         *(r31) = LR   then r31 += 0
+;   RLR r31 #8      LR = *(r31)   then r31 += 8
+;
+; Read the order carefully: memory is touched at the address the register held
+; before the immediate is applied. There is no pre-decrement form, so the
+; classic "SP -= 8, then store" push has to be an explicit subtract, while
+; "load, then SP += 8" is what RLR's immediate gives you for free. That
+; asymmetry -- push costs a reserve, pop is one instruction -- is the shape of
+; the frame code below. A `WLR r31 #-8` does *not* push: it stores into the slot
+; the register still points at, and leaves the pointer one slot below the value
+; it just wrote.
+;
+; SP convention here: r31 points at the top occupied slot and the stack grows
+; down. Empty means r31 holds the highest 8-byte slot in RAM, one slot below
+; top_of_ram -- top_of_ram itself is the address a load there would trap on, so
+; the first thing this program does is step down onto real memory.
 ;
 ; Every check prints one character as it passes. The first failure prints '!'
 ; followed by the letter of the check that failed, then halts. So
 ;
-;     expected  123456789ABCDE
-;     got 12!4   checks 1 and 2 passed, check 3 failed
+;     expected  123456789A
+;     got 12!3   checks 1 and 2 passed, check 3 failed
 ;     got ""     the program never reached a print: it trapped (see the error)
 ;
 ; Letters, in the order they are printed:
-;   1  CAL pushed exactly one 8-byte slot: SP in the callee == SP at the call - 8
-;   2  CAL left ACC alone
-;   3  the pushed slot is a readable, 8-aligned double (RMD at SP does not trap)
-;   4  RET landed on the word right after the CAL
-;   5  RET left ACC alone
-;   6  the pushed double is the address of the word after the CAL
-;   7  RET popped the slot: SP is back where the call site left it
-;   8  nested: the outer frame sits one slot below main's
-;   9  nested: the inner frame sits one slot below that
-;   A  nested: back from inner, SP is on the outer frame and its link is intact
-;   B  nested: both RETs unwound SP to main's call site
-;   C  JLP left ACC alone
-;   D  LR is the address of the word right after the JLP
-;   E  JLR returned here and left ACC alone
+;   1  JLW put the address of the word after itself into LR
+;   2  RTL came back to that word and left ACC alone
+;   3  RTL spent the link: LR is 0 again
+;   4  JLR put the address of the word after itself into LR
+;   5  JLR jumped through the register, and RTL returned, ACC untouched
+;   6  the frame reserve moved SP down exactly one slot
+;   7  WLR stored the *live* link: the double on the stack is the return address
+;   8  a leaf callee owes the stack nothing: the inner call left SP alone
+;   9  back from inner, SP is on the outer frame and its link survived the call
+;   A  RLR popped the frame, so the outer return left SP on the empty mark
 ;
-; Nothing is checked against a number baked into the source: addresses come from
-; LPC and stack levels from LSP, so inserting instructions or relocating the
-; image does not invalidate the expectations. The one exception is the LPC/SUBI
-; pair in `a_back`, which measures the distance from an LPC to the word before
-; it -- keep STA r11 and LPC adjacent there.
+; Nothing is checked against a number baked into the source: expected links come
+; from labels and stack levels from comparing against r20, the empty mark, so
+; inserting instructions or relocating the image does not invalidate the
+; expectations. One register is shared across frames on purpose: fn_inner reads
+; outer's frame address out of r21, and check 8 would be measuring the wrong
+; thing if fn_outer had not set it first.
 ;
-; Not covered, and not coverable here: the two return traps. A trap ends the run,
-; so this program cannot catch one -- `RET` with an empty stack
-; (ReturnToEmptyStack) and `JLR` with no pending link (JumpLinkEmpty) need a
-; separate image each, or a harness inside cpu.rs. The balanced case above is
-; the only thing this file can prove, and `SP` back at the top of RAM at HLT is
-; how it proves it.
+; Not covered, and not coverable here: the two traps this file walks past. A
+; trap ends the run, so an RTL with LR == 0 (JumpLinkEmpty) and a pop past the
+; empty mark (OutOfBoundAccess) each need their own image. Note what an
+; unbalanced pop does *not* do: an RLR one slot too deep reads a slot nothing
+; has written, which in a fresh run is 0, and the RTL after it traps
+; JumpLinkEmpty -- the same fault as an empty link, one instruction later.
+;
+; The reserve is three words (LDA/SUBI/STA) because the only way to subtract
+; from a register is through ACC, which is why a routine with a frame cannot
+; receive its argument in ACC: reserve first, then load registers. Carrying an
+; argument in ACC is what the leaf calls below show, and they need no frame.
 ;
 ; Assemble and run:
 ;     customasm asm/examples/call.asm
@@ -53,32 +91,30 @@ start:
     SHL r1
     STA r0
 
-; ---------------------------------------------------------------------------
-; One frame: CAL -> fn_a -> RET
-; ---------------------------------------------------------------------------
-    LSP
-    STA r10                 ; r10 = SP at the call site
+    ; --- the pseudo-SP: a general-purpose register, moved by hand -----------
+    ; r31 arrives one past the end of RAM, which is not a slot any access can
+    ; touch, so step down onto the last real 8-byte slot before using it.
+    LDA r31
+    SUBI #8
+    STA r31
+    LDA r31
+    STA r20                 ; r20 = the empty-stack mark, for the checks below
+
+; ===========================================================================
+; 1. JLW / RTL: a leaf call by label. No stack, no frame, ACC carried through.
+; ===========================================================================
     LDI #0x1234
-    STA r5                  ; r5 = sentinel: ACC must survive CAL and RET
-    LDI #fn_a
-    STA r1
+    STA r5                  ; r5 = sentinel: ACC must survive the call and return
+    LDI #a_back
+    STA r7                  ; r7 = the link JLW must leave in LR
     LDA r5
-    CAL r1                  ; push PC+4, jump to fn_a, leave ACC alone
+    JLW fn_leaf             ; LR = PC+4, jump to the label; ACC untouched
 
-a_back:                     ; RET must land here, i.e. exactly one word after CAL
-    STA r11                 ; r11 = ACC on arrival, before anything clobbers it
-    LPC
-    SUBI #4                 ; ACC = address of a_back = the link CAL must push
-    STA r15
+a_back:                     ; RTL must land here: one word after the JLW
+    STA r11                 ; r11 = ACC on arrival
 
-    ; (4) the return landed on the word after the CAL
-    LDI #0x34 ; '4'
-    STA r9
-    LDA r9
-    WMB r0
-
-    ; (5) RET left ACC alone
-    LDI #0x35 ; '5'
+    ; (2) RTL returned to the word after the JLW, leaving ACC alone
+    LDI #0x32 ; '2'
     STA r9
     LDA r11
     SUB r5
@@ -86,64 +122,52 @@ a_back:                     ; RET must land here, i.e. exactly one word after CA
     LDA r9
     WMB r0
 
-    ; (6) the double CAL pushed is the address of the word after the CAL
-    LDI #0x36 ; '6'
+    ; (3) RTL spent the link: LR is 0 again
+    LDI #0x33 ; '3'
     STA r9
-    LDA r14                 ; r14 = *(SP), read back inside the callee
-    SUB r15
-    JNZ fail
-    LDA r9
-    WMB r0
-
-    ; (7) RET popped the slot, so SP is back where the call site left it
-    LDI #0x37 ; '7'
-    STA r9
-    LSP
-    SUB r10
-    JNZ fail
-    LDA r9
-    WMB r0
-
-; ---------------------------------------------------------------------------
-; Two frames: CAL -> fn_outer -> CAL -> fn_inner -> RET -> RET
-; ---------------------------------------------------------------------------
-    LSP
-    STA r20                 ; r20 = SP at main's call site
-    LDI #fn_outer
-    STA r3
-    CAL r3
-
-n_back:
-    ; (B) both frames are gone: SP unwound to main's call site
-    LDI #0x42 ; 'B'
-    STA r9
-    LSP
-    SUB r20
-    JNZ fail
-    LDA r9
-    WMB r0
-
-; ---------------------------------------------------------------------------
-; LR: JLP -> fn_l -> JLR
-; ---------------------------------------------------------------------------
-    LDI #0x4321
-    STA r6                  ; r6 = sentinel: ACC must survive JLP and JLR
-    LDI #fn_l
-    STA r2
-    LPC                     ; ACC = address of this LPC
-    ADDI #20                ; -> address of l_back: LPC + 5 instructions * 4
-    STA r7                  ; r7 = the link JLP must write into LR
-    LDA r6
-    JLP r2                  ; LR = PC+4, jump to fn_l, leave ACC alone
-
-l_back:
-    STA r13                 ; r13 = ACC on arrival
-
-    ; (E) JLR came back to the word after the JLP, and left ACC alone
-    LDI #0x45 ; 'E'
-    STA r9
+    SLR r13                 ; r13 = LR, without going near ACC
     LDA r13
+    JNZ fail
+    LDA r9
+    WMB r0
+
+; ===========================================================================
+; 2. JLR / RTL: the same call, with a target computed into a register
+; ===========================================================================
+    LDI #0x4321
+    STA r6                  ; r6 = sentinel
+    LDI #r_back
+    STA r15                 ; r15 = the link JLR must leave in LR
+    LDI #fn_reg
+    STA r2                  ; r2 = the target
+    LDA r6
+    JLR r2                  ; LR = PC+4, jump to r2; ACC untouched
+
+r_back:                     ; RTL must land here
+    STA r14                 ; r14 = ACC on arrival
+
+    ; (5) the return landed one word after the JLR, with ACC intact
+    LDI #0x35 ; '5'
+    STA r9
+    LDA r14
     SUB r6
+    JNZ fail
+    LDA r9
+    WMB r0
+
+; ===========================================================================
+; 3. Nested calls: the link goes to memory, because the next JLW overwrites LR
+; ===========================================================================
+    LDI #n_back
+    STA r17                 ; r17 = the link fn_outer's JLW must leave in LR
+    JLW fn_outer            ; outer's own link lives in LR from here
+
+n_back:                     ; outer's RTL must land here
+    ; (A) the frame is gone: SP is back on the empty mark
+    LDI #0x41 ; 'A'
+    STA r9
+    LDA r31
+    SUB r20
     JNZ fail
     LDA r9
     WMB r0
@@ -166,131 +190,126 @@ fail:
     HLT
 
 ; ===========================================================================
-; Callee for the single-frame test
+; Leaf callee for group 1: no frame, because it calls nothing
 ; ===========================================================================
-fn_a:
-    STA r8                  ; r8 = ACC at entry, for check 2
-    LDA r10
-    SUBI #8
-    STA r12                 ; r12 = expected SP inside the callee (frame base)
+fn_leaf:
+    STA r8                  ; r8 = ACC at entry, restored before the return
 
-    ; (1) CAL grew the stack by exactly one 8-byte slot
+    ; (1) JLW wrote the word after itself into LR
     LDI #0x31 ; '1'
     STA r9
-    LSP
-    SUB r12
+    SLR r12                 ; r12 = LR (SLR leaves ACC alone)
+    LDA r12
+    SUB r7
     JNZ fail
     LDA r9
     WMB r0
 
-    ; (2) CAL did not touch ACC
-    LDI #0x32 ; '2'
-    STA r9
-    LDA r8
-    SUB r5
-    JNZ fail
-    LDA r9
-    WMB r0
-
-    ; (3) the slot is a readable double at an 8-aligned address
-    LDI #0x33 ; '3'
-    STA r9
-    RMD r12                 ; ACC = *(SP); traps here if SP-8 is bad
-    STA r14                 ; hand the link back to the caller for check 6
-    LDA r9
-    WMB r0
-
-    LDA r8                  ; put the sentinel back: check 5 reads ACC on arrival,
-                            ; so nothing may touch ACC between here and the RET
-    RET
+    LDA r8                  ; put the sentinel back: check 2 reads ACC on arrival,
+    RTL                     ; so nothing may touch ACC between here and the return
 
 ; ===========================================================================
-; Outer callee for the nested test. It calls fn_inner and must survive that
-; call with its own frame and its own link intact.
+; Leaf callee for group 2: reached through a register instead of a label
+; ===========================================================================
+fn_reg:
+    STA r16                 ; r16 = ACC at entry
+
+    ; (4) JLR wrote the word after itself into LR, same as JLW did
+    LDI #0x34 ; '4'
+    STA r9
+    SLR r12
+    LDA r12
+    SUB r15
+    JNZ fail
+    LDA r9
+    WMB r0
+
+    LDA r16                 ; restore ACC for check 5
+    RTL
+
+; ===========================================================================
+; Outer callee: it calls fn_inner, so its own link has to leave LR first.
+;
+; Frame layout, growing down from main's empty mark M:
+;
+;   M - 8   outer's frame slot: the link pushed by WLR
+;   M - 16  unused
+;
+; SP (r31) points at M - 8 for the whole of fn_outer, which is what makes the
+; single `RLR r31 #8` in the epilogue both the load and the unwind.
 ; ===========================================================================
 fn_outer:
-    LSP
-    STA r21                 ; r21 = outer's frame address
+    ; Reserve one slot, then push on it. Reserve first: SUBI works on ACC, so
+    ; this clobbers whatever ACC held on entry.
+    LDA r31
+    SUBI #8
+    STA r31                 ; r31 = outer's frame slot
+    WLR r31                 ; *(r31) = LR: the incoming link, now in memory
+    LDA r31
+    STA r21                 ; r21 = outer's frame address, read by fn_inner too
 
-    ; (8) outer's frame sits one slot below main's
-    LDI #0x38 ; '8'
+    ; (6) the reserve moved SP down exactly one slot
+    LDI #0x36 ; '6'
     STA r9
     LDA r20
     SUBI #8
-    STA r22
+    STA r22                 ; r22 = expected frame address
     LDA r21
     SUB r22
     JNZ fail
     LDA r9
     WMB r0
 
-    RMD r21                 ; ACC = outer's own incoming link
-    STA r23                 ; r23 = it must still be there after inner returns
-
-    LDI #fn_inner
-    STA r4
-    CAL r4
-
-o_back:                     ; fn_inner's RET must land here
-    ; (A) the inner frame is gone again and outer's link was left alone
-    LDI #0x41 ; 'A'
+    ; (7) the double WLR stored is the live link, not something left over
+    LDI #0x37 ; '7'
     STA r9
-    LSP
-    SUB r21
-    JNZ fail
-    RMD r21
-    SUB r23
+    RLR r21                 ; LR = *(r21); imm 0 leaves r21 alone
+    SLR r23                 ; r23 = it (LR keeps the same value, still live)
+    LDA r23
+    SUB r17
     JNZ fail
     LDA r9
     WMB r0
 
-    RET
+    ; --- the nested call: this JLW is what makes the push necessary ---------
+    ; Landing on o_back at all is the check on inner's link; the letter below
+    ; then asks whether outer's own link survived the trip through LR.
+    JLW fn_inner            ; LR = PC+4, overwriting outer's link in LR
 
-; ===========================================================================
-; Inner callee: it runs two frames deep, so a push that ignored the outer
-; frame (or a RET that popped to the wrong level) shows up as check 9 failing.
-; ===========================================================================
-fn_inner:
-    LSP
-    STA r25                 ; r25 = inner's frame address
-
-    ; (9) inner's frame sits one slot below outer's
+o_back:                     ; inner's RTL must land here
+    ; (9) inner returned, SP is still on outer's frame, and outer's own link
+    ; came through the call unharmed -- reload it from the stack
     LDI #0x39 ; '9'
     STA r9
-    LDA r21
-    SUBI #8
-    STA r24
-    LDA r25
-    SUB r24
+    LDA r31
+    SUB r21
+    JNZ fail
+    RLR r21                 ; LR = *(r21): outer's link, back from memory
+    SLR r24
+    LDA r24
+    SUB r17
     JNZ fail
     LDA r9
     WMB r0
 
-    RET
+    ; --- epilogue: pop and unwind in one instruction, then return ----------
+    ; RLR reads at r31 = r21 and then adds 8, so SP lands on main's mark while
+    ; LR gets the link RTL is about to jump through.
+    RLR [r31], #8
+    RTL
 
 ; ===========================================================================
-; Callee for the LR test
+; Inner callee: reached two frames deep, and it calls nothing, so it needs no
+; frame of its own -- its link can stay in LR for the whole of its body.
 ; ===========================================================================
-fn_l:
-    STA r8                  ; r8 = ACC at entry, for check C
-
-    ; (C) JLP did not touch ACC
-    LDI #0x43 ; 'C'
+fn_inner:
+    ; (8) a leaf costs the stack nothing: SP is untouched by the call
+    LDI #0x38 ; '8'
     STA r9
-    LDA r8
-    SUB r6
+    LDA r31
+    SUB r21                 ; outer's frame address, set before the call
     JNZ fail
     LDA r9
     WMB r0
 
-    ; (D) LR holds the address of the word after the JLP
-    LDI #0x44 ; 'D'
-    STA r9
-    LLR
-    SUB r7
-    JNZ fail
-    LDA r9
-    WMB r0
-
-    LDA r6                  ; restore the sentinel, so JLR's non-clobber is visible
-    JLR                     ; jump to LR, leave ACC alone
+    RTL                     ; inner's own link, still in LR

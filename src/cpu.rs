@@ -57,35 +57,37 @@
 //! write it; only the VM can.
 
 macro_rules! reg {
-    ($vm:expr, $reg_id:expr, $word:expr) => {
+    ($vm:expr, $reg_id:expr) => {
         *$vm.registers
             .get($reg_id as usize)
             .ok_or(Trap::IllegalOperand)?
     };
-    (mut $vm:expr, $reg_id:expr, $word:expr) => {
+    (mut $vm:expr, $reg_id:expr) => {
         *$vm.registers
             .get_mut($reg_id as usize)
             .ok_or(Trap::IllegalOperand)?
     };
 }
 macro_rules! check_shift {
-    ($vm:expr, $shift:expr, $word:expr) => {
+    ($vm:expr, $shift:expr) => {
         if $shift > 63 {
             return Err(Trap::IllegalOperand);
         }
     };
 }
 macro_rules! read_mem {
-    ($vm:expr, $word:expr, $reg_id:expr, $read_fn:ident, $extend:expr) => {{
-        let addr = reg!($vm, $reg_id, $word);
+    ($vm:expr, $rpi:expr, $read_fn:ident, $extend:expr) => {{
+        let (reg, pre, imm) = $rpi;
+        let addr = $vm.indexed_addr(reg, pre, imm)?;
         let data = $vm.memory.$read_fn(addr)?;
         $vm.acc = $extend(data);
         Ok(NextStep::Continue)
     }};
 }
 macro_rules! write_mem {
-    ($vm:expr, $word:expr, $reg_id:expr, $write_fn:ident, $ty:ty) => {{
-        let addr = reg!($vm, $reg_id, $word);
+    ($vm:expr, $rpi:expr, $write_fn:ident, $ty:ty) => {{
+        let (reg, pre, imm) = $rpi;
+        let addr = $vm.indexed_addr(reg, pre, imm)?;
         $vm.memory.$write_fn(addr, $vm.acc as $ty)?;
         Ok(NextStep::Continue)
     }};
@@ -112,7 +114,6 @@ pub struct Cpu<'a> {
     registers: [u64; 32],   // R0 to R31
     memory: &'a mut Memory, // Byte-addressable main memory (e.g., initialized to a fixed size like 65536)
     pc: u64,                // Program Counter: address of the instruction being executed
-    sp: u64,                // Stack Pointer: starts at the top of RAM, CAL lowers it 8, RET raises it 8
     lr: u64,                // Link register: 0 when empty, JLP writes PC+4, JLR erases it
     it: u64,                // Interval timer: instructions left in this run's budget
     halted: bool,           // Set by HLT, cleared only by unpause()
@@ -120,15 +121,15 @@ pub struct Cpu<'a> {
 
 impl<'a> Cpu<'a> {
     pub fn new(memory: &'a mut Memory) -> Self {
-        let top_of_ram = memory.top_of_ram();
+        let mut registers = [0; 32];
+        registers[31] = memory.top_of_ram(); // Initialize R31 to top of RAM (stack pointer by convention)
         Cpu {
-            acc: 0,             // The Accumulator
-            registers: [0; 32], // R0 to R31
+            acc: 0,       // The Accumulator
+            registers,    // R0 to R31
             memory, // Byte-addressable main memory (e.g., initialized to a fixed size like 65536)
             pc: 0,  // Program Counter: address of the instruction being executed
-            sp: top_of_ram, // empty stack is exactly this value; RET tests against it
-            lr: 0,          // no pending link; 0 is unreachable as a real JLP link
-            it: 0,        // armed by run(); unreachable from bytecode
+            lr: 0,  // no pending link; 0 is unreachable as a real JLP link
+            it: 0,  // armed by run(); unreachable from bytecode
             halted: true, // init stays halted until the caller unpauses it
         }
     }
@@ -158,40 +159,15 @@ impl<'a> Cpu<'a> {
         Ok(NextStep::Jump(target))
     }
 
-    /// Push `value` onto the stack: move `SP` down 8 bytes and store it there.
-    ///
-    /// The store comes before `SP` moves, so a refused push leaves the stack
-    /// exactly as it was -- which is what makes the state dump after the trap
-    /// readable. A push that would leave RAM is not detected here: the base is
-    /// `Memory`'s business, so the write is what refuses, reporting whichever
-    /// region (or `BusFault`) the address fell into.
-    fn push_sp(&mut self, value: u64) -> Result<(), Trap> {
-        // Grow stack downward by 8 bytes to preserve 64-bit alignment
-        let next_sp = self.sp.checked_sub(8).ok_or(Trap::OutOfBoundAccess)?;
+    fn indexed_addr(&mut self, reg: u8, pre: bool, imm: i32) -> Result<u64, Trap> {
+        let base = reg!(self, reg);
+        let updated = base.wrapping_add_signed(imm as i64);
+        reg!(mut self, reg) = updated;
 
-        // Write 64-bit value to RAM
-        self.memory.write_double(next_sp, value)?;
-        self.sp = next_sp;
-        Ok(())
-    }
-
-    /// Pop the stack: read the double at `SP`, raise `SP` by 8, return what was
-    /// read. The caller jumps to it.
-    ///
-    /// An empty stack is `SP` at the top of RAM, and it is rejected *before* the
-    /// read, so the fault reports the stack rather than whatever `Memory` would
-    /// have said about the address. `>=` because `SP` above the top is just as
-    /// empty and should not read memory; `SP` cannot get there through this pair,
-    /// so it is there for whatever writes `SP` next.
-    fn pop_sp(&mut self) -> Result<u64, Trap> {
-        if self.sp >= self.memory.top_of_ram() {
-            return Err(Trap::ReturnToEmptyStack);
-        }
-
-        // Read 64-bit return address from RAM, then shrink stack back up
-        let value = self.memory.read_double(self.sp)?;
-        self.sp = self.sp.checked_add(8).ok_or(Trap::OutOfBoundAccess)?;
-        Ok(value)
+        Ok(match pre {
+            false => base,
+            true => updated,
+        })
     }
 
     /// Executes the instruction at `PC` and reports what the loop should do
@@ -250,123 +226,145 @@ impl<'a> Cpu<'a> {
             Instruction::JGZ(imm) => self.jump_relative_if(self.acc_i64() > 0, imm),
             Instruction::JLZ(imm) => self.jump_relative_if(self.acc_i64() < 0, imm),
             Instruction::JMP(imm) => self.jump_relative_if(true, imm),
+            Instruction::JLW(imm) => {
+                self.lr = self.pc + 4; // Next instruction address before the jump
+                self.jump_relative_if(true, imm)
+            }
 
             // Memory
-            Instruction::RMB(r) => read_mem!(self, word, r, read_byte, |d| d as u64),
-            Instruction::RMBS(r) => {
-                read_mem!(self, word, r, read_byte, |d| i64::from(d as i8) as u64)
+            Instruction::RMB(rpi) => read_mem!(self, rpi, read_byte, u64::from),
+            Instruction::RMBS(rpi) => {
+                read_mem!(self, rpi, read_byte, |d| i64::from(d as i8) as u64)
             }
-            Instruction::RMH(r) => read_mem!(self, word, r, read_half, |d| d as u64),
-            Instruction::RMHS(r) => {
-                read_mem!(self, word, r, read_half, |d| i64::from(d as i16) as u64)
+            Instruction::RMH(rpi) => read_mem!(self, rpi, read_half, u64::from),
+            Instruction::RMHS(rpi) => {
+                read_mem!(self, rpi, read_half, |d| i64::from(d as i16) as u64)
             }
-            Instruction::RMW(r) => read_mem!(self, word, r, read_word, |d| d as u64),
-            Instruction::RMWS(r) => {
-                read_mem!(self, word, r, read_word, |d| i64::from(d as i32) as u64)
+            Instruction::RMW(rpi) => read_mem!(self, rpi, read_word, u64::from),
+            Instruction::RMWS(rpi) => {
+                read_mem!(self, rpi, read_word, |d| i64::from(d as i32) as u64)
             }
-            Instruction::RMD(r) => read_mem!(self, word, r, read_double, |d| d),
-
-            Instruction::WMB(r) => write_mem!(self, word, r, write_byte, u8),
-            Instruction::WMH(r) => write_mem!(self, word, r, write_half, u16),
-            Instruction::WMW(r) => write_mem!(self, word, r, write_word, u32),
-            Instruction::WMD(r) => write_mem!(self, word, r, write_double, u64),
+            Instruction::RMD(rpi) => read_mem!(self, rpi, read_double, u64::from),
+            Instruction::WMB(rpi) => write_mem!(self, rpi, write_byte, u8),
+            Instruction::WMH(rpi) => write_mem!(self, rpi, write_half, u16),
+            Instruction::WMW(rpi) => write_mem!(self, rpi, write_word, u32),
+            Instruction::WMD(rpi) => write_mem!(self, rpi, write_double, u64),
 
             // Special register based control flow (no ACC clobbering)
-            Instruction::CAL(reg_id) => {
-                let target = reg!(self, reg_id, word);
-                self.push_sp(self.pc + 4)?; // Next instruction address before the jump
+            Instruction::JTR(reg_id) => {
+                let target = reg!(self, reg_id);
                 Ok(NextStep::Jump(target))
             }
-            Instruction::JLP(reg_id) => {
-                let target = reg!(self, reg_id, word);
+            Instruction::JLR(reg_id) => {
+                let target = reg!(self, reg_id);
                 self.lr = self.pc + 4; // Next instruction address before the jump
                 Ok(NextStep::Jump(target))
             }
 
             // R-Type
             Instruction::LDA(reg_id) => {
-                self.acc = reg!(self, reg_id, word);
+                self.acc = reg!(self, reg_id);
                 Ok(NextStep::Continue)
             }
             Instruction::STA(reg_id) => {
-                reg!(mut self, reg_id, word) = self.acc;
+                reg!(mut self, reg_id) = self.acc;
                 Ok(NextStep::Continue)
             }
             Instruction::AND(reg_id) => {
-                self.acc &= reg!(self, reg_id, word);
+                self.acc &= reg!(self, reg_id);
                 Ok(NextStep::Continue)
             }
             Instruction::OR(reg_id) => {
-                self.acc |= reg!(self, reg_id, word);
+                self.acc |= reg!(self, reg_id);
                 Ok(NextStep::Continue)
             }
             Instruction::XOR(reg_id) => {
-                self.acc ^= reg!(self, reg_id, word);
+                self.acc ^= reg!(self, reg_id);
                 Ok(NextStep::Continue)
             }
             Instruction::SHL(reg_id) => {
-                let shift_by = reg!(self, reg_id, word);
-                check_shift!(self, shift_by, word);
-                self.acc <<= reg!(self, reg_id, word);
+                let shift_by = reg!(self, reg_id);
+                check_shift!(self, shift_by);
+                self.acc <<= reg!(self, reg_id);
                 Ok(NextStep::Continue)
             }
             Instruction::SHR(reg_id) => {
-                let shift_by = reg!(self, reg_id, word);
-                check_shift!(self, shift_by, word);
-                self.acc >>= reg!(self, reg_id, word);
+                let shift_by = reg!(self, reg_id);
+                check_shift!(self, shift_by);
+                self.acc >>= reg!(self, reg_id);
                 Ok(NextStep::Continue)
             }
             Instruction::SHRS(reg_id) => {
-                let shift_by = reg!(self, reg_id, word);
-                check_shift!(self, shift_by, word);
+                let shift_by = reg!(self, reg_id);
+                check_shift!(self, shift_by);
                 self.acc = ((self.acc as i64) >> shift_by) as u64;
                 Ok(NextStep::Continue)
             }
             Instruction::ADD(reg_id) => {
-                self.acc = self.acc.wrapping_add(reg!(self, reg_id, word));
+                self.acc = self.acc.wrapping_add(reg!(self, reg_id));
                 Ok(NextStep::Continue)
             }
             Instruction::SUB(reg_id) => {
-                self.acc = self.acc.wrapping_sub(reg!(self, reg_id, word));
+                self.acc = self.acc.wrapping_sub(reg!(self, reg_id));
                 Ok(NextStep::Continue)
             }
             Instruction::MUL(reg_id) => {
-                let rhs = reg!(self, reg_id, word) as u128;
+                let rhs = reg!(self, reg_id) as u128;
                 let prod: u128 = (self.acc as u128) * rhs;
                 self.acc = prod as u64;
-                reg!(mut self, reg_id, word) = (prod >> 64) as u64;
+                reg!(mut self, reg_id) = (prod >> 64) as u64;
                 Ok(NextStep::Continue)
             }
             Instruction::MULS(reg_id) => {
                 let lhs = (self.acc as i64) as i128;
-                let rhs = (reg!(self, reg_id, word) as i64) as i128;
+                let rhs = (reg!(self, reg_id) as i64) as i128;
                 let bits = (lhs * rhs) as u128;
                 self.acc = bits as u64;
-                reg!(mut self, reg_id, word) = (bits >> 64) as u64;
+                reg!(mut self, reg_id) = (bits >> 64) as u64;
                 Ok(NextStep::Continue)
             }
             Instruction::DIV(reg_id) => {
-                let divisor = reg!(self, reg_id, word);
+                let divisor = reg!(self, reg_id);
                 if divisor == 0 {
                     self.acc = 0;
-                    reg!(mut self, reg_id, word) = 0;
+                    reg!(mut self, reg_id) = 0;
                 } else {
                     let dividend = self.acc;
                     self.acc = dividend / divisor;
-                    reg!(mut self, reg_id, word) = dividend % divisor;
+                    reg!(mut self, reg_id) = dividend % divisor;
                 }
                 Ok(NextStep::Continue)
             }
             Instruction::DIVS(reg_id) => {
-                let divisor = reg!(self, reg_id, word) as i64;
+                let divisor = reg!(self, reg_id) as i64;
                 if divisor == 0 {
                     self.acc = 0;
-                    reg!(mut self, reg_id, word) = 0;
+                    reg!(mut self, reg_id) = 0;
                 } else {
                     let dividend = self.acc as i64;
                     self.acc = dividend.wrapping_div(divisor) as u64;
-                    reg!(mut self, reg_id, word) = dividend.wrapping_rem(divisor) as u64;
+                    reg!(mut self, reg_id) = dividend.wrapping_rem(divisor) as u64;
                 }
+                Ok(NextStep::Continue)
+            }
+
+            // LR specific ops
+            Instruction::LLR(reg_id) => {
+                self.lr = reg!(self, reg_id);
+                Ok(NextStep::Continue)
+            }
+            Instruction::SLR(reg_id) => {
+                reg!(mut self, reg_id) = self.lr;
+                Ok(NextStep::Continue)
+            }
+            Instruction::RLR((reg, pre, imm)) => {
+                let addr = self.indexed_addr(reg, pre, imm)?;
+                self.lr = self.memory.read_double(addr)?;
+                Ok(NextStep::Continue)
+            }
+            Instruction::WLR((reg, pre, imm)) => {
+                let addr = self.indexed_addr(reg, pre, imm)?;
+                self.memory.write_double(addr, self.lr)?;
                 Ok(NextStep::Continue)
             }
 
@@ -379,43 +377,11 @@ impl<'a> Cpu<'a> {
                 self.acc = !self.acc;
                 Ok(NextStep::Continue)
             }
-            Instruction::JTA => {
-                let target = self.acc;
-                self.acc = self.pc + 4; // Next instruction address before the jump
-                Ok(NextStep::Jump(target))
-            }
-            Instruction::JRA => {
-                let jmp_byte = self
-                    .acc_i64()
-                    .checked_mul(4)
-                    .ok_or(Trap::JumpRelativeToBeyondAddress)?; // Jump one word at a time (acc is word not bytes)
-
-                let target = self
-                    .pc
-                    .checked_add_signed(jmp_byte)
-                    .ok_or(Trap::JumpRelativeToBeyondAddress)?;
-
-                self.acc = self.pc + 4; // Next instruction address before the jump
-
-                Ok(NextStep::Jump(target))
-            }
             Instruction::LPC => {
                 self.acc = self.pc;
                 Ok(NextStep::Continue)
             }
-            Instruction::LSP => {
-                self.acc = self.sp;
-                Ok(NextStep::Continue)
-            }
-            Instruction::RET => {
-                let target = self.pop_sp()?;
-                Ok(NextStep::Jump(target))
-            }
-            Instruction::LLR => {
-                self.acc = self.lr;
-                Ok(NextStep::Continue)
-            }
-            Instruction::JLR => {
+            Instruction::RTL => {
                 if self.lr > 0 {
                     let target = self.lr;
                     self.lr = 0;
@@ -492,8 +458,8 @@ impl<'a> fmt::Display for Cpu<'a> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         writeln!(
             f,
-            "CPU State | PC: {:#010x} ({}) | SP: {:#018x} | LR: {:#018x} | ACC: {:#018x} | Halted: {}",
-            self.pc, self.pc, self.sp, self.lr, self.acc, self.halted
+            "CPU State | PC: {:#010x} ({}) | LR: {:#018x} | ACC: {:#018x} | Halted: {}",
+            self.pc, self.pc, self.lr, self.acc, self.halted
         )?;
 
         for (i, chunk) in self.registers.chunks(4).enumerate() {

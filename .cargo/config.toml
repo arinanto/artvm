@@ -3,3 +3,15 @@ linker = "rust-lld"
 
 [target.aarch64-unknown-linux-musl]
 linker = "rust-lld"
+rustflags = [
+    "-C",
+    "linker-flavor=ld.lld",
+    "-C",
+    "link-self-contained=no",
+    "-C",
+    "relocation-model=pie",
+    "-C",
+    "link-arg=-pie",
+    "-C",
+    "link-arg=--no-dynamic-linker",
+]

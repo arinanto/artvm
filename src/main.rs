@@ -9,12 +9,14 @@ mod image;
 mod instruction;
 mod memory;
 
+use std::fs::OpenOptions;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand};
 
 use crate::cpu::Cpu;
+use crate::device::filemap::{FileMapAuthorization, FileMapDevice};
 use crate::device::stdout::StdoutDevice;
 use crate::memory::{Memory, MmioDevice};
 
@@ -164,8 +166,21 @@ fn assemble_cmd(args: AsmArgs) -> ExitCode {
 /// Boots a memory and a CPU over `rom`, runs to `hlt` or to a fault, and dumps
 /// the final state either way. Exit code is success only for an ordinary halt.
 fn execute(rom: &[u8], max_cycles: u32) -> ExitCode {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open("test_file.env")
+        .unwrap();
+
     let ram_size = 256 * 1024 * 1024; // 256 MiB
-    let devices: Vec<Box<dyn MmioDevice>> = vec![Box::new(StdoutDevice::new())];
+    let devices: Vec<Box<dyn MmioDevice>> = vec![
+        Box::new(StdoutDevice::new()),
+        Box::new(
+            FileMapDevice::new(file, 1 * 1024 * 1024, FileMapAuthorization::ReadWrite).unwrap(),
+        ),
+    ];
     let mut memory = Memory::new(rom, ram_size, devices).unwrap();
     let mut cpu = Cpu::new(&mut memory);
 

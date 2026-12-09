@@ -141,7 +141,7 @@ impl Memory {
                 let dev_offset = Self::device_offset(offset_u64);
                 let device_ref = self.mmio.get(dev_slot).ok_or(Trap::OutOfBoundAccess)?;
 
-                if dev_offset >= device_ref.size() {
+                if dev_offset + LEN_USIZE as u64 > device_ref.size() {
                     return Err(Trap::OutOfBoundAccess);
                 }
 
@@ -196,7 +196,7 @@ impl Memory {
                 let dev_offset = Self::device_offset(offset_u64);
                 let device_ref = self.mmio.get_mut(dev_slot).ok_or(Trap::OutOfBoundAccess)?;
 
-                if dev_offset >= device_ref.size() {
+                if dev_offset + LEN_USIZE as u64 > device_ref.size() {
                     return Err(Trap::OutOfBoundAccess);
                 }
 

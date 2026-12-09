@@ -60,13 +60,18 @@ the mod-2³² reduction.
 ## 2. Encoding
 
 Instructions are 32-bit words, stored little-endian, fetched as a 4-byte read at `PC`.
-The top 8 bits are always the opcode; the remaining 24 bits are one of four shapes.
+The top 8 bits are always the opcode; the remaining 24 bits are one of five shapes.
 
 ```
 R-type           31      24 23   19 18                          0
                  +---------+-------+-----------------------------+
                  | opcode  |  Rs1  |  0 ... 0  (19 bits, unused)  |
                  +---------+-------+-----------------------------+
+
+R2-type          31      24 23   19 18   14 13                    0
+   (mul, muls,   +---------+-------+-------+----------------------+
+    div, divs)   | opcode  |  Rs1  |  Rs2  |  0 ... 0 (14 unused) |
+                 +---------+-------+-------+----------------------+
 
 I-type           31      24 23                                 0
                  +---------+------------------------------------+
@@ -87,8 +92,11 @@ zero-operand     31      24 23                                 0
 ```
 
 `Rs1` is a 5-bit register index, so `r0`–`r31` only; the decoder masks with `0x1F`, so a
-register field can never name something that does not exist. 48 opcodes are assigned and
-208 are free; `0x00` is deliberately unassigned and traps — a zero word is a bug (an
+register field can never name something that does not exist. `Rs2` is the same 5 bits one
+field lower, at 18..14 — that is where a memory op keeps its pre/post flag and the top of
+its immediate, so the two shapes are not interchangeable even though both fit in 24 bits;
+the opcode decides which shape a word is. 48 opcodes are assigned and 208 are free; `0x00`
+is deliberately unassigned and traps — a zero word is a bug (an
 unwritten table entry, a jump into cleared memory), and this machine reports it rather
 than stepping over it. `nop` is at `0xFE`, next to `hlt`.
 
@@ -219,14 +227,26 @@ unconditionally, so a routine entered this way that calls anything must save `LR
 | 57  | `shrs`   | `ACC = (i64)ACC >> Rs1`, arithmetic (count > 63 traps) |
 | 58  | `add`    | `ACC = ACC + Rs1` (wrapping) |
 | 59  | `sub`    | `ACC = ACC − Rs1` (wrapping) |
-| 5A  | `mul`    | 128-bit product: `ACC = low`, **`Rs1 = high`** |
-| 5B  | `muls`   | signed 128-bit product: `ACC = low`, **`Rs1 = high`** |
-| 5C  | `div`    | `ACC = ACC ÷ Rs1`, **`Rs1 = ACC mod Rs1`**; `Rs1 == 0` → both 0 |
-| 5D  | `divs`   | signed: `ACC = quotient`, **`Rs1 = remainder`**; `Rs1 == 0` → both 0 |
+| 5A  | `mul`    | 128-bit product: `ACC = low`, **`Rs2 = high`** |
+| 5B  | `muls`   | signed 128-bit product: `ACC = low`, **`Rs2 = high`** |
+| 5C  | `div`    | `ACC = ACC ÷ Rs1`, **`Rs2 = ACC mod Rs1`**; `Rs1 == 0` → both 0 |
+| 5D  | `divs`   | signed: `ACC = quotient`, **`Rs2 = remainder`**; `Rs1 == 0` → both 0 |
 
 Shift counts travel in a register, so a shift constant costs a register and two
-instructions (`ldi #16; sta r1` … `shl r1`). Four instructions here destroy `Rs1`:
-`mul`, `muls`, `div`, `divs`. Plan register allocation around that.
+instructions (`ldi #16; sta r1` … `shl r1`).
+
+The last four are the only mnemonics here spelled with two registers, because they are the
+only ones with two results. `Rs1` is the operand and is left alone; `Rs2` is where the
+second result lands, so it is destroyed. A loop that divides by a fixed register can now
+keep that register across iterations — that is the whole point of the second field.
+
+`Rs1` and `Rs2` may name the same register. `mul r11, r11` is not an error: `Rs1` is read
+before `Rs2` is written, so `r11` ends up holding the high half or the remainder, which is
+what this instruction always did before `Rs2` existed. The one-register spelling
+`mul r11` is that same word — the assembler writes `Rs1` into both fields — so sources
+written against the old form still assemble. Old **images** do not: a `mul r11` word
+emitted by the previous ruleset has `Rs2 = r0` in those bits, and the VM now writes `r0`,
+so rebuild rather than trust anything already assembled.
 
 ### Link register ops — `R-type` (two of them) and the same memory operand
 
@@ -287,11 +307,14 @@ instruction but not its slot.
 - **Arithmetic wraps, silently.** `add`/`sub`/`mul` and the immediate forms have no
   overflow trap and no flags, so overflow detection is your code's job (compare before
   and after, or widen with `mul` before truncating).
-- **Division by zero is 0, not a trap.** `div`/`divs` zero *both* `ACC` and `Rs1`; `divi`
+- **Division by zero is 0, not a trap.** `div`/`divs` zero *both* `ACC` and `Rs2`; `divi`
   zeroes `ACC` only. `divs` also follows the host: `i64::MIN / -1` yields `i64::MIN`,
   remainder 0. Check the divisor yourself if either case matters.
-- **`mul`/`div` clobber `Rs1`** with the high half or the remainder. The operand is not
-  preserved, so a loop that multiplies repeatedly needs a spare register.
+- **The two-result ops destroy `Rs2`, not `Rs1`.** `mul`/`muls` write the high half of the
+  product to `Rs2` and `div`/`divs` the remainder, leaving the operand intact. `divi` is
+  the exception with nowhere to put a remainder and throws it away. Writing `Rs1` twice
+  (`mul r11, r11`) is legal and reinstates the old clobber, which is what the one-register
+  spelling assembles to.
 - **A shift count above 63 traps** `IllegalOperand` — it is not masked and not saturated.
   Counts are `u64`, so a negative count is unrepresentable; `shrs` is what makes a value
   negative, not the count.

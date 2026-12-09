@@ -237,7 +237,7 @@
     wmw {op: memop}  => $le(0x39`8 @ op`24)
     wmd {op: memop}  => $le(0x3A`8 @ op`24)
 
-    ; --- Register ALU & Transfer (R-Type: 8-bit Opcode, 5-bit Rs1, 19-bit 0) ---
+    ; --- Register ALU & Transfer (R-Type: one register, except the last four) ---
     ; ACC is the implicit destination of every operation, with Rs1 as the
     ; second operand. Shifts take the count from Rs1 (not an immediate) and trap
     ; when it exceeds 63; shl is plain logical shift left, shr fills with zeros,

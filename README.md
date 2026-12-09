@@ -173,6 +173,11 @@ are 64-bit and region-tagged (bits 63..56 select ROM, RAM or MMIO).
 | Link register   | `0xE0`–`0xE3`           | `llr`/`slr` take a register; `rlr`/`wlr` take the memory operand |
 | Zero-operand    | `0xF0`, `0xF1`, `0xF4`, `0xF5`, `0xFE`, `0xFF` | 8-bit opcode, 24 bits unused |
 
+The register block is uniform except for its last four opcodes: `mul`, `muls`, `div` and
+`divs` take a second register in bits 18..14 and leave 14 unused, because they produce two
+results and `ACC` holds one. `Rs1` is the operand and survives; `Rs2` is where the second
+result goes.
+
 48 assigned, 208 free. `0x00` is deliberately unassigned and traps — a zero word is a bug,
 not a no-op, which is why `nop` sits at `0xFE` next to `hlt` rather than at 0. `0xF2`,
 `0xF3` and `0xF6`–`0xF8` are unassigned for the same reason: they belonged to the retired
@@ -208,9 +213,11 @@ Semantics that are decided now, and easy to get wrong:
   is never checked.
 - **Arithmetic wraps.** `add`/`sub`/`mul` and their immediate forms use wrapping ops; there
   is no flags register and no overflow trap.
-- **Division by zero yields 0**, AArch64 style, rather than trapping. `div`/`divs` leave the
-  remainder in `Rs1`, `mul`/`muls` leave the high half there, and `divi` throws the
-  remainder away.
+- **Division by zero yields 0**, AArch64 style, rather than trapping. `div`/`divs` write the
+  remainder to `Rs2`, `mul`/`muls` the high half of the 128-bit product there, and `divi`
+  throws the remainder away. `Rs1` is the operand and is not written — that second register
+  field exists so the operand survives — while naming `Rs1` twice restores the old
+  destructive form.
 - **`shr` is logical, `shrs` is arithmetic, `shl` is logical.** A shift count above 63 is
   `Trap::IllegalOperand`; counts are `u64`, so negative is unrepresentable.
 - **Jump targets are unvalidated.** `jtr`, `jlr` and `jlw` accept any address; a
@@ -325,6 +332,32 @@ non-writeback offset, say) would have to come out of the immediate — 18 bits d
 or out of a new opcode block. Worth knowing before someone wants an addressing mode this
 field cannot express.
 
+### Decided: a second register field for the two-result ops
+
+`mul`, `muls`, `div` and `divs` used to write their second result back over their operand,
+so the instruction destroyed the value it had just read. `Rs1` is now read and left alone,
+and the second result goes to an explicit `Rs2` in bits 18..14, with 14 bits unused. That
+is the whole cost: no opcode was spent, `0x5E`–`0xDF` stays free, and the other ten
+R-type mnemonics keep their single register and their 19 unused bits.
+
+The alternative on the earlier list was new opcodes — `MOD` and `MULH` beside a
+non-destructive `MUL`/`DIV` — and it is worse on two counts. It doubles the mnemonics to
+remember, and it spends opcodes to encode something the destination register has to say
+anyway: a separate `MOD` still has to name where its result goes, so the 5 bits come from
+an unused field either way.
+
+The destructive form survives as `Rs1 == Rs2`, which is legal rather than an error. `Rs1`
+is read into a local before `Rs2` is stored, so pointing both at one register leaves the
+high half or the remainder there — exactly what the old encoding did. The assembler
+spells it both ways, `mul r5, r6` and `mul r5`, and the second is that same word with
+`Rs2 = Rs1`, so old sources still assemble. Old images do not: a `mul r5` word emitted by
+the previous ruleset carries `Rs2 = r0`, and the machine now writes `r0`, so anything
+already built has to be reassembled rather than trusted.
+
+`divi` is the leftover asymmetry. It carries an immediate and so has no spare register
+field for a remainder, and discards one — the only place a result is still lost
+silently.
+
 ### ISA decisions still open
 
 - [ ] `divs` relies on `wrapping_div` for `i64::MIN / -1` (yields `MIN`, remainder 0) while
@@ -335,10 +368,6 @@ field cannot express.
 - [ ] The shift-count check is `Trap::IllegalOperand` like every register check. It used to
       report a PC to disambiguate and now cannot — fold that into the fault-context item
       below rather than re-adding a field to one variant only.
-- [ ] `mul`/`muls` clobber `Rs1` with the high half and `div`/`divs` with the remainder,
-      while `divi` discards it. That was an opcode-budget compromise made when the space
-      looked tight; with 208 opcodes free, `MOD`/`MULH` cost nothing and would make the
-      operand non-destructive.
 - [ ] `run(max_cycle)` re-arms `it` on every call, so two calls get two full budgets, and it
       reports nothing about consumption: neither cycles used nor the remaining `it` leaves
       the struct, so a test cannot assert a cycle count. The off-by-one is gone — exactly

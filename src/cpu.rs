@@ -314,6 +314,11 @@ impl<'a> Cpu<'a> {
                 self.acc = self.acc.wrapping_sub(reg!(self, reg_id));
                 Ok(NextStep::Continue)
             }
+            // The four two-result ops: Rs1 is only ever read, Rs2 only ever
+            // written. The operand is hoisted into a local (`rhs`/`divisor`)
+            // before anything is stored, which is what makes `rs1 == rs2` legal
+            // and well defined -- the register ends up holding the second
+            // result, the same thing the old one-register encoding did.
             Instruction::mul((rs1, rs2)) => {
                 let rhs = reg!(self, rs1) as u128;
                 let prod: u128 = (self.acc as u128) * rhs;

@@ -8,6 +8,8 @@
 //! Registers and memory values are 64-bit wide (i64/u64), memory is byte-addressable
 //! Instructions are 32-bit wide: 8-bit Opcode, 24-bit Immediate (I-Type)
 //!                          or: 8-bit Opcode, 5-bit Rs1, 19-bit Unused (R-Type)
+//!                          or: 8-bit Opcode, 5-bit Rs1, 5-bit Rs2, 14-bit Unused
+//!                              (the two-result ops: mul, muls, div, divs)
 //!                          or: 8-bit Opcode, 5-bit Rs1, 1-bit pre/post, 18-bit Immediate
 //!                              (memory ops and the two LR memory ops)
 //!
@@ -149,7 +151,10 @@ pub enum Instruction {
     jtr(RegId), // [0x40] Jump to address at register
     jlr(RegId), // [0x41] Jump and link to address at register
 
-    // --- R-Type (8-bit Opcode, 5-bit Rs1, 19-bit Unused/Sub-op) ---
+    // --- R-Type ---
+    // Two shapes in this block. Everything below unless noted takes one
+    // register in bits 23..19 and leaves 19 bits unused. The four two-result
+    // ops take two, in bits 23..19 and 18..14, and leave 14 unused.
     lda(RegId),       // [0x50] Load ACC from Register
     sta(RegId),       // [0x51] Store ACC into Register
     and(RegId),       // [0x52] Bitwise ACC and Rs1
@@ -160,7 +165,17 @@ pub enum Instruction {
     shrs(RegId),      // [0x57] Arithmetic shift right (signed)
     add(RegId),       // [0x58] Add Register to ACC
     sub(RegId),       // [0x59] Subtract Register from ACC
-    mul(RegIdRegId),  // [0x5A] Unsigned multiply (low -> ACC, high -> Rs2)
+    // Two registers because these produce two values and ACC only holds one.
+    // Rs1 is the operand and is never written -- the VM reads it into a local
+    // before Rs2 is stored, so a divisor survives the instruction and a loop can
+    // keep using it. Rs2 is the destination of the second result (the high 64
+    // bits of the 128-bit product, or the remainder) and is destroyed. Naming
+    // Rs1 twice is legal and reproduces the old destructive behaviour exactly;
+    // the assembler's one-register spelling `mul r11` encodes that same word.
+    // A zero divisor traps nothing: ACC and Rs2 both become 0. `divi` has no
+    // field for a second register and discards its remainder -- the one place
+    // a result is still lost.
+    mul(RegIdRegId),  // [0x5A] Unsigned multiply (low -> ACC, high -> Rs2; Rs1 kept)
     muls(RegIdRegId), // [0x5B] Signed multiply (low -> ACC, high -> Rs2)
     div(RegIdRegId),  // [0x5C] Unsigned divide (quotient -> ACC, rem -> Rs2)
     divs(RegIdRegId), // [0x5D] Signed divide (quotient -> ACC, rem -> Rs2)
@@ -281,7 +296,7 @@ impl Instruction {
             0x40 => Ok(Self::jtr(Self::decode_r(word))),
             0x41 => Ok(Self::jlr(Self::decode_r(word))),
 
-            // --- R-Type (8-bit opcode, 5-bit Rs1, 19-bit unused) ---
+            // --- R-Type (one register, except the two-result ops) ---
             0x50 => Ok(Self::lda(Self::decode_r(word))),
             0x51 => Ok(Self::sta(Self::decode_r(word))),
             0x52 => Ok(Self::and(Self::decode_r(word))),

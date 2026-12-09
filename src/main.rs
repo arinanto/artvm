@@ -18,7 +18,7 @@ use crate::memory::{Memory, MmioDevice};
 
 /// Execution budget used when `--max-cycles` is not given. A few thousand
 /// instructions covers the heaviest example, so the default sits far above that
-/// on purpose: a run is supposed to end at `HLT`, not on the budget, and `-c` is
+/// on purpose: a run is supposed to end at `hlt`, not on the budget, and `-c` is
 /// the knob for cutting one short.
 const DEFAULT_MAX_CYCLES: u32 = 1_048_576;
 

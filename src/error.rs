@@ -19,10 +19,10 @@ pub enum Trap {
     IllegalInstruction,
     IllegalOperand,
     JumpRelativeToBeyondAddress,
-    /// `RTL` with no pending link: `LR` is 0, either because no `JLW`/`JLR` has
-    /// run or because `RTL` already spent it. `JLW` and `JLR` write `PC + 4` and
+    /// `rtl` with no pending link: `LR` is 0, either because no `jlw`/`jlr` has
+    /// run or because `rtl` already spent it. `jlw` and `jlr` write `PC + 4` and
     /// a fetched `PC` is never negative, so 0 cannot be a real return address and
-    /// is safe as the sentinel. Nothing else tests for an empty link: `JLR`
+    /// is safe as the sentinel. Nothing else tests for an empty link: `jlr`
     /// overwrites `LR` without looking at it, so a clobbered link is a wrong jump
     /// on the next return rather than a fault.
     JumpLinkEmpty,
@@ -36,7 +36,7 @@ pub enum Trap {
     MaxAllowedCycleExceeded,
 }
 
-/// Why a run did not reach `HLT`.
+/// Why a run did not reach `hlt`.
 ///
 /// `InitializationFailure` comes from `Memory::new`, before a `Cpu` exists, and
 /// `main` unwraps it — so today it never reaches the printer. `UnrecoverableExecutionError`

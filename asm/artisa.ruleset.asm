@@ -34,8 +34,8 @@
 
 ; Image bank: 8 bits per output unit, output starts at byte 0. The VM copies
 ; the whole file into the start of ROM (region 0x00), so a label here is a
-; plain byte offset and doubles as a pointer value -- `LDI #label` loads an
-; address, which is what JTR/JLR, RLR/WLR and the memory ops consume.
+; plain byte offset and doubles as a pointer value -- `ldi #label` loads an
+; address, which is what jtr/jlr, rlr/wlr and the memory ops consume.
 #bankdef rom {
     #bits 8
     #outp 0
@@ -56,28 +56,28 @@
 ; Four spellings, in the ARM64 shape, because the register moves and the reader
 ; should be able to see where:
 ;
-;     RMD r21              post, imm 0   (the alias: same word as the next line)
-;     RMD [r21]            post, imm 0
-;     RMD [r21], #8        post: access at r21, then r21 += 8
-;     RMD [r21, #-8]!      pre:  r21 -= 8, then access at r21
+;     rmd r21              post, imm 0   (the alias: same word as the next line)
+;     rmd [r21]            post, imm 0
+;     rmd [r21], #8        post: access at r21, then r21 += 8
+;     rmd [r21, #-8]!      pre:  r21 -= 8, then access at r21
 ;
 ; The `!` is the writeback marker, spelled and placed the way `[sp, #-16]!` and
 ; `[sp], #16` are in ARM64, and it is not encoded anywhere: it is what selects
 ; the flag bit. Post is the default, so the trailing-comma form needs no marker.
 ;
-; The bare `RMD r21` alias is there for two reasons. One, with no pointer motion
+; The bare `rmd r21` alias is there for two reasons. One, with no pointer motion
 ; in the source it is the terse form. Two, every memory op written before the
 ; flag existed keeps assembling unchanged: post with an immediate of 0 is
 ; all-zero bits below the register, which is exactly the word those sources
 ; always had.
 ;
-; So `RMD r21`, `RMD [r21]` and `RMD [r21], #0` are one word. `RMD [r21, #0]!`
+; So `rmd r21`, `rmd [r21]` and `rmd [r21], #0` are one word. `rmd [r21, #0]!`
 ; is a *different* word -- the flag is set -- that behaves identically, because an
 ; adjustment of 0 does nothing on either side. Allowed, never worth writing.
 ;
 ; Four entries because customasm matches patterns and has no optional operands.
 ; Only the opcodes that decode this field through decode_ri() take `memop`;
-; JTR/JLR/LLR/SLR take a bare `reg`, so a stray immediate there is a match error
+; jtr/jlr/llr/slr take a bare `reg`, so a stray immediate there is a match error
 ; instead of a field the VM would silently ignore.
 ;
 ; The window is -131,072 .. 131,071 (-0x20000 .. 0x1FFFF), what a signed 18-bit
@@ -104,8 +104,8 @@
     ; --- I-Type (8-bit Opcode, 24-bit Immediate) ---
     ; The immediate is signed, -8,388,608 .. 8,388,607, and the VM sign-extends
     ; bits 23..0 on decode. customasm's `i24` is looser than the instruction is:
-    ; it accepts any 24-bit pattern, -8,388,608 .. 16,777,215, so `LDI #0xFFFFFF`
-    ; emits the same word as `LDI #-1` and the VM sees -1, not 16,777,215. Only
+    ; it accepts any 24-bit pattern, -8,388,608 .. 16,777,215, so `ldi #0xFFFFFF`
+    ; emits the same word as `ldi #-1` and the VM sees -1, not 16,777,215. Only
     ; above 0xFFFFFF (or below -8,388,608) is a literal an assembly error, so an
     ; over-eager positive constant is not caught for you -- write negatives as
     ; negatives. A 64-bit constant therefore needs several instructions (there is
@@ -129,12 +129,12 @@
     ; the middle of a word -- which the next fetch then traps on. Keep code
     ; word-aligned.
     ;
-    ; JLW takes the same offset and links: before branching it writes PC + 4,
-    ; the address of the word after itself, into LR. So `JLW routine` / `RTL`
+    ; jlw takes the same offset and links: before branching it writes PC + 4,
+    ; the address of the word after itself, into LR. So `jlw routine` / `rtl`
     ; is a call-and-return pair that costs no stack slot and leaves ACC alone --
     ; the target is the label and the return address is LR. LR is one slot, so a
-    ; routine entered this way that calls anything must save LR first (SLR into
-    ; a register, WLR or RLR into memory).
+    ; routine entered this way that calls anything must save LR first (slr into
+    ; a register, wlr or rlr into memory).
     jez {target: u32} => {
         offset = (target - $) / 4
         $assert(offset >= -0x800000 && offset <= 0x7FFFFF)
@@ -167,7 +167,7 @@
     }
 
     ; --- Register Based Control Flow (R-Type: 8-bit Opcode, 5-bit Rs1, 19-bit 0) ---
-    ; JTR jumps to the byte address in Rs1 and links nothing. JLR jumps the same
+    ; jtr jumps to the byte address in Rs1 and links nothing. jlr jumps the same
     ; way and first writes PC + 4 -- the word after itself -- into LR. Neither
     ; reads nor writes ACC, which is the point of the pair: an argument can ride
     ; in ACC into the call and a result can ride back out. The immediate jumps
@@ -175,18 +175,18 @@
     ; not do it at all, because it hijacked ACC to carry the return address.
     ;
     ; Nothing here checks the target: whether it is aligned, mapped or even a
-    ; word is the next fetch's problem, so a bad JTR surfaces one instruction
+    ; word is the next fetch's problem, so a bad jtr surfaces one instruction
     ; later as MisalignedAccess or IllegalInstruction, not as a failed branch.
     ;
-    ; JLR overwrites LR unconditionally and LR holds one link. A routine entered
-    ; by JLR or JLW that calls anything must save LR first -- SLR to a register,
-    ; WLR/RLR to memory -- and restore it with LLR before its own return.
+    ; jlr overwrites LR unconditionally and LR holds one link. A routine entered
+    ; by jlr or jlw that calls anything must save LR first -- slr to a register,
+    ; wlr/rlr to memory -- and restore it with llr before its own return.
     jtr {rs1: reg} => $le(0x40`8 @ rs1 @ 0`19)
     jlr {rs1: reg} => $le(0x41`8 @ rs1 @ 0`19)
 
     ; --- Memory Operations (R-Type: 8-bit Opcode, 5-bit Rs1, 1-bit pre/post, 18-bit imm) ---
     ; Rs1 holds the address, not the data: put the address in a register first
-    ; (`LDI #label` / `STA rN`) and pass that register. Widths are byte (8),
+    ; (`ldi #label` / `sta rN`) and pass that register. Widths are byte (8),
     ; half (16), word (32) and double (64); the S suffix on a load reads
     ; sign-extended, while the WM* stores write the low 8/16/32/64 bits of ACC.
     ; Memory is byte-addressed and region-tagged: ROM at 0x00 is read-only, RAM
@@ -210,12 +210,12 @@
     ; forms. A table walk and a stack frame are therefore one instruction per
     ; access, not two or four:
     ;
-    ;     RMD [r5], #8        ; ACC = mem[r5] as a double, then r5 += 8
-    ;     WLR [r31, #-8]!     ; r31 -= 8, then mem[r31] = LR     (a push)
-    ;     RLR [r31], #8       ; LR = mem[r31], then r31 += 8     (a pop)
+    ;     rmd [r5], #8        ; ACC = mem[r5] as a double, then r5 += 8
+    ;     wlr [r31, #-8]!     ; r31 -= 8, then mem[r31] = LR     (a push)
+    ;     rlr [r31], #8       ; LR = mem[r31], then r31 += 8     (a pop)
     ;
     ; Two things to keep in mind. It is a *byte* count, so the stride matching
-    ; the width is the program's to state -- a `RMD [r5], #1` walk reads
+    ; the width is the program's to state -- a `rmd [r5], #1` walk reads
     ; overlapping doubles and traps MisalignedAccess on the second one, not on
     ; the first, and the width being walked is not what the immediate means. And
     ; the register is written *before* the access is attempted, in both modes,
@@ -236,11 +236,11 @@
 
     ; --- Register ALU & Transfer (R-Type: 8-bit Opcode, 5-bit Rs1, 19-bit 0) ---
     ; ACC is the implicit destination of every operation, with Rs1 as the
-    ; second operand. Four of them also write Rs1: MUL/MULS leave the high 64
-    ; bits of the product there, DIV/DIVS the remainder -- and a zero divisor is
+    ; second operand. Four of them also write Rs1: mul/muls leave the high 64
+    ; bits of the product there, div/divs the remainder -- and a zero divisor is
     ; not a trap, it yields 0 in ACC and in Rs1 alike. Shifts take the count
-    ; from Rs1 (not an immediate) and trap when it exceeds 63; SHL is plain
-    ; logical shift left, SHR fills with zeros, SHRS replicates the sign bit.
+    ; from Rs1 (not an immediate) and trap when it exceeds 63; shl is plain
+    ; logical shift left, shr fills with zeros, shrs replicates the sign bit.
     lda {rs1: reg}  => $le(0x50`8 @ rs1 @ 0`19)
     sta {rs1: reg}  => $le(0x51`8 @ rs1 @ 0`19)
     and {rs1: reg}  => $le(0x52`8 @ rs1 @ 0`19)
@@ -257,24 +257,24 @@
     divs {rs1: reg} => $le(0x5D`8 @ rs1 @ 0`19)
 
     ; --- Link Register Ops (0xE0 .. 0xE3) ---
-    ; LR is a single 64-bit slot, seeded to 0, written by JLR and JLW with
-    ; PC + 4 and cleared by RTL. These four are the only instructions that move
+    ; LR is a single 64-bit slot, seeded to 0, written by jlr and jlw with
+    ; PC + 4 and cleared by rtl. These four are the only instructions that move
     ; it by any other route. Read the mnemonics as load-LR and store-LR:
-    ; LLR loads LR *from* Rs1, overwriting whatever link was there and
-    ; complaining about nothing, while SLR stores LR *into* Rs1. Rs1 is the
+    ; llr loads LR *from* Rs1, overwriting whatever link was there and
+    ; complaining about nothing, while slr stores LR *into* Rs1. Rs1 is the
     ; source of the first and the destination of the second.
     ;
-    ; RLR and WLR are that same pair through memory, and they take the {Rs1,
+    ; rlr and wlr are that same pair through memory, and they take the {Rs1,
     ; pre/post, imm18} operand the memory ops take, with the same meaning: the
     ; double is read or written at the address the flag selects, and Rs1 is
     ; adjusted on the chosen side. Together they are the whole of a call frame:
     ;
-    ;     WLR [r31, #-8]!     ; push: r31 -= 8, then mem[r31] = LR
-    ;     RLR [r31], #8       ; pop:  LR = mem[r31], then r31 += 8
+    ;     wlr [r31, #-8]!     ; push: r31 -= 8, then mem[r31] = LR
+    ;     rlr [r31], #8       ; pop:  LR = mem[r31], then r31 += 8
     ;
     ; A double needs an 8-aligned address (MisalignedAccess otherwise), so a
     ; stack pointer has to stay 8-aligned; a store into ROM traps BusFault,
-    ; exactly as WMD does.
+    ; exactly as wmd does.
     llr {rs1: reg}  => $le(0xE0`8 @ rs1 @ 0`19)
     slr {rs1: reg}  => $le(0xE1`8 @ rs1 @ 0`19)
     rlr {op: memop} => $le(0xE2`8 @ op`24)
@@ -282,28 +282,28 @@
 
     ; --- Zero-Operand ---
     ; No operand fields: the word is the opcode alone, so the 24-bit tail is
-    ; zero. ZERO/NOT rewrite ACC in place; HLT stops the run loop and lets PC
+    ; zero. zero/not rewrite ACC in place; hlt stops the run loop and lets PC
     ; fall through one word, which is why a dump ends just past the halt.
     ;
-    ; LPC copies PC into ACC, and PC holds the address of the instruction being
-    ; executed -- not the next one -- so LPC yields its own address. It is the
+    ; lpc copies PC into ACC, and PC holds the address of the instruction being
+    ; executed -- not the next one -- so lpc yields its own address. It is the
     ; only way to learn an address without being handed a label, which is what
     ; position-independent code needs, and it is the same base the relative
-    ; jumps count from, so `LPC; SUBI #8` reaches the word before the LPC and
-    ; `LPC; ADDI #12` the word after. Nothing else exposes PC.
+    ; jumps count from, so `lpc; subi #8` reaches the word before the lpc and
+    ; `lpc; addi #12` the word after. Nothing else exposes PC.
     ;
-    ; RTL is the return half of JLR and JLW: it jumps to the byte address in LR,
+    ; rtl is the return half of jlr and jlw: it jumps to the byte address in LR,
     ; then clears LR to 0, so one link buys exactly one return. 0 is the empty
-    ; sentinel and RTL traps JumpLinkEmpty when it sees it -- trustworthy
-    ; because JLR and JLW write PC + 4 and no fetched PC can make that 0. That
-    ; makes RTL the only branch here that can fail *as* a branch; every other
+    ; sentinel and rtl traps JumpLinkEmpty when it sees it -- trustworthy
+    ; because jlr and jlw write PC + 4 and no fetched PC can make that 0. That
+    ; makes rtl the only branch here that can fail *as* a branch; every other
     ; jump is unchecked and is caught, if at all, by the fetch that follows it.
     ;
-    ; NOP is the identity: PC advances one word and nothing else changes. It sits
-    ; at 0xFE next to HLT, leaving 0x00 unassigned on purpose, so a zero word is
+    ; nop is the identity: PC advances one word and nothing else changes. It sits
+    ; at 0xFE next to hlt, leaving 0x00 unassigned on purpose, so a zero word is
     ; IllegalInstruction rather than a silent no-op -- a whole ROM or RAM page of
     ; zeros is a bug, and this machine says so. 0xF2, 0xF3 and 0xF6..0xF8 are
-    ; unassigned for the same reason: they were JTA/JRA and LSP/RET/LLR before
+    ; unassigned for the same reason: they were JTA/JRA and LSP/RET/llr before
     ; the control flow rewrite, `Instruction::decode` no longer accepts them, and
     ; there is no mnemonic for them here either, so an old source that still says
     ; `JTA` fails to assemble instead of quietly building something else.

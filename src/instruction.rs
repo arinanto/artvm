@@ -18,15 +18,15 @@
 //! is a stack pointer.
 //!
 //! LR starts at 0 and is the one place a return address can live without memory:
-//! JLW and JLR write `PC + 4` into it, RTL reads it and clears it, so a nonzero
+//! jlw and jlr write `PC + 4` into it, rtl reads it and clears it, so a nonzero
 //! value means a link is pending. 0 is a sound sentinel because a fetched PC is
 //! at least 0, so no real link can be 0.
 //!
 //! Control flow has three shapes:
-//!   * JEZ..JMP: 24-bit signed WORD offset, relative to the jump itself.
-//!   * JLW: that same offset, and it links.
-//!   * JTR/JLR: an absolute BYTE address taken from a register; JLR links.
-//! plus RTL, which is not a jump so much as the return half of the two that
+//!   * jez..jmp: 24-bit signed WORD offset, relative to the jump itself.
+//!   * jlw: that same offset, and it links.
+//!   * jtr/jlr: an absolute BYTE address taken from a register; jlr links.
+//! plus rtl, which is not a jump so much as the return half of the two that
 //! link. Nothing here jumps to an address it did not get from a label, an
 //! instruction word or a register: ACC is never a target source, which is what
 //! frees the accumulator to carry an argument in and a result out at the same
@@ -34,14 +34,14 @@
 //!
 //! LR is one slot and every linking jump overwrites it unconditionally, so a
 //! routine that calls anything must move its own incoming link somewhere first.
-//! RLR and WLR are that somewhere: they read and write LR as a double at a
-//! register, so a frame is `WLR [r31, #-8]!` on entry and `RLR [r31], #8` on the
-//! way out. LLR and SLR move LR through a general register instead, which costs
+//! rlr and wlr are that somewhere: they read and write LR as a double at a
+//! register, so a frame is `wlr [r31, #-8]!` on entry and `rlr [r31], #8` on the
+//! way out. llr and slr move LR through a general register instead, which costs
 //! no memory traffic and is enough for nesting that stays shallow.
 //!
 //! The links are not equally safe, and the difference is what each can detect.
-//! RTL traps `JumpLinkEmpty` when LR is 0, so a link that was never armed or was
-//! already spent is caught at the return instead of jumped through. JLR has
+//! rtl traps `JumpLinkEmpty` when LR is 0, so a link that was never armed or was
+//! already spent is caught at the return instead of jumped through. jlr has
 //! nothing to test: it overwrites LR and jumps to whatever its register held.
 //! Nesting depth is the programmer's stack; the ISA checks the slot's emptiness,
 //! never its depth.
@@ -57,7 +57,7 @@
 //! The ISA does not say when PC advances or what it holds while an instruction
 //! runs; that is the VM's step contract, documented at the top of `src/cpu.rs`.
 //! It holds the address of the instruction being executed, which is why a
-//! relative jump and `LPC` can both count from it with no bias.
+//! relative jump and `lpc` can both count from it with no bias.
 //!
 //! Executable memory is not a special case: the instruction word is read through
 //! the same region-tagged path as any load, so PC may point into RAM. That path
@@ -67,11 +67,11 @@
 //! own image is immutable; RAM does not, which is the only reason self-modifying
 //! code is possible.
 //!
-//! LPC is the only instruction that reads PC: it yields the address of the LPC
+//! lpc is the only instruction that reads PC: it yields the address of the lpc
 //! itself, which is what makes position-independent code possible and what a
 //! hand-built relative offset counts from. It is the only way to learn an
-//! address without being handed a label. SLR reads LR and LLR writes it, both
-//! through a general register rather than through memory. HLT stops the run; NOP
+//! address without being handed a label. slr reads LR and llr writes it, both
+//! through a general register rather than through memory. hlt stops the run; nop
 //! is the identity, one word of PC for nothing, which is what makes a
 //! patched-out instruction cheap to leave in place.
 use crate::error::Trap;
@@ -101,7 +101,7 @@ pub enum Instruction {
     // --- I-Type (8-bit Opcode, 24-bit Immediate) ---
     // Note: A 24-bit immediate can only hold values from -8,388,608 to 8,388,607.
     // To load a full 64-bit value, the assembler must use a pseudo-instruction
-    // (e.g., multiple LDI shifts/adds), but the decoded VM instruction only holds i32.
+    // (e.g., multiple ldi shifts/adds), but the decoded VM instruction only holds i32.
     ldi(Imm24),  // [0x01] Load Immediate into ACC (sign-extended to 64-bit)
     addi(Imm24), // [0x02] Wrapping add Immediate to ACC
     subi(Imm24), // [0x03] Wrapping subtract Immediate from ACC
@@ -141,18 +141,18 @@ pub enum Instruction {
 
     // Special register based control flow (no ACC clobbering). The target is
     // read out of Rs1, so ACC is untouched and may carry an argument in or a
-    // result out. JLR also writes PC + 4 into LR -- overwriting the previous
+    // result out. jlr also writes PC + 4 into LR -- overwriting the previous
     // link without complaint, which is why a routine entered this way that calls
-    // again has to save LR first; JTR links nothing at all.
+    // again has to save LR first; jtr links nothing at all.
     jtr(RegId), // [0x40] Jump to address at register
     jlr(RegId), // [0x41] Jump and link to address at register
 
     // --- R-Type (8-bit Opcode, 5-bit Rs1, 19-bit Unused/Sub-op) ---
     lda(RegId),  // [0x50] Load ACC from Register
     sta(RegId),  // [0x51] Store ACC into Register
-    and(RegId),  // [0x52] Bitwise ACC AND Rs1
-    or(RegId),   // [0x53] Bitwise ACC OR Rs1
-    xor(RegId),  // [0x54] Bitwise ACC XOR Rs1
+    and(RegId),  // [0x52] Bitwise ACC and Rs1
+    or(RegId),   // [0x53] Bitwise ACC or Rs1
+    xor(RegId),  // [0x54] Bitwise ACC xor Rs1
     shl(RegId),  // [0x55] Logical/Arithmetic shift left
     shr(RegId),  // [0x56] Logical shift right (unsigned)
     shrs(RegId), // [0x57] Arithmetic shift right (signed)
@@ -163,7 +163,7 @@ pub enum Instruction {
     div(RegId),  // [0x5C] Unsigned divide (quotient -> ACC, rem -> Rs1)
     divs(RegId), // [0x5D] Signed divide (quotient -> ACC, rem -> Rs1)
 
-    // LR specific ops. RLR/WLR take the same {register, pre/post, imm18} operand
+    // LR specific ops. rlr/wlr take the same {register, pre/post, imm18} operand
     // as the memory ops, and adjust the register the same way.
     llr(RegId),      // [0xE0] Load LR from register
     slr(RegId),      // [0xE1] Store LR to register
@@ -171,12 +171,12 @@ pub enum Instruction {
     wlr(RegIdImm18), // [0xE3] Write LR to memory address at register with immediate increment or decrement
 
     // --- Zero-Operand ---
-    // No operand fields. ZERO and NOT rewrite ACC in place; LPC is the only PC
-    // reader and RTL the only return; the module docs cover what RTL tests and
+    // No operand fields. zero and not rewrite ACC in place; lpc is the only PC
+    // reader and rtl the only return; the module docs cover what rtl tests and
     // what LR means when it holds 0.
     zero, // [0xF0] Zero out ACC (ACC = 0)
-    not,  // [0xF1] Bitwise ACC NOT
-    lpc,  // [0xF2] ACC = address of this LPC instruction (PC while it executes)
+    not,  // [0xF1] Bitwise ACC not
+    lpc,  // [0xF2] ACC = address of this lpc instruction (PC while it executes)
     rtl,  // [0xF3] Jump to LR and clear it; LR == 0 traps JumpLinkEmpty
     nop,  // [0xFE] PC += 4 and nothing else
     hlt,  // [0xFF] Halt
@@ -200,7 +200,7 @@ impl Instruction {
         ((word >> 19) & 0x1F) as u8
     }
 
-    /// Splits the 24-bit operand field of a memory op (and of RLR/WLR) into
+    /// Splits the 24-bit operand field of a memory op (and of rlr/wlr) into
     /// three pieces: the 5-bit register index, the pre/post flag, and the
     /// 18-bit signed byte count the register is adjusted by.
     ///

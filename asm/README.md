@@ -25,9 +25,9 @@ decodes to a different instruction, because `decode` is what the VM actually con
 | `ACC`    | 64    | the accumulator: every ALU result lands here, and it is implicit    |
 | `r0`–`r31` | 64  | general purpose; the only operands instructions can name            |
 | `PC`     | 64    | address of the instruction *being executed*, not the next one       |
-| `LR`     | 64    | link register: 0 when empty, `JLW`/`JLR` write `PC + 4`, `RTL` clears it |
+| `LR`     | 64    | link register: 0 when empty, `jlw`/`jlr` write `PC + 4`, `rtl` clears it |
 | `it`     | 64    | instruction budget for the run; no instruction can read or write it |
-| halted   | 1     | set by `HLT`, cleared by the driver before a run                    |
+| halted   | 1     | set by `hlt`, cleared by the driver before a run                    |
 
 All of it is plain `u64`. There is no flags register, no status word, no exception
 mode and **no stack pointer**: signedness is a property of individual instructions
@@ -36,8 +36,8 @@ mode and **no stack pointer**: signedness is a property of individual instructio
 `r31` is not special. `Cpu::new` seeds it with one past the end of RAM, and that is
 the entire extent of the machine's opinion about stacks — an address register that
 starts where a descending stack would begin. A stack exists because a program keeps
-one in a register and moves it with the memory instructions, which is what `WLR`/
-`RLR` and their pre/post flag are for (§3, §6). Nothing checks the depth, nothing
+one in a register and moves it with the memory instructions, which is what `wlr`/
+`rlr` and their pre/post flag are for (§3, §6). Nothing checks the depth, nothing
 reserves the space, and a program's stack and its data share RAM with the machine
 having no opinion about which wins.
 
@@ -45,13 +45,13 @@ having no opinion about which wins.
 everything, so most instructions are 2-address with `ACC` fixed:
 
 ```
-LDA r3      ; ACC = r3
-ADD r5      ; ACC = ACC + r5
-STA r3      ; r3 = ACC
+lda r3      ; ACC = r3
+add r5      ; ACC = ACC + r5
+sta r3      ; r3 = ACC
 ```
 
 Arithmetic is 64-bit and there is no narrower mode. Code that needs 32-bit wraparound
-(ChaCha20, everywhere) masks after each add: `ADD rX` then `AND rMask`, with `rMask`
+(ChaCha20, everywhere) masks after each add: `add rX` then `and rMask`, with `rMask`
 holding `0xFFFF_FFFF` — two operands below 2³² cannot overflow 64 bits, so the mask *is*
 the mod-2³² reduction.
 
@@ -90,7 +90,7 @@ zero-operand     31      24 23                                 0
 register field can never name something that does not exist. 48 opcodes are assigned and
 208 are free; `0x00` is deliberately unassigned and traps — a zero word is a bug (an
 unwritten table entry, a jump into cleared memory), and this machine reports it rather
-than stepping over it. `NOP` is at `0xFE`, next to `HLT`.
+than stepping over it. `nop` is at `0xFE`, next to `hlt`.
 
 ---
 
@@ -100,43 +100,43 @@ than stepping over it. `NOP` is at `0xFE`, next to `HLT`.
 
 | Op  | Mnemonic | Encoding        | Semantics |
 | --- | -------- | --------------- | --------- |
-| 01  | `LDI`    | `01 imm24`      | `ACC = sext(imm)` |
-| 02  | `ADDI`   | `02 imm24`      | `ACC = ACC + sext(imm)` (wrapping) |
-| 03  | `SUBI`   | `03 imm24`      | `ACC = ACC − sext(imm)` (wrapping) |
-| 04  | `MULI`   | `04 imm24`      | `ACC = ACC × sext(imm)` (wrapping, low 64 bits) |
-| 05  | `DIVI`   | `05 imm24`      | `ACC = (i64)ACC ÷ (i64)imm`; **`imm == 0` gives 0** |
+| 01  | `ldi`    | `01 imm24`      | `ACC = sext(imm)` |
+| 02  | `addi`   | `02 imm24`      | `ACC = ACC + sext(imm)` (wrapping) |
+| 03  | `subi`   | `03 imm24`      | `ACC = ACC − sext(imm)` (wrapping) |
+| 04  | `muli`   | `04 imm24`      | `ACC = ACC × sext(imm)` (wrapping, low 64 bits) |
+| 05  | `divi`   | `05 imm24`      | `ACC = (i64)ACC ÷ (i64)imm`; **`imm == 0` gives 0** |
 
-The instruction can express −8,388,608 … 8,388,607, and `LDI #-1` really is all ones
+The instruction can express −8,388,608 … 8,388,607, and `ldi #-1` really is all ones
 because the immediate is sign-extended.
 
 **The assembler's window is wider than the instruction's, and that aliases.** customasm's
 `{imm: i24}` accepts any literal whose bit pattern fits in 24 bits — −8,388,608 …
 16,777,215 — and encodes the low 24 bits, which the VM then sign-extends. So
-`LDI #0x800000` really is −8,388,608, and `LDI #0xFFFFFF` is **−1**, not 16,777,215: it
-assembles to the same word as `LDI #-1`. Anything outside that window is refused with
+`ldi #0x800000` really is −8,388,608, and `ldi #0xFFFFFF` is **−1**, not 16,777,215: it
+assembles to the same word as `ldi #-1`. Anything outside that window is refused with
 "argument is out of range for type `i24`". Write negatives as negatives.
 
 ### Relative jumps — `I-type`, signed 24-bit **word** offset
 
 | Op  | Mnemonic | Taken when | Links |
 | --- | -------- | ---------- | ----- |
-| 20  | `JEZ`    | `ACC == 0` | no |
-| 21  | `JNZ`    | `ACC != 0` | no |
-| 22  | `JGZ`    | `(i64)ACC > 0` | no |
-| 23  | `JLZ`    | `(i64)ACC < 0` | no |
-| 24  | `JMP`    | always | no |
-| 25  | `JLW`    | always | **yes**: `LR = PC + 4` |
+| 20  | `jez`    | `ACC == 0` | no |
+| 21  | `jnz`    | `ACC != 0` | no |
+| 22  | `jgz`    | `(i64)ACC > 0` | no |
+| 23  | `jlz`    | `(i64)ACC < 0` | no |
+| 24  | `jmp`    | always | no |
+| 25  | `jlw`    | always | **yes**: `LR = PC + 4` |
 
 Target = `PC + imm × 4`, where `PC` is the jump's *own* address (it still holds that while
 the instruction runs). Reach is −8,388,608 … 8,388,607 words, about ±32 MiB. The assembler
 computes the same expression from `$`, so neither side needs a bias, and a not-taken jump
 is an ordinary fall-through to `PC + 4`.
 
-`JGZ`/`JLZ` are the only signed tests. `LDI #-1` therefore reads as *less than zero* to
-them while `JEZ`/`JNZ` only look at the bits.
+`jgz`/`jlz` are the only signed tests. `ldi #-1` therefore reads as *less than zero* to
+them while `jez`/`jnz` only look at the bits.
 
-`JLW` is the whole of a leaf call: it writes the address of the word after itself into
-`LR`, then branches. `RTL` is the return (§3, zero-operand). Neither touches `ACC`, so a
+`jlw` is the whole of a leaf call: it writes the address of the word after itself into
+`LR`, then branches. `rtl` is the return (§3, zero-operand). Neither touches `ACC`, so a
 leaf can take its argument in `ACC` and hand its result back the same way.
 
 ### Memory — `R-type` plus a pre/post flag and an 18-bit immediate
@@ -149,171 +149,171 @@ address in `Rs1` and then applies `imm18` to `Rs1` on the side the flag selects:
 
 | Op  | Mnemonic | Access |
 | --- | -------- | ------ |
-| 30  | `RMB`    | `ACC = zero_extend(u8[Rs1])` |
-| 31  | `RMBS`   | `ACC = sign_extend(i8[Rs1])` |
-| 32  | `RMH`    | `ACC = zero_extend(u16[Rs1])` |
-| 33  | `RMHS`   | `ACC = sign_extend(i16[Rs1])` |
-| 34  | `RMW`    | `ACC = zero_extend(u32[Rs1])` |
-| 35  | `RMWS`   | `ACC = sign_extend(i32[Rs1])` |
-| 36  | `RMD`    | `ACC = u64[Rs1]` |
-| 37  | `WMB`    | `u8[Rs1]  = ACC & 0xFF` |
-| 38  | `WMH`    | `u16[Rs1] = ACC & 0xFFFF` |
-| 39  | `WMW`    | `u32[Rs1] = ACC & 0xFFFF_FFFF` |
-| 3A  | `WMD`    | `u64[Rs1] = ACC` |
+| 30  | `rmb`    | `ACC = zero_extend(u8[Rs1])` |
+| 31  | `rmbs`   | `ACC = sign_extend(i8[Rs1])` |
+| 32  | `rmh`    | `ACC = zero_extend(u16[Rs1])` |
+| 33  | `rmhs`   | `ACC = sign_extend(i16[Rs1])` |
+| 34  | `rmw`    | `ACC = zero_extend(u32[Rs1])` |
+| 35  | `rmws`   | `ACC = sign_extend(i32[Rs1])` |
+| 36  | `rmd`    | `ACC = u64[Rs1]` |
+| 37  | `wmb`    | `u8[Rs1]  = ACC & 0xFF` |
+| 38  | `wmh`    | `u16[Rs1] = ACC & 0xFFFF` |
+| 39  | `wmw`    | `u32[Rs1] = ACC & 0xFFFF_FFFF` |
+| 3A  | `wmd`    | `u64[Rs1] = ACC` |
 
 Multi-byte accesses must be aligned to their own width or they trap `MisalignedAccess`
 (§5). Loads never sign-extend unless the mnemonic ends in `S`; stores truncate.
 
-The immediate is a *byte* count, not an index and not a scale: `RMD [r5], #1` walks by one
+The immediate is a *byte* count, not an index and not a scale: `rmd [r5], #1` walks by one
 byte even though a double is eight wide, and the stride that matches the width is the
 program's to state. Four spellings, and three of them are one word:
 
 | Source | Flag | Meaning |
 | ------ | ---- | ------- |
-| `RMD r21` | post | alias for `RMD [r21]`, kept so a plain access stays terse |
-| `RMD [r21]` | post | access at r21, move nothing |
-| `RMD [r21], #8` | post | access at r21, then `r21 += 8` |
-| `RMD [r21, #-8]!` | pre | `r21 -= 8`, then access at r21 |
+| `rmd r21` | post | alias for `rmd [r21]`, kept so a plain access stays terse |
+| `rmd [r21]` | post | access at r21, move nothing |
+| `rmd [r21], #8` | post | access at r21, then `r21 += 8` |
+| `rmd [r21, #-8]!` | pre | `r21 -= 8`, then access at r21 |
 
 The brackets and the `!` are the assembler's spelling, borrowed from ARM64's
 `[sp, #-16]!` / `[sp], #16`; only the flag bit is encoded. This is the instruction pair
 that makes a stack cheap:
 
 ```
-        WLR [r31, #-8]!         ; push: r31 -= 8, then mem[r31] = LR
-        RLR [r31], #8           ; pop:  LR = mem[r31], then r31 += 8
+        wlr [r31, #-8]!         ; push: r31 -= 8, then mem[r31] = LR
+        rlr [r31], #8           ; pop:  LR = mem[r31], then r31 += 8
 ```
 
 ### Register-based control flow — `R-type`
 
 | Op  | Mnemonic | Semantics |
 | --- | -------- | --------- |
-| 40  | `JTR`    | jump to the byte address in `Rs1`; no link |
-| 41  | `JLR`    | `LR = PC + 4`, then jump to the byte address in `Rs1` |
+| 40  | `jtr`    | jump to the byte address in `Rs1`; no link |
+| 41  | `jlr`    | `LR = PC + 4`, then jump to the byte address in `Rs1` |
 
 The target comes from a register, so **neither touches `ACC`** — an argument can ride in
-and a result can ride out. `JLR` is a call to a target computed at runtime (a jump table,
-a handler, a frame-relative return); `JTR` is the same jump without the link.
+and a result can ride out. `jlr` is a call to a target computed at runtime (a jump table,
+a handler, a frame-relative return); `jtr` is the same jump without the link.
 
 Neither validates its target: a misaligned or out-of-region address is caught by the next
-fetch, one instruction later, with `LR` already written. `JLR` overwrites `LR`
+fetch, one instruction later, with `LR` already written. `jlr` overwrites `LR`
 unconditionally, so a routine entered this way that calls anything must save `LR` first.
 
 ```
-        LDI #routine            ; the target has to live in a register
-        STA r2
-        JLR r2                  ; LR = PC+4, jump
+        ldi #routine            ; the target has to live in a register
+        sta r2
+        jlr r2                  ; LR = PC+4, jump
 ```
 
 ### Register ALU and transfers — `R-type`
 
 | Op  | Mnemonic | Semantics |
 | --- | -------- | --------- |
-| 50  | `LDA`    | `ACC = Rs1` |
-| 51  | `STA`    | `Rs1 = ACC` |
-| 52  | `AND`    | `ACC &= Rs1` |
-| 53  | `OR`     | `ACC = ACC OR Rs1` |
-| 54  | `XOR`    | `ACC ^= Rs1` |
-| 55  | `SHL`    | `ACC <<= Rs1` (count > 63 traps `IllegalOperand`) |
-| 56  | `SHR`    | `ACC >>= Rs1`, logical |
-| 57  | `SHRS`   | `ACC = (i64)ACC >> Rs1`, arithmetic (count > 63 traps) |
-| 58  | `ADD`    | `ACC = ACC + Rs1` (wrapping) |
-| 59  | `SUB`    | `ACC = ACC − Rs1` (wrapping) |
-| 5A  | `MUL`    | 128-bit product: `ACC = low`, **`Rs1 = high`** |
-| 5B  | `MULS`   | signed 128-bit product: `ACC = low`, **`Rs1 = high`** |
-| 5C  | `DIV`    | `ACC = ACC ÷ Rs1`, **`Rs1 = ACC mod Rs1`**; `Rs1 == 0` → both 0 |
-| 5D  | `DIVS`   | signed: `ACC = quotient`, **`Rs1 = remainder`**; `Rs1 == 0` → both 0 |
+| 50  | `lda`    | `ACC = Rs1` |
+| 51  | `sta`    | `Rs1 = ACC` |
+| 52  | `and`    | `ACC &= Rs1` |
+| 53  | `or`     | `ACC = ACC or Rs1` |
+| 54  | `xor`    | `ACC ^= Rs1` |
+| 55  | `shl`    | `ACC <<= Rs1` (count > 63 traps `IllegalOperand`) |
+| 56  | `shr`    | `ACC >>= Rs1`, logical |
+| 57  | `shrs`   | `ACC = (i64)ACC >> Rs1`, arithmetic (count > 63 traps) |
+| 58  | `add`    | `ACC = ACC + Rs1` (wrapping) |
+| 59  | `sub`    | `ACC = ACC − Rs1` (wrapping) |
+| 5A  | `mul`    | 128-bit product: `ACC = low`, **`Rs1 = high`** |
+| 5B  | `muls`   | signed 128-bit product: `ACC = low`, **`Rs1 = high`** |
+| 5C  | `div`    | `ACC = ACC ÷ Rs1`, **`Rs1 = ACC mod Rs1`**; `Rs1 == 0` → both 0 |
+| 5D  | `divs`   | signed: `ACC = quotient`, **`Rs1 = remainder`**; `Rs1 == 0` → both 0 |
 
 Shift counts travel in a register, so a shift constant costs a register and two
-instructions (`LDI #16; STA r1` … `SHL r1`). Four instructions here destroy `Rs1`:
-`MUL`, `MULS`, `DIV`, `DIVS`. Plan register allocation around that.
+instructions (`ldi #16; sta r1` … `shl r1`). Four instructions here destroy `Rs1`:
+`mul`, `muls`, `div`, `divs`. Plan register allocation around that.
 
 ### Link register ops — `R-type` (two of them) and the same memory operand
 
 | Op  | Mnemonic | Semantics |
 | --- | -------- | --------- |
-| E0  | `LLR`    | `LR = Rs1` |
-| E1  | `SLR`    | `Rs1 = LR` |
-| E2  | `RLR`    | `LR = u64[Rs1]`, with the pre/post adjustment |
-| E3  | `WLR`    | `u64[Rs1] = LR`, with the pre/post adjustment |
+| E0  | `llr`    | `LR = Rs1` |
+| E1  | `slr`    | `Rs1 = LR` |
+| E2  | `rlr`    | `LR = u64[Rs1]`, with the pre/post adjustment |
+| E3  | `wlr`    | `u64[Rs1] = LR`, with the pre/post adjustment |
 
-Read the mnemonics as load-LR and store-LR: `LLR` loads `LR` *from* `Rs1`, `SLR` stores
+Read the mnemonics as load-LR and store-LR: `llr` loads `LR` *from* `Rs1`, `slr` stores
 `LR` *into* `Rs1`. `Rs1` is the source of the first and the destination of the second.
-`RLR`/`WLR` take the same `{Rs1, pre/post, imm18}` operand as the memory ops, and a
+`rlr`/`wlr` take the same `{Rs1, pre/post, imm18}` operand as the memory ops, and a
 double needs an 8-aligned address.
 
 These four exist for exactly one job: `LR` is a single slot, so a routine that calls
-anything has to move its incoming link somewhere. `SLR`/`LLR` do it through a register,
-which costs nothing and covers shallow nesting. `WLR`/`RLR` do it through memory, which
+anything has to move its incoming link somewhere. `slr`/`llr` do it through a register,
+which costs nothing and covers shallow nesting. `wlr`/`rlr` do it through memory, which
 is what makes a real stack (§6).
 
 ```
-        SLR r30                 ; save the incoming link in a register
-        JLW inner               ; this clobbers LR
-        LLR r30                 ; put it back
-        RTL
+        slr r30                 ; save the incoming link in a register
+        jlw inner               ; this clobbers LR
+        llr r30                 ; put it back
+        rtl
 ```
 
 ### Zero-operand
 
 | Op  | Mnemonic | Semantics |
 | --- | -------- | --------- |
-| F0  | `ZERO`   | `ACC = 0` |
-| F1  | `NOT`    | `ACC = !ACC` |
-| F4  | `LPC`    | `ACC = address of this LPC instruction` |
-| F5  | `RTL`    | jump to `LR`, then `LR = 0`; `LR == 0` traps `JumpLinkEmpty` |
-| FE  | `NOP`    | `PC += 4` and nothing else |
-| FF  | `HLT`    | stop; `PC` advances past it like any other instruction |
+| F0  | `zero`   | `ACC = 0` |
+| F1  | `not`    | `ACC = !ACC` |
+| F4  | `lpc`    | `ACC = address of this lpc instruction` |
+| F5  | `rtl`    | jump to `LR`, then `LR = 0`; `LR == 0` traps `JumpLinkEmpty` |
+| FE  | `nop`    | `PC += 4` and nothing else |
+| FF  | `hlt`    | stop; `PC` advances past it like any other instruction |
 
-`LPC` is the only instruction that reads `PC`, and it yields its own address — the same
+`lpc` is the only instruction that reads `PC`, and it yields its own address — the same
 base the relative jumps count from, which is what makes position-independent code
-possible (§6). `RTL` is the return half of `JLW` and `JLR`: it jumps to the byte address
+possible (§6). `rtl` is the return half of `jlw` and `jlr`: it jumps to the byte address
 in `LR` and then clears it, so one link buys exactly one return. 0x00 is unassigned, and
 `0xF2`, `0xF3` and `0xF6`–`0xF8` are unassigned now too — they belonged to a previous
 control-flow layout, and a source that still says `JTA` or `RET` fails to assemble rather
 than building something else.
 
-`NOP` costs one word and one tick; it is what you leave behind when a patch removes an
+`nop` costs one word and one tick; it is what you leave behind when a patch removes an
 instruction but not its slot.
 
 ---
 
 ## 4. Semantics that bite
 
-- **Signedness is per instruction, not per register.** `JGZ`, `JLZ`, `SHRS`, `MULS`,
-  `DIVS` and `DIVI` reinterpret the same bits as `i64`. Everything else is unsigned or
-  wrapping. Adding `LDI #-1` then `SUB` leaves bits that `JGZ` reports as negative,
+- **Signedness is per instruction, not per register.** `jgz`, `jlz`, `shrs`, `muls`,
+  `divs` and `divi` reinterpret the same bits as `i64`. Everything else is unsigned or
+  wrapping. Adding `ldi #-1` then `sub` leaves bits that `jgz` reports as negative,
   because in two's complement they are.
-- **Arithmetic wraps, silently.** `ADD`/`SUB`/`MUL` and the immediate forms have no
+- **Arithmetic wraps, silently.** `add`/`sub`/`mul` and the immediate forms have no
   overflow trap and no flags, so overflow detection is your code's job (compare before
-  and after, or widen with `MUL` before truncating).
-- **Division by zero is 0, not a trap.** `DIV`/`DIVS` zero *both* `ACC` and `Rs1`; `DIVI`
-  zeroes `ACC` only. `DIVS` also follows the host: `i64::MIN / -1` yields `i64::MIN`,
+  and after, or widen with `mul` before truncating).
+- **Division by zero is 0, not a trap.** `div`/`divs` zero *both* `ACC` and `Rs1`; `divi`
+  zeroes `ACC` only. `divs` also follows the host: `i64::MIN / -1` yields `i64::MIN`,
   remainder 0. Check the divisor yourself if either case matters.
-- **`MUL`/`DIV` clobber `Rs1`** with the high half or the remainder. The operand is not
+- **`mul`/`div` clobber `Rs1`** with the high half or the remainder. The operand is not
   preserved, so a loop that multiplies repeatedly needs a spare register.
 - **A shift count above 63 traps** `IllegalOperand` — it is not masked and not saturated.
-  Counts are `u64`, so a negative count is unrepresentable; `SHRS` is what makes a value
+  Counts are `u64`, so a negative count is unrepresentable; `shrs` is what makes a value
   negative, not the count.
-- **Only `RTL` can fail as a branch.** It tests `LR` against 0 before jumping, so an
+- **Only `rtl` can fail as a branch.** It tests `LR` against 0 before jumping, so an
   never-armed or already-spent link traps `JumpLinkEmpty`. Nothing else tests anything:
-  `JTR`, `JLR` and `JLW` accept any target, and a bad one is caught by the next fetch,
-  one instruction later. `JLR`/`JLW` also overwrite `LR` without looking at it, so a
+  `jtr`, `jlr` and `jlw` accept any target, and a bad one is caught by the next fetch,
+  one instruction later. `jlr`/`jlw` also overwrite `LR` without looking at it, so a
   clobbered link is not a fault — it is a wrong jump on the next return.
 - **The pre/post adjustment happens before the access is attempted**, in both modes, and
   wrapping. A faulting load or store therefore leaves the pointer already moved, which is
   what the state dump after the trap shows. With `pre` that move is the only thing that
   happened; with `post` it is the access that failed and the pointer moved anyway.
 - **Immediate literals alias past the signed maximum.** `#`-immediates accept every bit
-  pattern of their field, so `LDI #0xFFFFFF` is −1 and `LDI #0x800000` is −8,388,608. The
+  pattern of their field, so `ldi #0xFFFFFF` is −1 and `ldi #0x800000` is −8,388,608. The
   memory operand is worse: `#0x3FFFF` is −1 and `#0x20000` is −131,072. `artisa.inc`
   asserts the memory window (−131,072 … 131,071) precisely because 18 bits is small enough
   to overrun by accident; the `i24` window is not asserted and is documented instead.
   Anything wider than a field has to be built at runtime (§7).
 - **An instruction fetch is a 4-byte read at `PC`**, so a jump target that is not a
   multiple of 4 is `MisalignedAccess` on the *next* step, with the jump already taken.
-- **`PC` is the current instruction, not the next.** Relative jumps count from it, `LPC`
-  reads it, and the link written by `JLW`/`JLR` is `PC + 4`. Nothing anywhere compensates
+- **`PC` is the current instruction, not the next.** Relative jumps count from it, `lpc`
+  reads it, and the link written by `jlw`/`jlr` is `PC + 4`. Nothing anywhere compensates
   with `− 4`.
 
 ---
@@ -330,13 +330,13 @@ instruction but not its slot.
 | 0x02 | MMIO   | device slots    | slot = bits 55..48, device offset = low 48 bits |
 | else | —      | —               | `BusFault` |
 
-- **A label is a ROM offset**, i.e. an address with tag 0, so `LDI #msg` produces a value
+- **A label is a ROM offset**, i.e. an address with tag 0, so `ldi #msg` produces a value
   the memory instructions accept directly.
 - **RAM starts at `0x0100_0000_0000_0000`** and `r31` arrives holding one past its end
   (`0x0100_0000_1000_0000` with the 256 MiB `main` builds). That address traps
   `OutOfBoundAccess` on first touch — it is the first byte *past* the window — so a program
   that wants a stack either steps `r31` down once, or starts every frame with a `pre` push
-  such as `WLR [r31, #-8]!`, which moves before it stores and therefore lands the first
+  such as `wlr [r31, #-8]!`, which moves before it stores and therefore lands the first
   slot just inside RAM. Nothing checks the other end: a frame that walks below the RAM base
   is refused by `Memory`, so deep recursion dies as `BusFault` (the address wraps into ROM's
   tag) rather than as a stack-specific trap.
@@ -349,7 +349,7 @@ instruction but not its slot.
   trap `BusFault`, an access at or past the device's `size()` traps `OutOfBoundAccess` in
   `Memory` before the device is called, and an empty slot is `OutOfBoundAccess` too.
 - **ROM is immutable, RAM is not**, which is the only reason self-modifying code works:
-  stage instructions into RAM and `JTR` to them.
+  stage instructions into RAM and `jtr` to them.
 
 ---
 
@@ -360,11 +360,11 @@ common source of mystery jumps.
 
 | Family            | Opcodes       | Unit  | Base                    | Target comes from     |
 | ----------------- | ------------- | ----- | ----------------------- | --------------------- |
-| relative          | `JEZ`–`JMP`   | words | the jump's own address  | instruction immediate |
-| relative, linking | `JLW`         | words | the jump's own address  | instruction immediate |
-| register          | `JTR`         | bytes | —                       | a register            |
-| register, linking | `JLR`         | bytes | —                       | a register            |
-| return            | `RTL`         | bytes | —                       | `LR`                  |
+| relative          | `jez`–`jmp`   | words | the jump's own address  | instruction immediate |
+| relative, linking | `jlw`         | words | the jump's own address  | instruction immediate |
+| register          | `jtr`         | bytes | —                       | a register            |
+| register, linking | `jlr`         | bytes | —                       | a register            |
+| return            | `rtl`         | bytes | —                       | `LR`                  |
 
 No jump takes its target from `ACC`. That is the deliberate part: the accumulator stays
 free to carry an argument in and a result out, which is what the previous `JTA`/`JRA`
@@ -377,28 +377,28 @@ link goes* rather than a choice of instruction:
 
 | Routine is… | Call | Save the incoming link | Return |
 | ----------- | ---- | ---------------------- | ------ |
-| a leaf (calls nothing) | `JLW f` / `JLR r2` | nothing to save | `RTL` |
-| shallow-nested | `JLW f` / `JLR r2` | `SLR r30`, restore with `LLR r30` | `RTL` |
-| arbitrarily nested | `JLW f` / `JLR r2` | `WLR [r31, #-8]!`, restore with `RLR [r31], #8` | `RTL` |
+| a leaf (calls nothing) | `jlw f` / `jlr r2` | nothing to save | `rtl` |
+| shallow-nested | `jlw f` / `jlr r2` | `slr r30`, restore with `llr r30` | `rtl` |
+| arbitrarily nested | `jlw f` / `jlr r2` | `wlr [r31, #-8]!`, restore with `rlr [r31], #8` | `rtl` |
 
 ```
         ; leaf
-        LDI #0x1234
-        JLW putc                ; ACC carries the argument; LR = PC+4
+        ldi #0x1234
+        jlw putc                ; ACC carries the argument; LR = PC+4
 putc:
-        WMB [r0]                ; print it
-        RTL                     ; back to the word after the JLW
+        wmb [r0]                ; print it
+        rtl                     ; back to the word after the jlw
 ```
 
 ```
         ; nested: the push is one instruction and does not touch ACC
 outer:
-        WLR [r31, #-8]!         ; r31 -= 8, then mem[r31] = LR
+        wlr [r31, #-8]!         ; r31 -= 8, then mem[r31] = LR
         ...
-        JLW inner               ; clobbers LR, which is why the push exists
+        jlw inner               ; clobbers LR, which is why the push exists
         ...
-        RLR [r31], #8           ; LR = mem[r31], then r31 += 8
-        RTL
+        rlr [r31], #8           ; LR = mem[r31], then r31 += 8
+        rtl
 ```
 
 Both halves of the frame are one instruction, and neither touches `ACC`, so an argument
@@ -407,49 +407,49 @@ push: it moves `r31` before storing, which is exactly what makes `r31`'s initial
 "one past the end of RAM" value usable as an empty-stack mark.
 
 What the ISA does *not* do: check depth. An unbalanced pop reads a slot the stack never
-wrote — zeros in a fresh RAM — and the `RTL` after it traps `JumpLinkEmpty`, which is the
+wrote — zeros in a fresh RAM — and the `rtl` after it traps `JumpLinkEmpty`, which is the
 same fault an empty `LR` produces, one instruction later. A push below the base of RAM is
 refused by `Memory` as `BusFault`. Deep recursion is the programmer's bookkeeping, not the
 machine's.
 
 ### Position independence
 
-`LPC` is the only way to read `PC`, and its value is the address of the `LPC` itself — the
-same base the relative jumps use. `LPC; SUBI #8` gives the word before the `LPC`,
-`LPC; ADDI #12` the word after. There is no other way to learn an address without being
+`lpc` is the only way to read `PC`, and its value is the address of the `lpc` itself — the
+same base the relative jumps use. `lpc; subi #8` gives the word before the `lpc`,
+`lpc; addi #12` the word after. There is no other way to learn an address without being
 handed a label.
 
 ---
 
 ## 7. Loading constants and addresses
 
-`LDI` can express 24 bits signed (−8,388,608 … 8,388,607). Anything wider is assembled:
+`ldi` can express 24 bits signed (−8,388,608 … 8,388,607). Anything wider is assembled:
 
 ```
 ; ACC = 0x0200_0000_0000_0000  (the StdoutDevice character register)
-    LDI #56                 ; ACC = 56, a shift count
-    STA r1
-    LDI #2                  ; ACC = 2
-    SHL r1                  ; ACC = 2 << 56
+    ldi #56                 ; ACC = 56, a shift count
+    sta r1
+    ldi #2                  ; ACC = 2
+    shl r1                  ; ACC = 2 << 56
 ```
 
 or read out of a `#d64` blob, which costs three instructions and no register:
 
 ```
-    LDI #dev_reg            ; label of the constant, aligned to 8
-    STA r31
-    RMD [r31]               ; ACC = 0x0200_0000_0000_0000
+    ldi #dev_reg            ; label of the constant, aligned to 8
+    sta r31
+    rmd [r31]               ; ACC = 0x0200_0000_0000_0000
 ```
 
 Cheap idioms worth remembering:
 
 | Want | Do |
 | ---- | -- |
-| all ones | `LDI #-1` (sign extension) |
-| `0xFFFF_FFFF` | `LDI #-1` then `SHR` by a register holding 32 |
-| any small negative | `LDI #-n` — immediates sign-extend, so `ADDI #-1` decrements |
-| a 64-bit address | shift into place, or `RMD [r31]` a `#d64` from ROM |
-| `RAM base + off` | build the base once, `ADDI #off` (offsets are small and positive) |
+| all ones | `ldi #-1` (sign extension) |
+| `0xFFFF_FFFF` | `ldi #-1` then `shr` by a register holding 32 |
+| any small negative | `ldi #-n` — immediates sign-extend, so `addi #-1` decrements |
+| a 64-bit address | shift into place, or `rmd [r31]` a `#d64` from ROM |
+| `RAM base + off` | build the base once, `addi #off` (offsets are small and positive) |
 
 ---
 
@@ -478,8 +478,8 @@ cargo run --release -- asm/examples/collatz.bin # run it
 #include "../artisa.inc"        ; path is relative to this file
 
 start:
-    LDI #1
-    HLT
+    ldi #1
+    hlt
 
 ; --- data ---
 #align 32                       ; #align counts BITS: 32 bits = 4 bytes
@@ -494,8 +494,8 @@ table:
 | `#bankdef rom { #bits 8; #outp 0 }` | 8-bit output units from address 0: labels are byte offsets |
 | ``#subruledef reg { r{n: u5} => n`5 }`` | `r0`–`r31` in the 5-bit field; `r32` is an assembly error |
 | ``#subruledef memop`` | the four memory spellings: `rN`, `[rN]`, `[rN], #imm`, `[rN, #imm]!` |
-| ``LDI #{imm: i24} => $le(0x01`8 @ imm`24)`` | opcode then immediate, little-endian |
-| ``JMP {target: u32} => offset = (target - $) / 4`` | word offset from `$`, via a `$assert`ed range |
+| ``ldi #{imm: i24} => $le(0x01`8 @ imm`24)`` | opcode then immediate, little-endian |
+| ``jmp {target: u32} => offset = (target - $) / 4`` | word offset from `$`, via a `$assert`ed range |
 
 `$` is the address of the instruction being assembled. Jumps are emitted as
 `(target - $) / 4`, which is exactly what the VM computes at runtime, and the memory
@@ -514,10 +514,10 @@ operand is `(Rs1 << 19) | (pre << 18) | imm18`, which is exactly what `decode_ri
   integer division, so an unaligned label silently assembles a jump into the middle of a
   word — usually an `IllegalInstruction` or `MisalignedAccess` at the next fetch. Only the
   −8,388,608 … 8,388,607-word range is asserted.
-- **Widen an immediate.** `LDI #0x01000000` is an error ("argument is out of range for type
+- **Widen an immediate.** `ldi #0x01000000` is an error ("argument is out of range for type
   `i24`"), never a truncation; values between `0x800000` and `0xFFFFFF` assemble and turn
   negative, which §3 and §4 explain. The memory operand has the same trap one bit lower:
-  its window is −131,072 … 131,071, and `artisa.inc` asserts it, so `RMD [r5], #0x20000`
+  its window is −131,072 … 131,071, and `artisa.inc` asserts it, so `rmd [r5], #0x20000`
   is an assembly error rather than a silent `−131072`.
 - **Provide pseudo-instructions, a stack, or register allocation.** What you write is what
   the machine gets.
@@ -540,7 +540,7 @@ so every multi-byte literal is wrapped in `$le(...)` with a width suffix:
     #d64 $le(0x0100000000000000`64)
 ```
 
-Without `$le`, `#d32 0x04030201` stores `04 03 02 01` and `RMW` hands back `0x01020304` —
+Without `$le`, `#d32 0x04030201` stores `04 03 02 01` and `rmw` hands back `0x01020304` —
 a byte-swapped value that still looks like data. Strings (`#d "…"`) need no wrapper, and
 the same applies to a raw instruction word: `#d32 0xF8FF2F36` is the word `0x362FFFF8` on
 the bus.
@@ -553,21 +553,21 @@ link, no runtime cost:
 ```
 #ruledef {
     load32 {r: reg}, {v: u32} => asm {
-        LDI #{v}            ; #{capture} substitutes a number into an immediate
-        STA {r}
+        ldi #{v}            ; #{capture} substitutes a number into an immediate
+        sta {r}
     }
 }
 
-    load32 r3, 0x1000       ; expands to LDI #0x1000 / STA r3
+    load32 r3, 0x1000       ; expands to ldi #0x1000 / sta r3
     load32 r4, table+2      ; expressions are fine at the call site
 ```
 
 Two limits, both verified against customasm 0.14: `#{…}` is a *substitution*, not an
 expression — `#{v + 4}` does not parse, and `#{label}` is read as the name of a capture
 that does not exist — so anything the macro cannot derive from its arguments is computed
-at the call site. customasm itself matches mnemonics without regard to case (`ldi #1`
-assembles the same word); the examples keep ISA mnemonics uppercase and macros lowercase
-to make the difference visible at a glance.
+at the call site. customasm itself matches mnemonics without regard to case — `ldi #1` and
+`LDI #1` assemble the same word — but the convention here is lowercase throughout, so case
+never has to distinguish an instruction from a macro and nobody reaches for Shift.
 
 ---
 
@@ -578,7 +578,7 @@ to make the difference visible at a glance.
 | `IllegalInstruction` | an unassigned opcode (including `0x00`, and the retired `0xF2`/`0xF3`/`0xF6`–`0xF8`) |
 | `IllegalOperand` | a shift count above 63 (also a malformed register index, unreachable via the assembler) |
 | `JumpRelativeToBeyondAddress` | never, on the current path: `jump_relative_if` uses `checked_add_signed`, and the 24-bit offset cannot reach past a 64-bit address space |
-| `JumpLinkEmpty` | `RTL` with `LR == 0`: no `JLW`/`JLR` has run, or the link was already spent |
+| `JumpLinkEmpty` | `rtl` with `LR == 0`: no `jlw`/`jlr` has run, or the link was already spent |
 | `OutOfBoundAccess` | past the end of ROM or RAM, past the last device slot, or at/past a device's `size()` |
 | `BusFault` | an unassigned region, a store into ROM, or a device that refuses |
 | `MisalignedAccess` | a load, store or instruction fetch off its width boundary |
@@ -616,6 +616,6 @@ cargo run --release -- asm/examples/foo.bin      # dump + stdout
 - **Instruction count**: bisect the budget. `-c N` traps once the Nth instruction has been
   spent, so the smallest `N` that completes is the exact number of instructions executed —
   that is how the counts quoted in the example headers were measured.
-- **Budget, not time.** Every instruction costs exactly one tick, branches and `HLT`
-  included, so a taken `JMP #0` burns the budget instead of hanging. There is no cycle
+- **Budget, not time.** Every instruction costs exactly one tick, branches and `hlt`
+  included, so a taken `jmp #0` burns the budget instead of hanging. There is no cycle
   model per instruction — the budget is the only measure.

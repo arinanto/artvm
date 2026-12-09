@@ -9,7 +9,7 @@
 //! places write `PC` and both are in the loop, never inside an instruction arm:
 //!
 //!   * `NextStep::Continue` -> `PC += 4`, the fall-through every instruction but
-//!     a taken jump wants. `HLT` is one of them, which is why the dump ends one
+//!     a taken jump wants. `hlt` is one of them, which is why the dump ends one
 //!     word past the halt.
 //!   * `NextStep::Jump(addr)` -> `PC = addr` verbatim. `addr` arrives as an
 //!     absolute byte address, already scaled from a word offset on the relative
@@ -18,27 +18,27 @@
 //!
 //! Because `PC` still points at the instruction while it runs, a relative jump
 //! adds its word offset to its own address -- the same base `asm/artisa.inc`
-//! computes from `$`, so neither side needs a bias. `LPC` reads that same value.
+//! computes from `$`, so neither side needs a bias. `lpc` reads that same value.
 //! Nothing here subtracts 4.
 //!
 //! "The loop is the only writer of `PC`" is not the same claim as "a step
 //! changes nothing else". Three kinds of arm have side effects the loop does not
-//! see: the linking jumps (`JLW`, `JLR`) write `LR` with `PC + 4` before they
-//! branch, `RTL` clears `LR` as it returns, and every memory op moves its address
+//! see: the linking jumps (`jlw`, `jlr`) write `LR` with `PC + 4` before they
+//! branch, `rtl` clears `LR` as it returns, and every memory op moves its address
 //! register through `indexed_addr`. So `NextStep` says only where to go next, and
 //! a branch is never a state-free step.
 //!
-//! JTR, JLR, JLW and RTL branch without touching `ACC` at all. `LR` is one slot
-//! and the only return state there is, so `RTL` tests it before jumping: 0 means
+//! jtr, jlr, jlw and rtl branch without touching `ACC` at all. `LR` is one slot
+//! and the only return state there is, so `rtl` tests it before jumping: 0 means
 //! no link, which traps `JumpLinkEmpty` rather than jumping to whatever the slot
 //! holds. That is the only branch in the ISA that can fail *as* a branch; every
 //! other one is unchecked and is caught, if at all, by the next fetch.
 //!
-//! `LR == 0` is a trustworthy sentinel because `JLW` and `JLR` write `PC + 4` and
+//! `LR == 0` is a trustworthy sentinel because `jlw` and `jlr` write `PC + 4` and
 //! a fetched `PC` is a ROM or RAM address, so no real link can be 0. There is no
 //! equivalent for nesting: `LR` holds one link, the ISA has no stack pointer, and
 //! r31 is only a convention -- so depth is the programmer's business, and saving
-//! `LR` is `WLR`/`RLR` (through memory) or `SLR`/`LLR` (through a register).
+//! `LR` is `wlr`/`rlr` (through memory) or `slr`/`llr` (through a register).
 //!
 //! `indexed_addr` is the one place the pre/post flag means anything. It computes
 //! the address *and* moves the register, in that order of decision: the register
@@ -114,9 +114,9 @@ pub struct Cpu<'a> {
     registers: [u64; 32],   // R0 to R31
     memory: &'a mut Memory, // Byte-addressable main memory (e.g., initialized to a fixed size like 65536)
     pc: u64,                // Program Counter: address of the instruction being executed
-    lr: u64,                // Link register: 0 when empty, JLW/JLR write PC+4, RTL erases it
+    lr: u64,                // Link register: 0 when empty, jlw/jlr write PC+4, rtl erases it
     it: u64,                // Interval timer: instructions left in this run's budget
-    halted: bool,           // Set by HLT, cleared only by unpause()
+    halted: bool,           // Set by hlt, cleared only by unpause()
 }
 
 impl<'a> Cpu<'a> {
@@ -128,20 +128,20 @@ impl<'a> Cpu<'a> {
             registers,    // R0 to R31
             memory, // Byte-addressable main memory (e.g., initialized to a fixed size like 65536)
             pc: 0,  // Program Counter: address of the instruction being executed
-            lr: 0,  // no pending link; 0 is unreachable as a real JLW/JLR link
+            lr: 0,  // no pending link; 0 is unreachable as a real jlw/jlr link
             it: 0,  // armed by run(); unreachable from bytecode
             halted: true, // init stays halted until the caller unpauses it
         }
     }
 
     /// ACC reinterpreted as signed. Only the instructions the ISA calls signed
-    /// (`JGZ`, `JLZ`, `SHRS`, `MULS`, `DIVS`) should route through this; every
+    /// (`jgz`, `jlz`, `shrs`, `muls`, `divs`) should route through this; every
     /// other path treats the same bits as `u64`.
     fn acc_i64(&self) -> i64 {
         self.acc as i64
     }
 
-    /// Computes the target of a `JEZ..JMP`: a 24-bit signed *word* offset added
+    /// Computes the target of a `jez..jmp`: a 24-bit signed *word* offset added
     /// to this instruction's own address, which is what `PC` still holds. The
     /// result is the final byte address -- the caller must not add 4 to it.
     fn jump_relative_if(&mut self, condition: bool, imm: i32) -> Result<NextStep, Trap> {
@@ -186,7 +186,7 @@ impl<'a> Cpu<'a> {
         if self.halted {
             // Unreachable from `run`, which breaks out on the halted flag first.
             // This catches a driver that steps a halted CPU anyway -- it would
-            // otherwise execute whatever follows the HLT.
+            // otherwise execute whatever follows the hlt.
             debug_assert!(!self.halted);
         }
 
@@ -410,7 +410,7 @@ impl<'a> Cpu<'a> {
         self.halted = false;
     }
 
-    /// Runs until `HLT` or a fault, executing at most `max_cycle` instructions.
+    /// Runs until `hlt` or a fault, executing at most `max_cycle` instructions.
     ///
     /// `it` is re-armed from `max_cycle` on every call, so two calls get two full
     /// budgets. The limit is enforced by `step`, which traps once the budget
@@ -423,7 +423,7 @@ impl<'a> Cpu<'a> {
 
         loop {
             if self.halted {
-                // HLT wins. Placeholder for the eventual interrupt loop, which
+                // hlt wins. Placeholder for the eventual interrupt loop, which
                 // will keep ticking the timer and servicing handlers while the
                 // CPU is halted rather than leaving here.
                 break;

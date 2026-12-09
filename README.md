@@ -32,9 +32,9 @@ is open work, listed below.
   to `PC`, `NextStep::Jump(addr)` loads `addr` verbatim. `PC` therefore holds the address
   of the instruction being executed, never the next one. There is no stack pointer:
   `Cpu::new` seeds `r31` with one past the top of RAM, and a stack is a convention a
-  program keeps in a register. Calls are `JLW` (immediate target) and `JLR` (register
-  target), both of which write `PC + 4` into `LR`; `RTL` returns through `LR` and clears
-  it. Nesting is `WLR`/`RLR`, which move `LR` through memory with a pre/post-index flag.
+  program keeps in a register. Calls are `jlw` (immediate target) and `jlr` (register
+  target), both of which write `PC + 4` into `LR`; `rtl` returns through `LR` and clears
+  it. Nesting is `wlr`/`rlr`, which move `LR` through memory with a pre/post-index flag.
 - `decode` covers all 48 assigned opcodes and `step` implements all of them; the match has
   no catch-all arm, so an unimplemented variant would not compile. An unassigned opcode is
   a `Trap::IllegalInstruction` with no payload yet — no panic. There is no `encode`:
@@ -72,12 +72,12 @@ CPU State | PC: 0x000000e4 (228) | LR: 0x0000000000000000 | ACC: 0x0000000000000
  R28: 0x0000000000000000 | R29: 0x0000000000000000 | R30: 0x0000000000000000 | R31: 0x0100000010000000
 ```
 
-`PC` is one word past the `HLT` because `HLT` is an ordinary `Continue` and the loop
-advances `PC` after it. `LR` is 0 because `RTL` spent the last link and cleared it. `ACC`
+`PC` is one word past the `hlt` because `hlt` is an ordinary `Continue` and the loop
+advances `PC` after it. `LR` is 0 because `rtl` spent the last link and cleared it. `ACC`
 holds `0x0A`, the newline the program prints at the end. The frame arithmetic is visible
 in the registers: `r20` is the empty-stack mark exactly as `Cpu::new` seeded `r31`
 (`top_of_ram`), `r21`/`r22` are the frame slot one 8-byte word below it, and `r31` is back
-on the mark after the epilogue's `RLR [r31], #8`. `r8` and `r17` are equal because check 8
+on the mark after the epilogue's `rlr [r31], #8`. `r8` and `r17` are equal because check 8
 saw the push leave `ACC` alone across the call. The dump is hex, so negative values wear
 their two's complement. The comment block at the top of `asm/examples/call.asm` decodes
 every number here.
@@ -95,7 +95,7 @@ asm/examples/        hello.asm (smoke test),
                      stdout.asm (the smallest StdoutDevice program: a string to MMIO),
                      romdata.asm (ROM blobs, byte and word reads, RAM round-trip),
                      misaligned.asm (per-width alignment, a run that traps on purpose),
-                     call.asm (JLW/JLR/RTL, a stack in r31, pre/post memory ops — self-checking),
+                     call.asm (jlw/jlr/rtl, a stack in r31, pre/post memory ops — self-checking),
                      collatz.asm (register instruction sampler) — needs porting,
                      matmul.asm (blob-loaded matrices, RAM-staged self-modifying code) — needs porting,
                      chacha20.asm (RFC 8439 ChaCha20 block function and encryption) — needs porting
@@ -148,9 +148,9 @@ Options:
 - **`-c/--max-cycles` feeds `Cpu::run`**, which re-arms `it` on every call: this is a
   per-run budget, not a lifetime one. `-c 0` is legal and useful — it executes nothing and
   dumps the state an image loads into, without a second code path for "load only".
-- **The budget bounds a run, it does not extend one.** `HLT` still ends the run early, and
+- **The budget bounds a run, it does not extend one.** `hlt` still ends the run early, and
   exhausting the limit is `MaxAllowedCycleExceeded`, never a hang. `call.asm` needs a few
-  hundred instructions; the 1 Mi default is sized so that a run ends at `HLT` rather than
+  hundred instructions; the 1 Mi default is sized so that a run ends at `hlt` rather than
   on the budget, where you would be looking at a truncated dump. It remains a `u32`
   because that is what `run` takes.
 - **Exit codes**: 0 completed, 1 trap or unreadable image, 2 usage error. The last is
@@ -166,15 +166,15 @@ are 64-bit and region-tagged (bits 63..56 select ROM, RAM or MMIO).
 | Block           | Opcodes                 | Format                                                        |
 | --------------- | ----------------------- | ------------------------------------------------------------- |
 | Immediate       | `0x01`–`0x05`           | 8-bit opcode, 24-bit sign-extended immediate                  |
-| Jumps           | `0x20`–`0x25`           | 8-bit opcode, 24-bit signed **word** offset (`JLW` links)     |
+| Jumps           | `0x20`–`0x25`           | 8-bit opcode, 24-bit signed **word** offset (`jlw` links)     |
 | Memory          | `0x30`–`0x3A`           | 8-bit opcode, 5-bit `Rs1`, **1-bit pre/post**, 18-bit signed byte count |
-| Register jumps  | `0x40`–`0x41`           | 8-bit opcode, 5-bit `Rs1` (`JLR` links)                       |
+| Register jumps  | `0x40`–`0x41`           | 8-bit opcode, 5-bit `Rs1` (`jlr` links)                       |
 | Register        | `0x50`–`0x5D`           | 8-bit opcode, 5-bit `Rs1`, 19 bits unused                     |
-| Link register   | `0xE0`–`0xE3`           | `LLR`/`SLR` take a register; `RLR`/`WLR` take the memory operand |
+| Link register   | `0xE0`–`0xE3`           | `llr`/`slr` take a register; `rlr`/`wlr` take the memory operand |
 | Zero-operand    | `0xF0`, `0xF1`, `0xF4`, `0xF5`, `0xFE`, `0xFF` | 8-bit opcode, 24 bits unused |
 
 48 assigned, 208 free. `0x00` is deliberately unassigned and traps — a zero word is a bug,
-not a no-op, which is why `NOP` sits at `0xFE` next to `HLT` rather than at 0. `0xF2`,
+not a no-op, which is why `nop` sits at `0xFE` next to `hlt` rather than at 0. `0xF2`,
 `0xF3` and `0xF6`–`0xF8` are unassigned for the same reason: they belonged to the retired
 control-flow layout, so a stale image that reaches one traps instead of executing as
 something else, and a stale source fails to assemble.
@@ -182,40 +182,40 @@ something else, and a stale source fails to assemble.
 Semantics that are decided now, and easy to get wrong:
 
 - **Signedness is per instruction, not per register.** `ACC` and the registers hold bits;
-  `JGZ`/`JLZ`/`SHRS`/`MULS`/`DIVS` reinterpret them as `i64`, everything else is unsigned
-  or wrapping. This is why `ZERO` followed by `SUB` leaves a bit pattern `JGZ` calls negative.
+  `jgz`/`jlz`/`shrs`/`muls`/`divs` reinterpret them as `i64`, everything else is unsigned
+  or wrapping. This is why `zero` followed by `sub` leaves a bit pattern `jgz` calls negative.
 - **Immediates are sign-extended, at two widths.** `I-type` carries 24 bits (−8,388,608 …
   8,388,607); the memory operand carries 18 (−131,072 … 131,071). Anything wider must be
   assembled from shifts and ORs (`chacha20.asm` builds constants this way).
 - **Relative jumps count words, relative to the jump itself** — its own address, not the
   following instruction. `PC` still holds that address while the jump executes, and
   `artisa.inc` computes the same base from `$`, so no bias appears on either side.
-- **The memory operand moves its own pointer.** `RMD [r5], #8` is "read at `r5`, then
-  `r5 += 8`"; `WMD [r31, #-8]!` is "`r31 -= 8`, then write at `r31`". The `!` is the
+- **The memory operand moves its own pointer.** `rmd [r5], #8` is "read at `r5`, then
+  `r5 += 8`"; `wmd [r31, #-8]!` is "`r31 -= 8`, then write at `r31`". The `!` is the
   assembler's marker for the write-before-access form, borrowed from ARM64; only one flag
   bit is encoded. The adjustment happens before the access is attempted either way, so a
   faulting access leaves the pointer already moved.
-- **`LR` is the only link, and only `RTL` checks it.** `JLW` and `JLR` write `PC + 4` into
-  `LR` before branching; `RTL` jumps there and clears it, trapping `JumpLinkEmpty` when
+- **`LR` is the only link, and only `rtl` checks it.** `jlw` and `jlr` write `PC + 4` into
+  `LR` before branching; `rtl` jumps there and clears it, trapping `JumpLinkEmpty` when
   `LR == 0`. 0 is a sound sentinel because a fetched `PC` is a ROM or RAM address, so no
-  real link can be 0. Nothing else validates anything: `JTR` and `JLR` accept any target,
+  real link can be 0. Nothing else validates anything: `jtr` and `jlr` accept any target,
   and a clobbered `LR` is a wrong jump on the next return, not a fault.
 - **Nesting is the programmer's stack.** There is no stack instruction and no `SP`
-  register: `r31` starts at the top of RAM and a frame is `WLR [r31, #-8]!` on entry and
-  `RLR [r31], #8` before the return. Neither touches `ACC`, so arguments and results can
-  still ride in the accumulator across the call. `SLR`/`LLR` save the link through a
+  register: `r31` starts at the top of RAM and a frame is `wlr [r31, #-8]!` on entry and
+  `rlr [r31], #8` before the return. Neither touches `ACC`, so arguments and results can
+  still ride in the accumulator across the call. `slr`/`llr` save the link through a
   register instead, which is enough for shallow nesting and costs no memory traffic. Depth
   is never checked.
-- **Arithmetic wraps.** `ADD`/`SUB`/`MUL` and their immediate forms use wrapping ops; there
+- **Arithmetic wraps.** `add`/`sub`/`mul` and their immediate forms use wrapping ops; there
   is no flags register and no overflow trap.
-- **Division by zero yields 0**, AArch64 style, rather than trapping. `DIV`/`DIVS` leave the
-  remainder in `Rs1`, `MUL`/`MULS` leave the high half there, and `DIVI` throws the
+- **Division by zero yields 0**, AArch64 style, rather than trapping. `div`/`divs` leave the
+  remainder in `Rs1`, `mul`/`muls` leave the high half there, and `divi` throws the
   remainder away.
-- **`SHR` is logical, `SHRS` is arithmetic, `SHL` is logical.** A shift count above 63 is
+- **`shr` is logical, `shrs` is arithmetic, `shl` is logical.** A shift count above 63 is
   `Trap::IllegalOperand`; counts are `u64`, so negative is unrepresentable.
-- **Jump targets are unvalidated.** `JTR`, `JLR` and `JLW` accept any address; a
+- **Jump targets are unvalidated.** `jtr`, `jlr` and `jlw` accept any address; a
   misaligned or out-of-region target is caught by the next `step`, one instruction later,
-  with `LR` already written. Only `RTL` can fail as a branch.
+  with `LR` already written. Only `rtl` can fail as a branch.
 - **Alignment is per access width, and checked before the region.** `Memory::read` and
   `Memory::write` reject `addr & (len - 1) != 0` for lengths of 1, 2, 4 and 8 with
   `Trap::MisalignedAccess`, ahead of any region dispatch — so a misaligned store to ROM
@@ -226,10 +226,10 @@ Semantics that are decided now, and easy to get wrong:
   therefore not confined to the memory instructions. Nothing enforces alignment at assembly
   time — `#align` in the examples is the programmer's own discipline. See
   `asm/examples/misaligned.asm` for the width table and a run that dies on it.
-- **`LPC` reads the PC and nothing else does.** It yields the address of the `LPC`
+- **`lpc` reads the PC and nothing else does.** It yields the address of the `lpc`
   instruction itself — the same base the relative jumps and the assembler use, and the only
-  way to learn an address without being handed a label. `SLR` and `LLR` are the other two
-  machine-register accesses: they move `LR` to and from a general register, and `RLR`/`WLR`
+  way to learn an address without being handed a label. `slr` and `llr` are the other two
+  machine-register accesses: they move `LR` to and from a general register, and `rlr`/`wlr`
   do the same through memory. Nothing else in the ISA can write `LR`.
 - **RAM is executable.** The instruction word is read through the same region-tagged path
   as a load, so the PC may point into region `0x01`. ROM stores trap, which keeps a
@@ -237,15 +237,15 @@ Semantics that are decided now, and easy to get wrong:
   self-modifying code possible at all.
 - **A step either advances or branches, never both.** `NextStep::Continue` adds 4 to `PC`,
   `NextStep::Jump(addr)` assigns it, and nothing else writes `PC` — no `-4` compensation
-  anywhere. A branch is not a state-free step, though: `JLW`/`JLR` write `LR` before
-  returning their branch, `RTL` clears it, and every memory instruction writes its address
+  anywhere. A branch is not a state-free step, though: `jlw`/`jlr` write `LR` before
+  returning their branch, `rtl` clears it, and every memory instruction writes its address
   register. A taken jump is `Ok`, not a `Trap`: control flow and faults travel in separate
   channels, so `?` inside `step` stays reserved for memory and decode failures — with the
-  `RTL`/`JumpLinkEmpty` exception, which has to report the bad return rather than jump
+  `rtl`/`JumpLinkEmpty` exception, which has to report the bad return rather than jump
   through it.
 - **`it` is the budget, and it is spent per instruction.** `run(max_cycle)` arms it, `step`
   refuses to begin a cycle once it reaches 0 (`Trap::MaxAllowedCycleExceeded`), and `run`
-  spends one tick per instruction — branches included, so an infinite `JMP #0` is caught
+  spends one tick per instruction — branches included, so an infinite `jmp #0` is caught
   rather than escaped. No instruction can read or write it, and each `run` call re-arms it
   from `max_cycle`.
 
@@ -269,8 +269,8 @@ Semantics that are decided now, and easy to get wrong:
   only at widths 1, 2, 4 and 8: the const generic accepts 3 as happily as 4, where the
   mask stops meaning anything. Either constrain the width or check data placement in the
   assembler.
-- [ ] Validate jump targets at transfer time rather than on the next `step`. `JTR`, `JLR`
-  and `JLW` all accept any address; a misaligned or out-of-region one is reported by the
+- [ ] Validate jump targets at transfer time rather than on the next `step`. `jtr`, `jlr`
+  and `jlw` all accept any address; a misaligned or out-of-region one is reported by the
   fetch that follows, one instruction later, with `LR` already written. `jump_relative_if`
   already returns a `Result` and already holds the final byte address, so both the
   alignment check (`MisalignedAccess`) and a region check fit there. Pick one behaviour and
@@ -280,10 +280,10 @@ Semantics that are decided now, and easy to get wrong:
   no longer a round trip: it is a table of `word -> Instruction` cases over all 48
   opcodes, plus the example dumps as golden values. The control-flow unit matters more
   today: a taken `Jxx` must land exactly on its label and a not-taken one on `pc + 4`
-  (the off-by-one-word bug this loop already had), `JMP #0` must burn the budget rather
-  than escape it, and `HLT` must leave `PC` one word past the end. The links need the same
-  treatment: `JLW` and `JLR` must each land on their target with `LR` equal to their own
-  address + 4, `RTL` must clear `LR` and must trap `JumpLinkEmpty` on a second return, and
+  (the off-by-one-word bug this loop already had), `jmp #0` must burn the budget rather
+  than escape it, and `hlt` must leave `PC` one word past the end. The links need the same
+  treatment: `jlw` and `jlr` must each land on their target with `LR` equal to their own
+  address + 4, `rtl` must clear `LR` and must trap `JumpLinkEmpty` on a second return, and
   `indexed_addr` must be pinned in both modes — post reads at the old address and moves
   after, pre moves first and reads at the new one, and both leave the pointer moved when
   the access faults. `call.asm` covers the success half of that from the outside; the traps
@@ -293,19 +293,19 @@ Semantics that are decided now, and easy to get wrong:
 ### Decided: one link register, a stack by convention, one bit for pre/post
 
 The ISA has been through three control-flow layouts, and this one is deliberately the
-smallest. The link is `LR`, one slot, written by `JLW` and `JLR` with `PC + 4` and cleared
-by `RTL`; nothing writes `ACC` to carry a return address, so the accumulator is free for an
+smallest. The link is `LR`, one slot, written by `jlw` and `jlr` with `PC + 4` and cleared
+by `rtl`; nothing writes `ACC` to carry a return address, so the accumulator is free for an
 argument or a result across every call. There is no stack instruction and no `SP` register:
 `r31` is seeded with the top of RAM and the memory instructions move it, which means the
 stack is a program's data structure rather than machine state the ISA has to check. Depth
-is the programmer's bookkeeping; only emptiness is detectable, and only `RTL` detects it.
+is the programmer's bookkeeping; only emptiness is detectable, and only `rtl` detects it.
 
 Two things were retired for that reason, not for want of opcodes. `JTA`/`JRA` wrote the
 return address into `ACC`, which forbade the two things a call most wants — a value in and
 a value out — and had no way to notice a clobbered link. `CAL`/`RET` and `LSP` made the
 stack machine state, which bought a nesting check (`ReturnToEmptyStack`) at the price of a
 special-purpose instruction the ISA could never make safe against the other end of RAM.
-`WLR [r31, #-8]!` plus `RLR [r31], #8` is a frame in two instructions with none of that:
+`wlr [r31, #-8]!` plus `rlr [r31], #8` is a frame in two instructions with none of that:
 the same `LR` slot, and a general-purpose pointer.
 
 **Why a flag bit rather than a block of pre-index opcodes.** Opcodes were never the
@@ -327,16 +327,16 @@ field cannot express.
 
 ### ISA decisions still open
 
-- [ ] `DIVS` relies on `wrapping_div` for `i64::MIN / -1` (yields `MIN`, remainder 0) while
+- [ ] `divs` relies on `wrapping_div` for `i64::MIN / -1` (yields `MIN`, remainder 0) while
       division by zero yields 0. Both are accidental consequences of the host language,
       not spec — write them down or replace them with traps.
-- [ ] Overflow policy for `ADD`/`MUL`: wrapping is what the code does, but with no flags
+- [ ] Overflow policy for `add`/`mul`: wrapping is what the code does, but with no flags
       register "traps/flags if overflow" is unexpressible.
 - [ ] The shift-count check is `Trap::IllegalOperand` like every register check. It used to
       report a PC to disambiguate and now cannot — fold that into the fault-context item
       below rather than re-adding a field to one variant only.
-- [ ] `MUL`/`MULS` clobber `Rs1` with the high half and `DIV`/`DIVS` with the remainder,
-      while `DIVI` discards it. That was an opcode-budget compromise made when the space
+- [ ] `mul`/`muls` clobber `Rs1` with the high half and `div`/`divs` with the remainder,
+      while `divi` discards it. That was an opcode-budget compromise made when the space
       looked tight; with 208 opcodes free, `MOD`/`MULH` cost nothing and would make the
       operand non-destructive.
 - [ ] `run(max_cycle)` re-arms `it` on every call, so two calls get two full budgets, and it
@@ -350,7 +350,7 @@ field cannot express.
       `0xE4`–`0xEF` above the link register ops; `0xF2`/`0xF3` and `0xF6`–`0xFD` inside the
       zero-operand block), so future additions have a rule. `0x00` is not free in that
       sense: it is held unassigned on purpose, so a zero word traps instead of executing
-      as a `NOP`. That is why `NOP` went to `0xFE`.
+      as a `nop`. That is why `nop` went to `0xFE`.
 
 ### Housekeeping
 

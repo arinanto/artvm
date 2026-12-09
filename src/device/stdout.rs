@@ -8,7 +8,7 @@ use crate::memory::MmioDevice;
 ///
 /// Its whole surface is offset 0 of slot 0 — the 64-bit address
 /// `0x02_00_0000_0000_0000`. A write there prints the low byte of whatever
-/// value and width arrived, so one `WMB` emits one character and nothing adds
+/// value and width arrived, so one `wmb` emits one character and nothing adds
 /// line breaks on its own. Every read traps `BusFault`, and so does a write to
 /// any other offset below `size()`: the device holds no state, so there is
 /// nothing to read back. Offsets at or past `size()` never arrive — `Memory`

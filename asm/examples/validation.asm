@@ -2,7 +2,7 @@
 ; SPDX-License-Identifier: MPL-2.0
 ; ArtISA VM Validation Suite
 
-#include "../artisa.inc"
+#include "../artisa.ruleset.asm"
 
 main:
     ; -------------------------------------------------------------------------

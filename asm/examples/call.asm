@@ -82,7 +82,7 @@
 ;     customasm asm/examples/call.asm
 ;     cargo run --release -- asm/examples/call.bin
 
-#include "../artisa.inc"
+#include "../artisa.ruleset.asm"
 
 start:
     ; r0 = StdoutDevice character port (region 0x02, slot 0, offset 0)

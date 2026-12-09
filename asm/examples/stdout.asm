@@ -20,7 +20,7 @@
 ;     customasm asm/examples/stdout.asm
 ;     cargo run --release -- asm/examples/stdout.bin
 
-#include "../artisa.inc"
+#include "../artisa.ruleset.asm"
 
 start:
     ; r1 = shift amount 56, r0 = pointer to the device's character register

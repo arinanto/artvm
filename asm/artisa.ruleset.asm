@@ -110,11 +110,11 @@
     ; over-eager positive constant is not caught for you -- write negatives as
     ; negatives. A 64-bit constant therefore needs several instructions (there is
     ; no pseudo-instruction for it yet).
-    LDI #{imm: i24}  => $le(0x01`8 @ imm`24)
-    ADDI #{imm: i24} => $le(0x02`8 @ imm`24)
-    SUBI #{imm: i24} => $le(0x03`8 @ imm`24)
-    MULI #{imm: i24} => $le(0x04`8 @ imm`24)
-    DIVI #{imm: i24} => $le(0x05`8 @ imm`24)
+    ldi #{imm: i24}  => $le(0x01`8 @ imm`24)
+    addi #{imm: i24} => $le(0x02`8 @ imm`24)
+    subi #{imm: i24} => $le(0x03`8 @ imm`24)
+    muli #{imm: i24} => $le(0x04`8 @ imm`24)
+    divi #{imm: i24} => $le(0x05`8 @ imm`24)
 
     ; --- Relative Word Jumps (target byte offset divided by 4) ---
     ; The VM reads this immediate as a word offset and multiplies it by four
@@ -135,32 +135,32 @@
     ; the target is the label and the return address is LR. LR is one slot, so a
     ; routine entered this way that calls anything must save LR first (SLR into
     ; a register, WLR or RLR into memory).
-    JEZ {target: u32} => {
+    jez {target: u32} => {
         offset = (target - $) / 4
         $assert(offset >= -0x800000 && offset <= 0x7FFFFF)
         $le(0x20`8 @ offset`24)
     }
-    JNZ {target: u32} => {
+    jnz {target: u32} => {
         offset = (target - $) / 4
         $assert(offset >= -0x800000 && offset <= 0x7FFFFF)
         $le(0x21`8 @ offset`24)
     }
-    JGZ {target: u32} => {
+    jgz {target: u32} => {
         offset = (target - $) / 4
         $assert(offset >= -0x800000 && offset <= 0x7FFFFF)
         $le(0x22`8 @ offset`24)
     }
-    JLZ {target: u32} => {
+    jlz {target: u32} => {
         offset = (target - $) / 4
         $assert(offset >= -0x800000 && offset <= 0x7FFFFF)
         $le(0x23`8 @ offset`24)
     }
-    JMP {target: u32} => {
+    jmp {target: u32} => {
         offset = (target - $) / 4
         $assert(offset >= -0x800000 && offset <= 0x7FFFFF)
         $le(0x24`8 @ offset`24)
     }
-    JLW {target: u32} => {
+    jlw {target: u32} => {
         offset = (target - $) / 4
         $assert(offset >= -0x800000 && offset <= 0x7FFFFF)
         $le(0x25`8 @ offset`24)
@@ -181,8 +181,8 @@
     ; JLR overwrites LR unconditionally and LR holds one link. A routine entered
     ; by JLR or JLW that calls anything must save LR first -- SLR to a register,
     ; WLR/RLR to memory -- and restore it with LLR before its own return.
-    JTR {rs1: reg} => $le(0x40`8 @ rs1 @ 0`19)
-    JLR {rs1: reg} => $le(0x41`8 @ rs1 @ 0`19)
+    jtr {rs1: reg} => $le(0x40`8 @ rs1 @ 0`19)
+    jlr {rs1: reg} => $le(0x41`8 @ rs1 @ 0`19)
 
     ; --- Memory Operations (R-Type: 8-bit Opcode, 5-bit Rs1, 1-bit pre/post, 18-bit imm) ---
     ; Rs1 holds the address, not the data: put the address in a register first
@@ -222,17 +222,17 @@
     ; wrapping -- so a faulting access leaves the pointer already moved, visible
     ; in the CPU dump main prints after the trap, and in pre mode the move is the
     ; only thing that happened before the trap.
-    RMB {op: memop}  => $le(0x30`8 @ op`24)
-    RMBS {op: memop} => $le(0x31`8 @ op`24)
-    RMH {op: memop}  => $le(0x32`8 @ op`24)
-    RMHS {op: memop} => $le(0x33`8 @ op`24)
-    RMW {op: memop}  => $le(0x34`8 @ op`24)
-    RMWS {op: memop} => $le(0x35`8 @ op`24)
-    RMD {op: memop}  => $le(0x36`8 @ op`24)
-    WMB {op: memop}  => $le(0x37`8 @ op`24)
-    WMH {op: memop}  => $le(0x38`8 @ op`24)
-    WMW {op: memop}  => $le(0x39`8 @ op`24)
-    WMD {op: memop}  => $le(0x3A`8 @ op`24)
+    rmb {op: memop}  => $le(0x30`8 @ op`24)
+    rmbs {op: memop} => $le(0x31`8 @ op`24)
+    rmh {op: memop}  => $le(0x32`8 @ op`24)
+    rmhs {op: memop} => $le(0x33`8 @ op`24)
+    rmw {op: memop}  => $le(0x34`8 @ op`24)
+    rmws {op: memop} => $le(0x35`8 @ op`24)
+    rmd {op: memop}  => $le(0x36`8 @ op`24)
+    wmb {op: memop}  => $le(0x37`8 @ op`24)
+    wmh {op: memop}  => $le(0x38`8 @ op`24)
+    wmw {op: memop}  => $le(0x39`8 @ op`24)
+    wmd {op: memop}  => $le(0x3A`8 @ op`24)
 
     ; --- Register ALU & Transfer (R-Type: 8-bit Opcode, 5-bit Rs1, 19-bit 0) ---
     ; ACC is the implicit destination of every operation, with Rs1 as the
@@ -241,20 +241,20 @@
     ; not a trap, it yields 0 in ACC and in Rs1 alike. Shifts take the count
     ; from Rs1 (not an immediate) and trap when it exceeds 63; SHL is plain
     ; logical shift left, SHR fills with zeros, SHRS replicates the sign bit.
-    LDA {rs1: reg}  => $le(0x50`8 @ rs1 @ 0`19)
-    STA {rs1: reg}  => $le(0x51`8 @ rs1 @ 0`19)
-    AND {rs1: reg}  => $le(0x52`8 @ rs1 @ 0`19)
-    OR {rs1: reg}   => $le(0x53`8 @ rs1 @ 0`19)
-    XOR {rs1: reg}  => $le(0x54`8 @ rs1 @ 0`19)
-    SHL {rs1: reg}  => $le(0x55`8 @ rs1 @ 0`19)
-    SHR {rs1: reg}  => $le(0x56`8 @ rs1 @ 0`19)
-    SHRS {rs1: reg} => $le(0x57`8 @ rs1 @ 0`19)
-    ADD {rs1: reg}  => $le(0x58`8 @ rs1 @ 0`19)
-    SUB {rs1: reg}  => $le(0x59`8 @ rs1 @ 0`19)
-    MUL {rs1: reg}  => $le(0x5A`8 @ rs1 @ 0`19)
-    MULS {rs1: reg} => $le(0x5B`8 @ rs1 @ 0`19)
-    DIV {rs1: reg}  => $le(0x5C`8 @ rs1 @ 0`19)
-    DIVS {rs1: reg} => $le(0x5D`8 @ rs1 @ 0`19)
+    lda {rs1: reg}  => $le(0x50`8 @ rs1 @ 0`19)
+    sta {rs1: reg}  => $le(0x51`8 @ rs1 @ 0`19)
+    and {rs1: reg}  => $le(0x52`8 @ rs1 @ 0`19)
+    or {rs1: reg}   => $le(0x53`8 @ rs1 @ 0`19)
+    xor {rs1: reg}  => $le(0x54`8 @ rs1 @ 0`19)
+    shl {rs1: reg}  => $le(0x55`8 @ rs1 @ 0`19)
+    shr {rs1: reg}  => $le(0x56`8 @ rs1 @ 0`19)
+    shrs {rs1: reg} => $le(0x57`8 @ rs1 @ 0`19)
+    add {rs1: reg}  => $le(0x58`8 @ rs1 @ 0`19)
+    sub {rs1: reg}  => $le(0x59`8 @ rs1 @ 0`19)
+    mul {rs1: reg}  => $le(0x5A`8 @ rs1 @ 0`19)
+    muls {rs1: reg} => $le(0x5B`8 @ rs1 @ 0`19)
+    div {rs1: reg}  => $le(0x5C`8 @ rs1 @ 0`19)
+    divs {rs1: reg} => $le(0x5D`8 @ rs1 @ 0`19)
 
     ; --- Link Register Ops (0xE0 .. 0xE3) ---
     ; LR is a single 64-bit slot, seeded to 0, written by JLR and JLW with
@@ -275,10 +275,10 @@
     ; A double needs an 8-aligned address (MisalignedAccess otherwise), so a
     ; stack pointer has to stay 8-aligned; a store into ROM traps BusFault,
     ; exactly as WMD does.
-    LLR {rs1: reg}  => $le(0xE0`8 @ rs1 @ 0`19)
-    SLR {rs1: reg}  => $le(0xE1`8 @ rs1 @ 0`19)
-    RLR {op: memop} => $le(0xE2`8 @ op`24)
-    WLR {op: memop} => $le(0xE3`8 @ op`24)
+    llr {rs1: reg}  => $le(0xE0`8 @ rs1 @ 0`19)
+    slr {rs1: reg}  => $le(0xE1`8 @ rs1 @ 0`19)
+    rlr {op: memop} => $le(0xE2`8 @ op`24)
+    wlr {op: memop} => $le(0xE3`8 @ op`24)
 
     ; --- Zero-Operand ---
     ; No operand fields: the word is the opcode alone, so the 24-bit tail is
@@ -307,10 +307,10 @@
     ; the control flow rewrite, `Instruction::decode` no longer accepts them, and
     ; there is no mnemonic for them here either, so an old source that still says
     ; `JTA` fails to assemble instead of quietly building something else.
-    ZERO => $le(0xF0`8 @ 0`24)
-    NOT  => $le(0xF1`8 @ 0`24)
-    LPC  => $le(0xF2`8 @ 0`24)
-    RTL  => $le(0xF3`8 @ 0`24)
-    NOP  => $le(0xFE`8 @ 0`24)
-    HLT  => $le(0xFF`8 @ 0`24)
+    zero => $le(0xF0`8 @ 0`24)
+    not  => $le(0xF1`8 @ 0`24)
+    lpc  => $le(0xF2`8 @ 0`24)
+    rtl  => $le(0xF3`8 @ 0`24)
+    nop  => $le(0xFE`8 @ 0`24)
+    hlt  => $le(0xFF`8 @ 0`24)
 }

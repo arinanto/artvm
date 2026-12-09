@@ -95,25 +95,26 @@ pub type Imm18 = i32;
 // three rather than a struct with a name nobody would type twice.
 pub type RegIdImm18 = (RegId, bool, Imm18);
 
-#[derive(Debug, Clone, PartialEq)]
+#[allow(non_camel_case_types)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Instruction {
     // --- I-Type (8-bit Opcode, 24-bit Immediate) ---
     // Note: A 24-bit immediate can only hold values from -8,388,608 to 8,388,607.
     // To load a full 64-bit value, the assembler must use a pseudo-instruction
     // (e.g., multiple LDI shifts/adds), but the decoded VM instruction only holds i32.
-    LDI(Imm24),  // [0x01] Load Immediate into ACC (sign-extended to 64-bit)
-    ADDI(Imm24), // [0x02] Wrapping add Immediate to ACC
-    SUBI(Imm24), // [0x03] Wrapping subtract Immediate from ACC
-    MULI(Imm24), // [0x04] Wrapping multiply Immediate with ACC
-    DIVI(Imm24), // [0x05] Wrapping divide ACC by Immediate
+    ldi(Imm24),  // [0x01] Load Immediate into ACC (sign-extended to 64-bit)
+    addi(Imm24), // [0x02] Wrapping add Immediate to ACC
+    subi(Imm24), // [0x03] Wrapping subtract Immediate from ACC
+    muli(Imm24), // [0x04] Wrapping multiply Immediate with ACC
+    divi(Imm24), // [0x05] Wrapping divide ACC by Immediate
 
     // Jump targets are also 24-bit immediates
-    JEZ(Imm24), // [0x20] Jump relative word if ACC == 0
-    JNZ(Imm24), // [0x21] Jump relative word if ACC != 0
-    JGZ(Imm24), // [0x22] Jump relative word if ACC > 0
-    JLZ(Imm24), // [0x23] Jump relative word if ACC < 0
-    JMP(Imm24), // [0x24] Unconditional Jump relative word
-    JLW(Imm24), // [0x25] Unconditional relative word jump, LR = PC + 4
+    jez(Imm24), // [0x20] Jump relative word if ACC == 0
+    jnz(Imm24), // [0x21] Jump relative word if ACC != 0
+    jgz(Imm24), // [0x22] Jump relative word if ACC > 0
+    jlz(Imm24), // [0x23] Jump relative word if ACC < 0
+    jmp(Imm24), // [0x24] Unconditional Jump relative word
+    jlw(Imm24), // [0x25] Unconditional relative word jump, LR = PC + 4
 
     // Memory operations (R-Type only). Rs1 holds the address, not the data, and
     // multi-byte accesses must be aligned to their own width or the VM traps
@@ -126,62 +127,63 @@ pub enum Instruction {
     // store is therefore a one-instruction push, and a post-increment load is a
     // one-instruction walk. Flag 0 with an immediate of 0 is the plain case, and
     // it is the same word a bare memory op has always encoded to.
-    RMB(RegIdImm18),  // [0x30] Read memory byte (8-bit) to ACC
-    RMBS(RegIdImm18), // [0x31] Read memory byte (8-bit) to ACC sign extended
-    RMH(RegIdImm18),  // [0x32] Read memory half (16-bit) to ACC
-    RMHS(RegIdImm18), // [0x33] Read memory half (16-bit) to ACC sign extended
-    RMW(RegIdImm18),  // [0x34] Read memory word (32-bit) to ACC
-    RMWS(RegIdImm18), // [0x35] Read memory word (32-bit) to ACC sign extended
-    RMD(RegIdImm18),  // [0x36] Read memory double (64-bit) to ACC
-    WMB(RegIdImm18),  // [0x37] Store from ACC to memory byte (8-bit)
-    WMH(RegIdImm18),  // [0x38] Store from ACC to memory half (16-bit)
-    WMW(RegIdImm18),  // [0x39] Store from ACC to memory word (32-bit)
-    WMD(RegIdImm18),  // [0x3A] Store from ACC to memory double (64-bit)
+    rmb(RegIdImm18),  // [0x30] Read memory byte (8-bit) to ACC
+    rmbs(RegIdImm18), // [0x31] Read memory byte (8-bit) to ACC sign extended
+    rmh(RegIdImm18),  // [0x32] Read memory half (16-bit) to ACC
+    rmhs(RegIdImm18), // [0x33] Read memory half (16-bit) to ACC sign extended
+    rmw(RegIdImm18),  // [0x34] Read memory word (32-bit) to ACC
+    rmws(RegIdImm18), // [0x35] Read memory word (32-bit) to ACC sign extended
+    rmd(RegIdImm18),  // [0x36] Read memory double (64-bit) to ACC
+    wmb(RegIdImm18),  // [0x37] Store from ACC to memory byte (8-bit)
+    wmh(RegIdImm18),  // [0x38] Store from ACC to memory half (16-bit)
+    wmw(RegIdImm18),  // [0x39] Store from ACC to memory word (32-bit)
+    wmd(RegIdImm18),  // [0x3A] Store from ACC to memory double (64-bit)
 
     // Special register based control flow (no ACC clobbering). The target is
     // read out of Rs1, so ACC is untouched and may carry an argument in or a
     // result out. JLR also writes PC + 4 into LR -- overwriting the previous
     // link without complaint, which is why a routine entered this way that calls
     // again has to save LR first; JTR links nothing at all.
-    JTR(RegId), // [0x40] Jump to address at register
-    JLR(RegId), // [0x41] Jump and link to address at register
+    jtr(RegId), // [0x40] Jump to address at register
+    jlr(RegId), // [0x41] Jump and link to address at register
 
     // --- R-Type (8-bit Opcode, 5-bit Rs1, 19-bit Unused/Sub-op) ---
-    LDA(RegId),  // [0x50] Load ACC from Register
-    STA(RegId),  // [0x51] Store ACC into Register
-    AND(RegId),  // [0x52] Bitwise ACC AND Rs1
-    OR(RegId),   // [0x53] Bitwise ACC OR Rs1
-    XOR(RegId),  // [0x54] Bitwise ACC XOR Rs1
-    SHL(RegId),  // [0x55] Logical/Arithmetic shift left
-    SHR(RegId),  // [0x56] Logical shift right (unsigned)
-    SHRS(RegId), // [0x57] Arithmetic shift right (signed)
-    ADD(RegId),  // [0x58] Add Register to ACC
-    SUB(RegId),  // [0x59] Subtract Register from ACC
-    MUL(RegId),  // [0x5A] Unsigned multiply (low -> ACC, high -> Rs1)
-    MULS(RegId), // [0x5B] Signed multiply (low -> ACC, high -> Rs1)
-    DIV(RegId),  // [0x5C] Unsigned divide (quotient -> ACC, rem -> Rs1)
-    DIVS(RegId), // [0x5D] Signed divide (quotient -> ACC, rem -> Rs1)
+    lda(RegId),  // [0x50] Load ACC from Register
+    sta(RegId),  // [0x51] Store ACC into Register
+    and(RegId),  // [0x52] Bitwise ACC AND Rs1
+    or(RegId),   // [0x53] Bitwise ACC OR Rs1
+    xor(RegId),  // [0x54] Bitwise ACC XOR Rs1
+    shl(RegId),  // [0x55] Logical/Arithmetic shift left
+    shr(RegId),  // [0x56] Logical shift right (unsigned)
+    shrs(RegId), // [0x57] Arithmetic shift right (signed)
+    add(RegId),  // [0x58] Add Register to ACC
+    sub(RegId),  // [0x59] Subtract Register from ACC
+    mul(RegId),  // [0x5A] Unsigned multiply (low -> ACC, high -> Rs1)
+    muls(RegId), // [0x5B] Signed multiply (low -> ACC, high -> Rs1)
+    div(RegId),  // [0x5C] Unsigned divide (quotient -> ACC, rem -> Rs1)
+    divs(RegId), // [0x5D] Signed divide (quotient -> ACC, rem -> Rs1)
 
     // LR specific ops. RLR/WLR take the same {register, pre/post, imm18} operand
     // as the memory ops, and adjust the register the same way.
-    LLR(RegId),      // [0xE0] Load LR from register
-    SLR(RegId),      // [0xE1] Store LR to register
-    RLR(RegIdImm18), // [0xE2] Load LR from memory address at register with immediate increment or decrement
-    WLR(RegIdImm18), // [0xE3] Write LR to memory address at register with immediate increment or decrement
+    llr(RegId),      // [0xE0] Load LR from register
+    slr(RegId),      // [0xE1] Store LR to register
+    rlr(RegIdImm18), // [0xE2] Load LR from memory address at register with immediate increment or decrement
+    wlr(RegIdImm18), // [0xE3] Write LR to memory address at register with immediate increment or decrement
 
     // --- Zero-Operand ---
     // No operand fields. ZERO and NOT rewrite ACC in place; LPC is the only PC
     // reader and RTL the only return; the module docs cover what RTL tests and
     // what LR means when it holds 0.
-    ZERO, // [0xF0] Zero out ACC (ACC = 0)
-    NOT,  // [0xF1] Bitwise ACC NOT
-    LPC,  // [0xF2] ACC = address of this LPC instruction (PC while it executes)
-    RTL,  // [0xF3] Jump to LR and clear it; LR == 0 traps JumpLinkEmpty
-    NOP,  // [0xFE] PC += 4 and nothing else
-    HLT,  // [0xFF] Halt
+    zero, // [0xF0] Zero out ACC (ACC = 0)
+    not,  // [0xF1] Bitwise ACC NOT
+    lpc,  // [0xF2] ACC = address of this LPC instruction (PC while it executes)
+    rtl,  // [0xF3] Jump to LR and clear it; LR == 0 traps JumpLinkEmpty
+    nop,  // [0xFE] PC += 4 and nothing else
+    hlt,  // [0xFF] Halt
 }
 
 impl Instruction {
+    #[inline]
     fn decode_i(word: u32) -> i32 {
         // Extract 24-bit immediate (bits 23..0)
         let imm24 = word & 0x00FFFFFF;
@@ -191,6 +193,7 @@ impl Instruction {
         (imm24 as i32) << 8 >> 8
     }
 
+    #[inline]
     fn decode_r(word: u32) -> u8 {
         // Extract 5-bit register index (bits 23..19)
         // 0x1F is binary 11111, which masks out everything except the lowest 5 bits.
@@ -207,6 +210,7 @@ impl Instruction {
     /// so a bare memory op keeps the word it has always had. Putting the flag
     /// at bit 0 instead would buy the same information for one more shift and
     /// would break that property.
+    #[inline]
     fn decode_ri(word: u32) -> RegIdImm18 {
         // Extract 5-bit register index (bits 23..19)
         // 0x1F is binary 11111, which masks out everything except the lowest 5 bits.
@@ -227,72 +231,73 @@ impl Instruction {
     }
 
     /// Decodes a raw 32-bit word from memory into an Instruction.
+    #[inline]
     pub fn decode(word: u32) -> Result<Self, Trap> {
         // Extract the 8-bit opcode (bits 31..24)
         let opcode = (word >> 24) as u8;
 
         match opcode {
             // --- I-Type (8-bit opcode, 24-bit immediate) ---
-            0x01 => Ok(Self::LDI(Self::decode_i(word))),
-            0x02 => Ok(Self::ADDI(Self::decode_i(word))),
-            0x03 => Ok(Self::SUBI(Self::decode_i(word))),
-            0x04 => Ok(Self::MULI(Self::decode_i(word))),
-            0x05 => Ok(Self::DIVI(Self::decode_i(word))),
+            0x01 => Ok(Self::ldi(Self::decode_i(word))),
+            0x02 => Ok(Self::addi(Self::decode_i(word))),
+            0x03 => Ok(Self::subi(Self::decode_i(word))),
+            0x04 => Ok(Self::muli(Self::decode_i(word))),
+            0x05 => Ok(Self::divi(Self::decode_i(word))),
 
             // --- Jump I-Type (8-bit opcode, 24-bit immediate) ---
-            0x20 => Ok(Self::JEZ(Self::decode_i(word))),
-            0x21 => Ok(Self::JNZ(Self::decode_i(word))),
-            0x22 => Ok(Self::JGZ(Self::decode_i(word))),
-            0x23 => Ok(Self::JLZ(Self::decode_i(word))),
-            0x24 => Ok(Self::JMP(Self::decode_i(word))),
-            0x25 => Ok(Self::JLW(Self::decode_i(word))),
+            0x20 => Ok(Self::jez(Self::decode_i(word))),
+            0x21 => Ok(Self::jnz(Self::decode_i(word))),
+            0x22 => Ok(Self::jgz(Self::decode_i(word))),
+            0x23 => Ok(Self::jlz(Self::decode_i(word))),
+            0x24 => Ok(Self::jmp(Self::decode_i(word))),
+            0x25 => Ok(Self::jlw(Self::decode_i(word))),
 
             // --- Memory operations (8-bit opcode, 5-bit Rs1, 1-bit pre/post, 18-bit imm) ---
-            0x30 => Ok(Self::RMB(Self::decode_ri(word))),
-            0x31 => Ok(Self::RMBS(Self::decode_ri(word))),
-            0x32 => Ok(Self::RMH(Self::decode_ri(word))),
-            0x33 => Ok(Self::RMHS(Self::decode_ri(word))),
-            0x34 => Ok(Self::RMW(Self::decode_ri(word))),
-            0x35 => Ok(Self::RMWS(Self::decode_ri(word))),
-            0x36 => Ok(Self::RMD(Self::decode_ri(word))),
-            0x37 => Ok(Self::WMB(Self::decode_ri(word))),
-            0x38 => Ok(Self::WMH(Self::decode_ri(word))),
-            0x39 => Ok(Self::WMW(Self::decode_ri(word))),
-            0x3A => Ok(Self::WMD(Self::decode_ri(word))),
+            0x30 => Ok(Self::rmb(Self::decode_ri(word))),
+            0x31 => Ok(Self::rmbs(Self::decode_ri(word))),
+            0x32 => Ok(Self::rmh(Self::decode_ri(word))),
+            0x33 => Ok(Self::rmhs(Self::decode_ri(word))),
+            0x34 => Ok(Self::rmw(Self::decode_ri(word))),
+            0x35 => Ok(Self::rmws(Self::decode_ri(word))),
+            0x36 => Ok(Self::rmd(Self::decode_ri(word))),
+            0x37 => Ok(Self::wmb(Self::decode_ri(word))),
+            0x38 => Ok(Self::wmh(Self::decode_ri(word))),
+            0x39 => Ok(Self::wmw(Self::decode_ri(word))),
+            0x3A => Ok(Self::wmd(Self::decode_ri(word))),
 
             // Special register based control flow (no ACC clobbering)
-            0x40 => Ok(Self::JTR(Self::decode_r(word))),
-            0x41 => Ok(Self::JLR(Self::decode_r(word))),
+            0x40 => Ok(Self::jtr(Self::decode_r(word))),
+            0x41 => Ok(Self::jlr(Self::decode_r(word))),
 
             // --- R-Type (8-bit opcode, 5-bit Rs1, 19-bit unused) ---
-            0x50 => Ok(Self::LDA(Self::decode_r(word))),
-            0x51 => Ok(Self::STA(Self::decode_r(word))),
-            0x52 => Ok(Self::AND(Self::decode_r(word))),
-            0x53 => Ok(Self::OR(Self::decode_r(word))),
-            0x54 => Ok(Self::XOR(Self::decode_r(word))),
-            0x55 => Ok(Self::SHL(Self::decode_r(word))),
-            0x56 => Ok(Self::SHR(Self::decode_r(word))),
-            0x57 => Ok(Self::SHRS(Self::decode_r(word))),
-            0x58 => Ok(Self::ADD(Self::decode_r(word))),
-            0x59 => Ok(Self::SUB(Self::decode_r(word))),
-            0x5A => Ok(Self::MUL(Self::decode_r(word))),
-            0x5B => Ok(Self::MULS(Self::decode_r(word))),
-            0x5C => Ok(Self::DIV(Self::decode_r(word))),
-            0x5D => Ok(Self::DIVS(Self::decode_r(word))),
+            0x50 => Ok(Self::lda(Self::decode_r(word))),
+            0x51 => Ok(Self::sta(Self::decode_r(word))),
+            0x52 => Ok(Self::and(Self::decode_r(word))),
+            0x53 => Ok(Self::or(Self::decode_r(word))),
+            0x54 => Ok(Self::xor(Self::decode_r(word))),
+            0x55 => Ok(Self::shl(Self::decode_r(word))),
+            0x56 => Ok(Self::shr(Self::decode_r(word))),
+            0x57 => Ok(Self::shrs(Self::decode_r(word))),
+            0x58 => Ok(Self::add(Self::decode_r(word))),
+            0x59 => Ok(Self::sub(Self::decode_r(word))),
+            0x5A => Ok(Self::mul(Self::decode_r(word))),
+            0x5B => Ok(Self::muls(Self::decode_r(word))),
+            0x5C => Ok(Self::div(Self::decode_r(word))),
+            0x5D => Ok(Self::divs(Self::decode_r(word))),
 
             // LR specific ops
-            0xE0 => Ok(Self::LLR(Self::decode_r(word))),
-            0xE1 => Ok(Self::SLR(Self::decode_r(word))),
-            0xE2 => Ok(Self::RLR(Self::decode_ri(word))),
-            0xE3 => Ok(Self::WLR(Self::decode_ri(word))),
+            0xE0 => Ok(Self::llr(Self::decode_r(word))),
+            0xE1 => Ok(Self::slr(Self::decode_r(word))),
+            0xE2 => Ok(Self::rlr(Self::decode_ri(word))),
+            0xE3 => Ok(Self::wlr(Self::decode_ri(word))),
 
             // --- Zero-Operand ---
-            0xF0 => Ok(Self::ZERO),
-            0xF1 => Ok(Self::NOT),
-            0xF2 => Ok(Self::LPC),
-            0xF3 => Ok(Self::RTL),
-            0xFE => Ok(Self::NOP),
-            0xFF => Ok(Self::HLT),
+            0xF0 => Ok(Self::zero),
+            0xF1 => Ok(Self::not),
+            0xF2 => Ok(Self::lpc),
+            0xF3 => Ok(Self::rtl),
+            0xFE => Ok(Self::nop),
+            0xFF => Ok(Self::hlt),
 
             // Fallback for unimplemented or invalid opcodes
             _ => Err(Trap::IllegalInstruction),

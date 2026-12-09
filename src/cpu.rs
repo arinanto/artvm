@@ -201,23 +201,23 @@ impl<'a> Cpu<'a> {
 
         match instruction {
             // I-Type
-            Instruction::LDI(imm) => {
+            Instruction::ldi(imm) => {
                 self.acc = imm as u64;
                 Ok(NextStep::Continue)
             }
-            Instruction::ADDI(imm) => {
+            Instruction::addi(imm) => {
                 self.acc = self.acc.wrapping_add(imm as u64);
                 Ok(NextStep::Continue)
             }
-            Instruction::SUBI(imm) => {
+            Instruction::subi(imm) => {
                 self.acc = self.acc.wrapping_sub(imm as u64);
                 Ok(NextStep::Continue)
             }
-            Instruction::MULI(imm) => {
+            Instruction::muli(imm) => {
                 self.acc = self.acc.wrapping_mul(imm as u64);
                 Ok(NextStep::Continue)
             }
-            Instruction::DIVI(imm) => {
+            Instruction::divi(imm) => {
                 if imm == 0 {
                     self.acc = 0 // AArch64 style zero on div by zero
                 } else {
@@ -227,101 +227,101 @@ impl<'a> Cpu<'a> {
             }
 
             // Jump
-            Instruction::JEZ(imm) => self.jump_relative_if(self.acc == 0, imm),
-            Instruction::JNZ(imm) => self.jump_relative_if(self.acc != 0, imm),
-            Instruction::JGZ(imm) => self.jump_relative_if(self.acc_i64() > 0, imm),
-            Instruction::JLZ(imm) => self.jump_relative_if(self.acc_i64() < 0, imm),
-            Instruction::JMP(imm) => self.jump_relative_if(true, imm),
-            Instruction::JLW(imm) => {
+            Instruction::jez(imm) => self.jump_relative_if(self.acc == 0, imm),
+            Instruction::jnz(imm) => self.jump_relative_if(self.acc != 0, imm),
+            Instruction::jgz(imm) => self.jump_relative_if(self.acc_i64() > 0, imm),
+            Instruction::jlz(imm) => self.jump_relative_if(self.acc_i64() < 0, imm),
+            Instruction::jmp(imm) => self.jump_relative_if(true, imm),
+            Instruction::jlw(imm) => {
                 self.lr = self.pc + 4; // Next instruction address before the jump
                 self.jump_relative_if(true, imm)
             }
 
             // Memory
-            Instruction::RMB(rpi) => read_mem!(self, rpi, read_byte, u64::from),
-            Instruction::RMBS(rpi) => {
+            Instruction::rmb(rpi) => read_mem!(self, rpi, read_byte, u64::from),
+            Instruction::rmbs(rpi) => {
                 read_mem!(self, rpi, read_byte, |d| i64::from(d as i8) as u64)
             }
-            Instruction::RMH(rpi) => read_mem!(self, rpi, read_half, u64::from),
-            Instruction::RMHS(rpi) => {
+            Instruction::rmh(rpi) => read_mem!(self, rpi, read_half, u64::from),
+            Instruction::rmhs(rpi) => {
                 read_mem!(self, rpi, read_half, |d| i64::from(d as i16) as u64)
             }
-            Instruction::RMW(rpi) => read_mem!(self, rpi, read_word, u64::from),
-            Instruction::RMWS(rpi) => {
+            Instruction::rmw(rpi) => read_mem!(self, rpi, read_word, u64::from),
+            Instruction::rmws(rpi) => {
                 read_mem!(self, rpi, read_word, |d| i64::from(d as i32) as u64)
             }
-            Instruction::RMD(rpi) => read_mem!(self, rpi, read_double, u64::from),
-            Instruction::WMB(rpi) => write_mem!(self, rpi, write_byte, u8),
-            Instruction::WMH(rpi) => write_mem!(self, rpi, write_half, u16),
-            Instruction::WMW(rpi) => write_mem!(self, rpi, write_word, u32),
-            Instruction::WMD(rpi) => write_mem!(self, rpi, write_double, u64),
+            Instruction::rmd(rpi) => read_mem!(self, rpi, read_double, u64::from),
+            Instruction::wmb(rpi) => write_mem!(self, rpi, write_byte, u8),
+            Instruction::wmh(rpi) => write_mem!(self, rpi, write_half, u16),
+            Instruction::wmw(rpi) => write_mem!(self, rpi, write_word, u32),
+            Instruction::wmd(rpi) => write_mem!(self, rpi, write_double, u64),
 
             // Special register based control flow (no ACC clobbering)
-            Instruction::JTR(reg_id) => {
+            Instruction::jtr(reg_id) => {
                 let target = reg!(self, reg_id);
                 Ok(NextStep::Jump(target))
             }
-            Instruction::JLR(reg_id) => {
+            Instruction::jlr(reg_id) => {
                 let target = reg!(self, reg_id);
                 self.lr = self.pc + 4; // Next instruction address before the jump
                 Ok(NextStep::Jump(target))
             }
 
             // R-Type
-            Instruction::LDA(reg_id) => {
+            Instruction::lda(reg_id) => {
                 self.acc = reg!(self, reg_id);
                 Ok(NextStep::Continue)
             }
-            Instruction::STA(reg_id) => {
+            Instruction::sta(reg_id) => {
                 reg!(mut self, reg_id) = self.acc;
                 Ok(NextStep::Continue)
             }
-            Instruction::AND(reg_id) => {
+            Instruction::and(reg_id) => {
                 self.acc &= reg!(self, reg_id);
                 Ok(NextStep::Continue)
             }
-            Instruction::OR(reg_id) => {
+            Instruction::or(reg_id) => {
                 self.acc |= reg!(self, reg_id);
                 Ok(NextStep::Continue)
             }
-            Instruction::XOR(reg_id) => {
+            Instruction::xor(reg_id) => {
                 self.acc ^= reg!(self, reg_id);
                 Ok(NextStep::Continue)
             }
-            Instruction::SHL(reg_id) => {
+            Instruction::shl(reg_id) => {
                 let shift_by = reg!(self, reg_id);
                 check_shift!(self, shift_by);
                 self.acc <<= reg!(self, reg_id);
                 Ok(NextStep::Continue)
             }
-            Instruction::SHR(reg_id) => {
+            Instruction::shr(reg_id) => {
                 let shift_by = reg!(self, reg_id);
                 check_shift!(self, shift_by);
                 self.acc >>= reg!(self, reg_id);
                 Ok(NextStep::Continue)
             }
-            Instruction::SHRS(reg_id) => {
+            Instruction::shrs(reg_id) => {
                 let shift_by = reg!(self, reg_id);
                 check_shift!(self, shift_by);
                 self.acc = ((self.acc as i64) >> shift_by) as u64;
                 Ok(NextStep::Continue)
             }
-            Instruction::ADD(reg_id) => {
+            Instruction::add(reg_id) => {
                 self.acc = self.acc.wrapping_add(reg!(self, reg_id));
                 Ok(NextStep::Continue)
             }
-            Instruction::SUB(reg_id) => {
+            Instruction::sub(reg_id) => {
                 self.acc = self.acc.wrapping_sub(reg!(self, reg_id));
                 Ok(NextStep::Continue)
             }
-            Instruction::MUL(reg_id) => {
+            Instruction::mul(reg_id) => {
                 let rhs = reg!(self, reg_id) as u128;
                 let prod: u128 = (self.acc as u128) * rhs;
                 self.acc = prod as u64;
                 reg!(mut self, reg_id) = (prod >> 64) as u64;
                 Ok(NextStep::Continue)
             }
-            Instruction::MULS(reg_id) => {
+            Instruction::muls(reg_id) => {
                 let lhs = (self.acc as i64) as i128;
                 let rhs = (reg!(self, reg_id) as i64) as i128;
                 let bits = (lhs * rhs) as u128;
@@ -329,7 +329,7 @@ impl<'a> Cpu<'a> {
                 reg!(mut self, reg_id) = (bits >> 64) as u64;
                 Ok(NextStep::Continue)
             }
-            Instruction::DIV(reg_id) => {
+            Instruction::div(reg_id) => {
                 let divisor = reg!(self, reg_id);
                 if divisor == 0 {
                     self.acc = 0;
@@ -341,7 +341,7 @@ impl<'a> Cpu<'a> {
                 }
                 Ok(NextStep::Continue)
             }
-            Instruction::DIVS(reg_id) => {
+            Instruction::divs(reg_id) => {
                 let divisor = reg!(self, reg_id) as i64;
                 if divisor == 0 {
                     self.acc = 0;
@@ -355,39 +355,39 @@ impl<'a> Cpu<'a> {
             }
 
             // LR specific ops
-            Instruction::LLR(reg_id) => {
+            Instruction::llr(reg_id) => {
                 self.lr = reg!(self, reg_id);
                 Ok(NextStep::Continue)
             }
-            Instruction::SLR(reg_id) => {
+            Instruction::slr(reg_id) => {
                 reg!(mut self, reg_id) = self.lr;
                 Ok(NextStep::Continue)
             }
-            Instruction::RLR((reg, pre, imm)) => {
+            Instruction::rlr((reg, pre, imm)) => {
                 let addr = self.indexed_addr(reg, pre, imm)?;
                 self.lr = self.memory.read_double(addr)?;
                 Ok(NextStep::Continue)
             }
-            Instruction::WLR((reg, pre, imm)) => {
+            Instruction::wlr((reg, pre, imm)) => {
                 let addr = self.indexed_addr(reg, pre, imm)?;
                 self.memory.write_double(addr, self.lr)?;
                 Ok(NextStep::Continue)
             }
 
             // Zero-Operand
-            Instruction::ZERO => {
+            Instruction::zero => {
                 self.acc = 0;
                 Ok(NextStep::Continue)
             }
-            Instruction::NOT => {
+            Instruction::not => {
                 self.acc = !self.acc;
                 Ok(NextStep::Continue)
             }
-            Instruction::LPC => {
+            Instruction::lpc => {
                 self.acc = self.pc;
                 Ok(NextStep::Continue)
             }
-            Instruction::RTL => {
+            Instruction::rtl => {
                 if self.lr > 0 {
                     let target = self.lr;
                     self.lr = 0;
@@ -396,8 +396,8 @@ impl<'a> Cpu<'a> {
                     Err(Trap::JumpLinkEmpty)
                 }
             }
-            Instruction::NOP => Ok(NextStep::Continue),
-            Instruction::HLT => {
+            Instruction::nop => Ok(NextStep::Continue),
+            Instruction::hlt => {
                 self.halted = true;
                 Ok(NextStep::Continue)
             }

@@ -89,6 +89,12 @@ macro_rules! write_mem {
         let (reg, pre, imm) = $rpi;
         let addr = $vm.indexed_addr(reg, pre, imm)?;
         $vm.memory.$write_fn(addr, $vm.acc as $ty)?;
+
+        // Only invalidate if the write landed in executable RAM (0x01...)
+        if (addr >> 56) == 0x01 {
+            $vm.invalidate_icache_range(addr, std::mem::size_of::<$ty>() as u64);
+        }
+
         Ok(NextStep::Continue)
     }};
 }
@@ -108,10 +114,16 @@ enum NextStep {
     Jump(u64),
 }
 
+struct ICacheEntry {
+    addr: u64,
+    inst: Instruction,
+}
+
 // Everything is plain unsigned on the CPU, only instructions have signess.
 pub struct Cpu<'a> {
-    acc: u64,               // The Accumulator
-    registers: [u64; 32],   // R0 to R31
+    acc: u64,                           // The Accumulator
+    registers: [u64; 32],               // R0 to R31
+    icache: [Option<ICacheEntry>; 512], // 128 entries instruction cache
     memory: &'a mut Memory, // Byte-addressable main memory (e.g., initialized to a fixed size like 65536)
     pc: u64,                // Program Counter: address of the instruction being executed
     lr: u64,                // Link register: 0 when empty, jlw/jlr write PC+4, rtl erases it
@@ -124,8 +136,9 @@ impl<'a> Cpu<'a> {
         let mut registers = [0; 32];
         registers[31] = memory.top_of_ram(); // Initialize R31 to top of RAM (stack pointer by convention)
         Cpu {
-            acc: 0,       // The Accumulator
-            registers,    // R0 to R31
+            acc: 0,    // The Accumulator
+            registers, // R0 to R31
+            icache: [const { None }; 512],
             memory, // Byte-addressable main memory (e.g., initialized to a fixed size like 65536)
             pc: 0,  // Program Counter: address of the instruction being executed
             lr: 0,  // no pending link; 0 is unreachable as a real jlw/jlr link
@@ -134,9 +147,16 @@ impl<'a> Cpu<'a> {
         }
     }
 
+    #[inline]
+    fn fetch_and_decode(&self) -> Result<Instruction, Trap> {
+        let word = self.memory.read_word(self.pc)?;
+        Instruction::decode(word).map_err(|_| Trap::IllegalInstruction)
+    }
+
     /// ACC reinterpreted as signed. Only the instructions the ISA calls signed
     /// (`jgz`, `jlz`, `shrs`, `muls`, `divs`) should route through this; every
     /// other path treats the same bits as `u64`.
+    #[inline]
     fn acc_i64(&self) -> i64 {
         self.acc as i64
     }
@@ -144,6 +164,7 @@ impl<'a> Cpu<'a> {
     /// Computes the target of a `jez..jmp`: a 24-bit signed *word* offset added
     /// to this instruction's own address, which is what `PC` still holds. The
     /// result is the final byte address -- the caller must not add 4 to it.
+    #[inline]
     fn jump_relative_if(&mut self, condition: bool, imm: i32) -> Result<NextStep, Trap> {
         if !condition {
             return Ok(NextStep::Continue);
@@ -165,6 +186,7 @@ impl<'a> Cpu<'a> {
     /// afterwards. Wrapping, and unconditional -- the register is written even
     /// when the immediate is 0, and before the caller attempts the access, so a
     /// faulting load or store leaves the pointer already moved.
+    #[inline]
     fn indexed_addr(&mut self, reg: u8, pre: bool, imm: i32) -> Result<u64, Trap> {
         let base = reg!(self, reg);
         let updated = base.wrapping_add_signed(imm as i64);
@@ -174,6 +196,23 @@ impl<'a> Cpu<'a> {
             false => base,
             true => updated,
         })
+    }
+
+    #[inline]
+    fn invalidate_icache_range(&mut self, addr: u64, len: u64) {
+        let start_pc = addr & !0b11;
+        let end_pc = (addr.saturating_add(len.saturating_sub(1))) & !0b11;
+
+        let mut pc = start_pc;
+        while pc <= end_pc {
+            let cache_idx = ((pc >> 2) as usize) % self.icache.len();
+            if let Some(entry) = &self.icache[cache_idx] {
+                if entry.addr == pc {
+                    self.icache[cache_idx] = None;
+                }
+            }
+            pc = pc + 4;
+        }
     }
 
     /// Executes the instruction at `PC` and reports what the loop should do
@@ -196,8 +235,21 @@ impl<'a> Cpu<'a> {
             return Err(Trap::MaxAllowedCycleExceeded);
         }
 
-        let word = self.memory.read_word(self.pc)?;
-        let instruction = Instruction::decode(word).map_err(|_| Trap::IllegalInstruction)?;
+        let cache_idx = ((self.pc >> 2) as usize) % self.icache.len();
+        let instruction = match &self.icache[cache_idx] {
+            // Cache hit: slot is Some AND the stored PC matches our current PC
+            Some(entry) if entry.addr == self.pc => entry.inst,
+
+            // Cache miss: slot is None OR occupied by a different PC (collision)
+            _ => {
+                let decoded = self.fetch_and_decode()?;
+                self.icache[cache_idx] = Some(ICacheEntry {
+                    addr: self.pc,
+                    inst: decoded,
+                });
+                decoded
+            }
+        };
 
         match instruction {
             // I-Type
@@ -376,6 +428,11 @@ impl<'a> Cpu<'a> {
             Instruction::wlr((reg, pre, imm)) => {
                 let addr = self.indexed_addr(reg, pre, imm)?;
                 self.memory.write_double(addr, self.lr)?;
+
+                if (addr >> 56) == 0x01 {
+                    self.invalidate_icache_range(addr, 8);
+                }
+
                 Ok(NextStep::Continue)
             }
 

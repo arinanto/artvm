@@ -95,6 +95,8 @@ pub type Imm18 = i32;
 // three rather than a struct with a name nobody would type twice.
 pub type RegIdImm18 = (RegId, bool, Imm18);
 
+pub type RegIdRegId = (RegId, RegId);
+
 #[allow(non_camel_case_types)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Instruction {
@@ -148,20 +150,20 @@ pub enum Instruction {
     jlr(RegId), // [0x41] Jump and link to address at register
 
     // --- R-Type (8-bit Opcode, 5-bit Rs1, 19-bit Unused/Sub-op) ---
-    lda(RegId),  // [0x50] Load ACC from Register
-    sta(RegId),  // [0x51] Store ACC into Register
-    and(RegId),  // [0x52] Bitwise ACC and Rs1
-    or(RegId),   // [0x53] Bitwise ACC or Rs1
-    xor(RegId),  // [0x54] Bitwise ACC xor Rs1
-    shl(RegId),  // [0x55] Logical/Arithmetic shift left
-    shr(RegId),  // [0x56] Logical shift right (unsigned)
-    shrs(RegId), // [0x57] Arithmetic shift right (signed)
-    add(RegId),  // [0x58] Add Register to ACC
-    sub(RegId),  // [0x59] Subtract Register from ACC
-    mul(RegId),  // [0x5A] Unsigned multiply (low -> ACC, high -> Rs1)
-    muls(RegId), // [0x5B] Signed multiply (low -> ACC, high -> Rs1)
-    div(RegId),  // [0x5C] Unsigned divide (quotient -> ACC, rem -> Rs1)
-    divs(RegId), // [0x5D] Signed divide (quotient -> ACC, rem -> Rs1)
+    lda(RegId),       // [0x50] Load ACC from Register
+    sta(RegId),       // [0x51] Store ACC into Register
+    and(RegId),       // [0x52] Bitwise ACC and Rs1
+    or(RegId),        // [0x53] Bitwise ACC or Rs1
+    xor(RegId),       // [0x54] Bitwise ACC xor Rs1
+    shl(RegId),       // [0x55] Logical/Arithmetic shift left
+    shr(RegId),       // [0x56] Logical shift right (unsigned)
+    shrs(RegId),      // [0x57] Arithmetic shift right (signed)
+    add(RegId),       // [0x58] Add Register to ACC
+    sub(RegId),       // [0x59] Subtract Register from ACC
+    mul(RegIdRegId),  // [0x5A] Unsigned multiply (low -> ACC, high -> Rs2)
+    muls(RegIdRegId), // [0x5B] Signed multiply (low -> ACC, high -> Rs2)
+    div(RegIdRegId),  // [0x5C] Unsigned divide (quotient -> ACC, rem -> Rs2)
+    divs(RegIdRegId), // [0x5D] Signed divide (quotient -> ACC, rem -> Rs2)
 
     // LR specific ops. rlr/wlr take the same {register, pre/post, imm18} operand
     // as the memory ops, and adjust the register the same way.
@@ -184,7 +186,7 @@ pub enum Instruction {
 
 impl Instruction {
     #[inline]
-    fn decode_i(word: u32) -> i32 {
+    fn decode_i(word: u32) -> Imm24 {
         // Extract 24-bit immediate (bits 23..0)
         let imm24 = word & 0x00FFFFFF;
 
@@ -194,10 +196,10 @@ impl Instruction {
     }
 
     #[inline]
-    fn decode_r(word: u32) -> u8 {
+    fn decode_r(word: u32) -> RegId {
         // Extract 5-bit register index (bits 23..19)
         // 0x1F is binary 11111, which masks out everything except the lowest 5 bits.
-        ((word >> 19) & 0x1F) as u8
+        ((word >> 19) & 0x1F) as RegId
     }
 
     /// Splits the 24-bit operand field of a memory op (and of rlr/wlr) into
@@ -228,6 +230,16 @@ impl Instruction {
         let offset = ((imm18 as i32) << 14) >> 14;
 
         (reg, pre, offset)
+    }
+
+    #[inline]
+    fn decode_rr(word: u32) -> RegIdRegId {
+        // Extract 5-bit register index (bits 23..19)
+        // 0x1F is binary 11111, which masks out everything except the lowest 5 bits.
+        let rs1 = ((word >> 19) & 0x1F) as RegId;
+        let rs2 = ((word >> 14) & 0x1F) as RegId;
+
+        (rs1, rs2)
     }
 
     /// Decodes a raw 32-bit word from memory into an Instruction.
@@ -280,10 +292,10 @@ impl Instruction {
             0x57 => Ok(Self::shrs(Self::decode_r(word))),
             0x58 => Ok(Self::add(Self::decode_r(word))),
             0x59 => Ok(Self::sub(Self::decode_r(word))),
-            0x5A => Ok(Self::mul(Self::decode_r(word))),
-            0x5B => Ok(Self::muls(Self::decode_r(word))),
-            0x5C => Ok(Self::div(Self::decode_r(word))),
-            0x5D => Ok(Self::divs(Self::decode_r(word))),
+            0x5A => Ok(Self::mul(Self::decode_rr(word))),
+            0x5B => Ok(Self::muls(Self::decode_rr(word))),
+            0x5C => Ok(Self::div(Self::decode_rr(word))),
+            0x5D => Ok(Self::divs(Self::decode_rr(word))),
 
             // LR specific ops
             0xE0 => Ok(Self::llr(Self::decode_r(word))),

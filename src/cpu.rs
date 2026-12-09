@@ -314,42 +314,42 @@ impl<'a> Cpu<'a> {
                 self.acc = self.acc.wrapping_sub(reg!(self, reg_id));
                 Ok(NextStep::Continue)
             }
-            Instruction::mul(reg_id) => {
-                let rhs = reg!(self, reg_id) as u128;
+            Instruction::mul((rs1, rs2)) => {
+                let rhs = reg!(self, rs1) as u128;
                 let prod: u128 = (self.acc as u128) * rhs;
                 self.acc = prod as u64;
-                reg!(mut self, reg_id) = (prod >> 64) as u64;
+                reg!(mut self, rs2) = (prod >> 64) as u64;
                 Ok(NextStep::Continue)
             }
-            Instruction::muls(reg_id) => {
+            Instruction::muls((rs1, rs2)) => {
                 let lhs = (self.acc as i64) as i128;
-                let rhs = (reg!(self, reg_id) as i64) as i128;
+                let rhs = (reg!(self, rs1) as i64) as i128;
                 let bits = (lhs * rhs) as u128;
                 self.acc = bits as u64;
-                reg!(mut self, reg_id) = (bits >> 64) as u64;
+                reg!(mut self, rs2) = (bits >> 64) as u64;
                 Ok(NextStep::Continue)
             }
-            Instruction::div(reg_id) => {
-                let divisor = reg!(self, reg_id);
+            Instruction::div((rs1, rs2)) => {
+                let divisor = reg!(self, rs1);
                 if divisor == 0 {
                     self.acc = 0;
-                    reg!(mut self, reg_id) = 0;
+                    reg!(mut self, rs2) = 0;
                 } else {
                     let dividend = self.acc;
                     self.acc = dividend / divisor;
-                    reg!(mut self, reg_id) = dividend % divisor;
+                    reg!(mut self, rs2) = dividend % divisor;
                 }
                 Ok(NextStep::Continue)
             }
-            Instruction::divs(reg_id) => {
-                let divisor = reg!(self, reg_id) as i64;
+            Instruction::divs((rs1, rs2)) => {
+                let divisor = reg!(self, rs1) as i64;
                 if divisor == 0 {
                     self.acc = 0;
-                    reg!(mut self, reg_id) = 0;
+                    reg!(mut self, rs2) = 0;
                 } else {
                     let dividend = self.acc as i64;
                     self.acc = dividend.wrapping_div(divisor) as u64;
-                    reg!(mut self, reg_id) = dividend.wrapping_rem(divisor) as u64;
+                    reg!(mut self, rs2) = dividend.wrapping_rem(divisor) as u64;
                 }
                 Ok(NextStep::Continue)
             }

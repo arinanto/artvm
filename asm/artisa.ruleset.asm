@@ -9,6 +9,7 @@
 ; Instructions are 32-bit wide:
 ;     8-bit Opcode, 24-bit Immediate                    (I-Type)
 ;     8-bit Opcode, 5-bit Rs1, 19-bit Unused            (R-Type)
+;     8-bit Opcode, 5-bit Rs1, 5-bit Rs2, 14-bit Unused (mul/muls/div/divs)
 ;     8-bit Opcode, 5-bit Rs1, 1-bit pre/post, 18-bit imm  (memory ops, LR ops)
 ;
 ; Machine state is ACC, r0..r31, PC and LR. There is no SP register and no
@@ -41,9 +42,11 @@
     #outp 0
 }
 
-; Register operand r0..r31. `u5` is the 5-bit field Instruction::decode_r() masks
-; out with 0x1F; r32 and above fail at assembly time instead of decoding to a
-; garbage register index at runtime.
+; Register operand r0..r31. `u5` is the 5-bit field Instruction::decode_r()
+; masks out with 0x1F -- the same field Instruction::decode_rr() reads twice for
+; the two-result ops, at bits 23..19 for Rs1 and 18..14 for Rs2. r32 and above
+; fail at assembly time instead of decoding to a garbage register index at
+; runtime.
 #subruledef reg {
     r{n: u5} => n`5
 }
@@ -236,11 +239,25 @@
 
     ; --- Register ALU & Transfer (R-Type: 8-bit Opcode, 5-bit Rs1, 19-bit 0) ---
     ; ACC is the implicit destination of every operation, with Rs1 as the
-    ; second operand. Four of them also write Rs1: mul/muls leave the high 64
-    ; bits of the product there, div/divs the remainder -- and a zero divisor is
-    ; not a trap, it yields 0 in ACC and in Rs1 alike. Shifts take the count
-    ; from Rs1 (not an immediate) and trap when it exceeds 63; shl is plain
-    ; logical shift left, shr fills with zeros, shrs replicates the sign bit.
+    ; second operand. Shifts take the count from Rs1 (not an immediate) and trap
+    ; when it exceeds 63; shl is plain logical shift left, shr fills with zeros,
+    ; shrs replicates the sign bit.
+    ;
+    ; mul, muls, div and divs are the exception to the one-register shape: they
+    ; produce two results, so they name two registers (8-bit Opcode, 5-bit Rs1,
+    ; 5-bit Rs2, 14-bit 0) and the second field is where the extra one goes.
+    ; Rs1 is the source, read and left alone; Rs2 receives the high 64 bits of
+    ; the product for mul/muls, or the remainder for div/divs, with the low half
+    ; or the quotient in ACC. A zero divisor is not a trap: it yields 0 in ACC
+    ; and in Rs2 alike.
+    ;
+    ; Rs2 may name Rs1. `mul r11, r11` is legal, not an error: Rs1 is read before
+    ; Rs2 is written, so the register ends up holding the second result, which
+    ; is the clobbering behaviour the one-register form always had. The bare
+    ; `mul r11` below is that same word, and exists so sources written against
+    ; the old shape keep assembling; it is not the same *bytes* such a source
+    ; used to emit -- that word had Rs2 = r0, and the VM now writes r0 for it --
+    ; so anything already assembled has to be rebuilt, not trusted.
     lda {rs1: reg}  => $le(0x50`8 @ rs1 @ 0`19)
     sta {rs1: reg}  => $le(0x51`8 @ rs1 @ 0`19)
     and {rs1: reg}  => $le(0x52`8 @ rs1 @ 0`19)
@@ -251,10 +268,14 @@
     shrs {rs1: reg} => $le(0x57`8 @ rs1 @ 0`19)
     add {rs1: reg}  => $le(0x58`8 @ rs1 @ 0`19)
     sub {rs1: reg}  => $le(0x59`8 @ rs1 @ 0`19)
-    mul {rs1: reg}  => $le(0x5A`8 @ rs1 @ 0`19)
-    muls {rs1: reg} => $le(0x5B`8 @ rs1 @ 0`19)
-    div {rs1: reg}  => $le(0x5C`8 @ rs1 @ 0`19)
-    divs {rs1: reg} => $le(0x5D`8 @ rs1 @ 0`19)
+    mul {rs1: reg}, {rs2: reg}  => $le(0x5A`8 @ rs1 @ rs2 @ 0`14)
+    mul {rs1: reg}              => $le(0x5A`8 @ rs1 @ rs1 @ 0`14)
+    muls {rs1: reg}, {rs2: reg} => $le(0x5B`8 @ rs1 @ rs2 @ 0`14)
+    muls {rs1: reg}             => $le(0x5B`8 @ rs1 @ rs1 @ 0`14)
+    div {rs1: reg}, {rs2: reg}  => $le(0x5C`8 @ rs1 @ rs2 @ 0`14)
+    div {rs1: reg}              => $le(0x5C`8 @ rs1 @ rs1 @ 0`14)
+    divs {rs1: reg}, {rs2: reg} => $le(0x5D`8 @ rs1 @ rs2 @ 0`14)
+    divs {rs1: reg}             => $le(0x5D`8 @ rs1 @ rs1 @ 0`14)
 
     ; --- Link Register Ops (0xE0 .. 0xE3) ---
     ; LR is a single 64-bit slot, seeded to 0, written by jlr and jlw with

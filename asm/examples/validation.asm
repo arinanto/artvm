@@ -1,6 +1,83 @@
 ; SPDX-FileCopyrightText: 2026 Rinaldi Widianto
 ; SPDX-License-Identifier: MPL-2.0
-; ArtISA VM Validation Suite
+;
+; The instruction-set smoke test: one numbered test per instruction class,
+; immediate arithmetic through memory, ending in a marker the state dump shows.
+; What it leaves out is in "Not covered" below.
+;
+; Reporting protocol. r30 is set at the start of each test and holds that test's
+; number for the rest of it, so a halt that is not the pass marker says exactly
+; where the run stopped:
+;
+;     r30 = 1..7    the run reached fail, and test <r30> is the one that failed
+;     r30 = 0x7FFF  all seven passed
+;
+; Both exits are hlt, so nothing is printed and the exit code is 0 either way:
+; read the dump. ACC is the useful part of it, because every check computes
+; actual - expected in ACC and branches on the zero flag, so a failure leaves
+; the difference in ACC and the expected value in r29. That difference is the
+; first thing to look at -- it says which comparison inside the test failed,
+; where r30 only says which test.
+;
+; Registers, by convention:
+;
+;     r30        the test number, or the pass marker
+;     r29        expected value, loaded immediately before each comparison
+;     r10, r11   actual value, and the scratch the comparison uses
+;     r12        test 2's result, compared at the end of that test
+;     r1         shift counts, and the shift that builds the RAM base
+;     r20, r21   RAM base pointer, and the address being read back
+;     r31        untouched, except for test 6's frame, which restores it
+;
+; Tests, in the order they run:
+;
+;   1  immediate arithmetic, including a negative immediate: (100+25-30)*3/5-7
+;      = 50, where `addi #-7` only lands on 50 if the 24-bit field sign-extends
+;   2  lpc yields its own address -- two of them, 8 bytes apart, which checks
+;      the word size at the same time -- then zero/not/and/or/xor on one value
+;   3  the three shifts: shl, shr (logical) and shrs (arithmetic), the last two
+;      on the same negative value so the difference between them shows, each
+;      taking its count from a register rather than an immediate
+;   4  mul/muls, div/divs, and division by zero: the high half of the product
+;      left in the source register, the remainder there after a division,
+;      signed division truncating toward zero, and 0 in ACC and in Rs1 when the
+;      divisor is 0
+;   5  each conditional jump taken on its own condition (jez, jgz, jlz, jnz),
+;      then jmp
+;   6  the call machinery: jlw/rtl as a leaf, then the same frame with an inner
+;      call nested inside it, so wlr/rlr have to save and restore LR; then jtr
+;      and jlr with a target computed at runtime. All of those check the link
+;      and that ACC came through the jump untouched
+;   7  memory: the RAM base built as 1 << 56, then stores and loads at 8, 16, 32
+;      and 64 bits, the sign-extending loads (rmbs/rmhs/rmws) on negative
+;      values, and the writeback flag moving r20 on both sides of the access
+;
+; What a passing run looks like:
+;
+;     r30 = 0x7FFF   Halted: true
+;     ACC = 0x7FFF   left there by the marker store
+;     r1  = 56       the shift count test 7 built the RAM base with
+;     r10 = 4321     the last double to round-trip, and r29 = 4321 with it
+;     r11 = 88       test 6's jlr argument
+;     r12 = 15       test 2's xor result
+;     r20 = 0x0100000000000020, r21 = 0x0100000000000010
+;     r31 = 0x0100000010000000   one past the end of RAM, as Cpu::new left it
+;     every other register 0
+;
+; The contract is r30 and Halted. The rest are consequences of what the last
+; tests happened to leave, so they move if a test is edited; PC and LR move if
+; instructions are inserted anywhere. LR is a stale link at the end -- test 6's
+; jlr wrote it and nothing returns through it.
+;
+; Not covered, each needing its own image because a trap ends the run:
+; MisalignedAccess, BusFault, IllegalInstruction and JumpLinkEmpty
+; (misaligned.asm is the model for that shape), the -c instruction budget, and
+; MMIO/stdout, which needs a device and not a dump. Nothing here checks the it
+; counter either: no instruction can read it.
+;
+; Assemble and run:
+;     customasm asm/examples/validation.asm
+;     cargo run --release -- asm/examples/validation.bin
 
 #include "../artisa.ruleset.asm"
 
@@ -236,7 +313,7 @@ test_call_and_indirect:
 
     ; Test jtr (indirect jump without link, preserves ACC)
     lpc             ; address of lpc
-    addi #24        ; jump ahead to jtr_target (3 words * 4 = 12 bytes past sta r10)
+    addi #24        ; jump ahead to jtr_target: 6 words from the lpc above
     sta r10
     ldi #77
     jtr r10         ; ACC stays 77
@@ -252,7 +329,7 @@ jtr_target:
 
     ; Test jlr (indirect jump with link, preserves ACC)
     lpc
-    addi #24        ; points to jlr_target
+    addi #24        ; points to jlr_target: 6 words from the lpc above
     sta r10
     ldi #88
     jlr r10         ; LR = address of next instruction (jmp fail), ACC stays 88

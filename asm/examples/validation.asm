@@ -25,6 +25,8 @@
 ;     r29        expected value, loaded immediately before each comparison
 ;     r10, r11   actual value, and the scratch the comparison uses
 ;     r12        test 2's result, compared at the end of that test
+;     r13        the second result of a two-result op: the high half of a
+;                product, or the remainder of a division
 ;     r1         shift counts, and the shift that builds the RAM base
 ;     r20, r21   RAM base pointer, and the address being read back
 ;     r31        untouched, except for test 6's frame, which restores it
@@ -38,10 +40,12 @@
 ;   3  the three shifts: shl, shr (logical) and shrs (arithmetic), the last two
 ;      on the same negative value so the difference between them shows, each
 ;      taking its count from a register rather than an immediate
-;   4  mul/muls, div/divs, and division by zero: the high half of the product
-;      left in the source register, the remainder there after a division,
-;      signed division truncating toward zero, and 0 in ACC and in Rs1 when the
-;      divisor is 0
+;   4  mul/muls, div/divs, and division by zero: the second result -- high half
+;      of the product, or the remainder -- in an explicit destination register
+;      while the operand survives, checked after every operation; signed
+;      division truncating toward zero; 0 in ACC and 0 in the destination when
+;      the divisor is 0; then the one-register spelling, which still assembles
+;      as Rs1 == Rs2 and so still overwrites its operand
 ;   5  each conditional jump taken on its own condition (jez, jgz, jlz, jnz),
 ;      then jmp
 ;   6  the call machinery: jlw/rtl as a leaf, then the same frame with an inner
@@ -200,11 +204,16 @@ test_mul_div:
     ldi #4
     sta r30
 
+    ; The second result goes to r13 and the operand stays in r11, so nothing
+    ; needs reloading between the operations below and r11 can be checked after
+    ; each one -- that is the whole difference from the clobbering form, where
+    ; every mul/div destroyed the register it had just read.
+
     ; Signed multiply with negative operands: (-6) * (-7) = 42, high word = 0
     ldi #-7
     sta r11
     ldi #-6
-    muls r11        ; ACC = 42, r11 = 0
+    muls r11, r13   ; ACC = 42, r13 = 0
     sta r10
 
     ldi #42
@@ -213,14 +222,20 @@ test_mul_div:
     sub r29
     jnz fail
 
-    lda r11         ; check high 64 bits == 0
+    lda r13         ; check high 64 bits == 0
+    jnz fail
+
+    ldi #-7         ; and the operand is still -7
+    sta r29
+    lda r11
+    sub r29
     jnz fail
 
     ; Signed division with negative dividend: (-25) / 4 -> q = -6, rem = -1
     ldi #4
     sta r11
     ldi #-25
-    divs r11        ; ACC = -6, r11 = -1
+    divs r11, r13   ; ACC = -6, r13 = -1
     sta r10
 
     ldi #-6
@@ -229,7 +244,13 @@ test_mul_div:
     sub r29
     jnz fail
 
-    ldi #-1
+    ldi #-1         ; remainder now lands in r13
+    sta r29
+    lda r13
+    sub r29
+    jnz fail
+
+    ldi #4          ; divisor untouched
     sta r29
     lda r11
     sub r29
@@ -239,7 +260,7 @@ test_mul_div:
     ldi #6
     sta r11
     ldi #100
-    div r11         ; ACC = 16, r11 = 4
+    div r11, r13    ; ACC = 16, r13 = 4
     sta r10
 
     ldi #16
@@ -250,17 +271,36 @@ test_mul_div:
 
     ldi #4
     sta r29
-    lda r11
+    lda r13
     sub r29
     jnz fail
 
-    ; Divide by zero: yields 0 in ACC and 0 in Rs1
+    ; Divide by zero: yields 0 in ACC and 0 in the destination
     zero
     sta r11
     ldi #999
-    divs r11        ; ACC = 0, r11 = 0
+    divs r11, r13   ; ACC = 0, r13 = 0
     jnz fail
-    lda r11
+    lda r13
+    jnz fail
+
+    ; The one-register spelling is still accepted and still destructive: it
+    ; assembles as Rs1 == Rs2, so 7 * 3 leaves the low half in ACC and writes the
+    ; high half back over the operand, exactly as this instruction did before
+    ; the second register field existed.
+    ldi #3
+    sta r11
+    ldi #7
+    mul r11         ; ACC = 21, r11 = 0
+    sta r10
+
+    ldi #21
+    sta r29
+    lda r10
+    sub r29
+    jnz fail
+
+    lda r11         ; overwritten by the high half, by design
     jnz fail
 
     jmp test_jumps

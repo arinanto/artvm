@@ -41,12 +41,14 @@
 //! r31 is only a convention -- so depth is the programmer's business, and saving
 //! `LR` is `wlr`/`rlr` (through memory) or `slr`/`llr` (through a register).
 //!
-//! `indexed_addr` is the one place the pre/post flag means anything. It computes
-//! the address *and* moves the register, in that order of decision: the register
-//! is written first, unconditionally, and the returned address is either the old
-//! value (post) or the new one (pre). A faulting access therefore always leaves
-//! the pointer already moved -- the same visible thing in either mode, which is
-//! what the dump after a trap shows.
+//! `indexed_addr` is the one place the two memory-operand flags mean anything.
+//! It computes the address *and* moves the register, in that order of decision:
+//! in post and pre the register is written first, unconditionally, and the
+//! returned address is either the old value (post) or the new one (pre), so a
+//! faulting access always leaves the pointer already moved. Offset -- pre with
+//! writeback clear -- is the third code, and it is the quiet one: it returns
+//! base + imm and writes the old value back, so neither a successful access nor
+//! a fault moves anything.
 //!
 //! Control flow and faults travel in separate channels: a taken jump is `Ok`,
 //! not a `Trap`, so `Trap` stays a fault type and `?` stays available for
@@ -181,12 +183,17 @@ impl<'a> Cpu<'a> {
         Ok(NextStep::Jump(target))
     }
 
-    /// Computes the address for a memory operand and applies the register
-    /// adjustment on the side the flag asks for: `pre` moves the register and
-    /// returns where it now points, `post` returns where it pointed and moves it
-    /// afterwards. Wrapping, and unconditional -- the register is written even
-    /// when the immediate is 0, and before the caller attempts the access, so a
-    /// faulting load or store leaves the pointer already moved.
+    /// Computes the address for a memory operand and commits the register
+    /// adjustment where the two flags say to. `pre` false is post: return the old
+    /// value and move the register afterwards. `pre` true returns the new value,
+    /// and `wb` decides whether the register is moved at all, so pre without
+    /// writeback is offset addressing -- the address is base + imm and the
+    /// register ends where it started. Wrapping in every mode.
+    ///
+    /// Post and pre write the register before the caller attempts the access, and
+    /// write it even when the immediate is 0, so a faulting load or store leaves
+    /// the pointer already moved. Offset is the exception: its write-back is the
+    /// old value, so a fault leaves the register exactly as it was.
     #[inline]
     fn indexed_addr(&mut self, reg: u8, pre: bool, wb: bool, imm: i32) -> Result<u64, Trap> {
         let base = reg!(self, reg);

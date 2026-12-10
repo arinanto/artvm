@@ -10,8 +10,8 @@
 //!                          or: 8-bit Opcode, 5-bit Rs1, 19-bit Unused (R-Type)
 //!                          or: 8-bit Opcode, 5-bit Rs1, 5-bit Rs2, 14-bit Unused
 //!                              (the two-result ops: mul, muls, div, divs)
-//!                          or: 8-bit Opcode, 5-bit Rs1, 1-bit pre/post, 18-bit Immediate
-//!                              (memory ops and the two LR memory ops)
+//!                          or: 8-bit Opcode, 5-bit Rs1, 1-bit pre, 1-bit writeback,
+//!                              17-bit Immediate (memory ops and the two LR memory ops)
 //!
 //! Machine state is ACC, r0..r31, PC and LR, all u64. There is no SP: r31 is an
 //! ordinary register that the VM seeds with one past the end of RAM, and a stack
@@ -48,13 +48,16 @@
 //! Nesting depth is the programmer's stack; the ISA checks the slot's emptiness,
 //! never its depth.
 //!
-//! Memory ops take {Rs1, pre/post, imm18}: the register holds the address, and
-//! the 18-bit signed immediate is a byte count applied to that register on the
-//! side of the access the flag selects. Post moves it afterwards, pre moves it
-//! first and then accesses where it points -- ARM64's pre/post-index writeback,
-//! in one bit. A pre-decrement store is a push, a post-increment load is a walk,
-//! and there is no displacement-from-base form at all: an access is always "at
-//! the register", which is also why the field never needed scaling.
+//! Memory ops take {Rs1, pre, writeback, imm17}: the register holds the address,
+//! and the 17-bit signed immediate is a byte count applied to that register.
+//! Post (pre=0: access at the register, then move it) and pre (pre=1, writeback=1:
+//! move it, then access where it now points) both commit the move -- ARM64's
+//! post-index and pre-index. The third code, pre=1 with writeback=0, is offset:
+//! the address is Rs1 + imm and Rs1 is left alone, ARM64's plain offset form.
+//! Only post and pre have an assembler spelling so far, so offset is decoded and
+//! executed but cannot be written yet. A pre-decrement store is a push, a
+//! post-increment load is a walk, and because the immediate is a byte count on
+//! the register rather than a scaled displacement, no field ever needed scaling.
 //!
 //! The ISA does not say when PC advances or what it holds while an instruction
 //! runs; that is the VM's step contract, documented at the top of `src/cpu.rs`.
@@ -86,15 +89,21 @@ pub type RegId = u8;
 // We use i32 so it can be sign-extended to 64-bit during execution.
 pub type Imm24 = i32;
 
-// Technically the same as Imm24.
-// The label here just because it's not confusing.
+// The same representation as Imm24, and the same reason for i32. What differs is
+// the window: a signed 17-bit field, -65,536..=65,535, because the writeback flag
+// came out of the immediate's top bit.
 pub type Imm17 = i32;
 
-// The memory operand: register, then which side of the access the register is
-// adjusted on, then the byte count it is adjusted by. `false` is post (access at
-// the register, then move it), `true` is pre (move the register, then access at
-// it). Three pieces in one 24-bit field, which is why this is still a tuple of
-// three rather than a struct with a name nobody would type twice.
+// The memory operand: register, then the two flag bits in the order `decode_ri`
+// reads them, then the byte count. `pre` false is post (access at the register,
+// then move it); `pre` true with `wb` false is offset (access at register +
+// byte count, register untouched); `pre` true with `wb` true is pre (move the
+// register, then access at it).
+//
+// Four pieces fill one 24-bit field -- 5 + 1 + 1 + 17 -- and two bools rather
+// than a three-variant mode enum because the word really is two adjacent bits:
+// reading them out in place is the shape the decoder already has, and `(false,
+// false)` is never produced, since decode forces writeback on for post.
 pub type RegIdImm17 = (RegId, bool, bool, Imm17);
 
 pub type RegIdRegId = (RegId, RegId);
@@ -124,13 +133,15 @@ pub enum Instruction {
     // multi-byte accesses must be aligned to their own width or the VM traps
     // MisalignedAccess: byte 1, half 2, word 4, double 8. The width comes from
     // the opcode, so the matching alignment is the programmer's to keep.
-    // Each memory operation carries a register, a pre/post flag and a signed
-    // 18-bit immediate. The flag says which side of the access the register is
-    // adjusted on: post (0) accesses at the register and moves it afterwards,
-    // pre (1) moves it first and accesses where it now points. A pre-decrement
-    // store is therefore a one-instruction push, and a post-increment load is a
-    // one-instruction walk. Flag 0 with an immediate of 0 is the plain case, and
-    // it is the same word a bare memory op has always encoded to.
+    // Each memory operation carries a register, the pre and writeback flags and
+    // a signed 17-bit immediate. The flags pick the mode: post (pre 0) accesses
+    // at the register and moves it afterwards; pre (pre 1, writeback 1) moves it
+    // first and accesses where it now points; offset (pre 1, writeback 0)
+    // accesses at register + immediate and leaves the register alone. A
+    // pre-decrement store is therefore a one-instruction push, and a
+    // post-increment load a one-instruction walk. pre 0 with an immediate of 0
+    // is the plain case, and it is the same word a bare memory op has always
+    // encoded to.
     rmb(RegIdImm17),  // [0x30] Read memory byte (8-bit) to ACC
     rmbs(RegIdImm17), // [0x31] Read memory byte (8-bit) to ACC sign extended
     rmh(RegIdImm17),  // [0x32] Read memory half (16-bit) to ACC
@@ -180,8 +191,8 @@ pub enum Instruction {
     div(RegIdRegId),  // [0x5C] Unsigned divide (quotient -> ACC, rem -> Rs2)
     divs(RegIdRegId), // [0x5D] Signed divide (quotient -> ACC, rem -> Rs2)
 
-    // LR specific ops. rlr/wlr take the same {register, pre/post, imm18} operand
-    // as the memory ops, and adjust the register the same way.
+    // LR specific ops. rlr/wlr take the same {register, pre, writeback, imm17}
+    // operand as the memory ops, and adjust the register the same way.
     llr(RegId),      // [0xE0] Load LR from register
     slr(RegId),      // [0xE1] Store LR to register
     rlr(RegIdImm17), // [0xE2] Load LR from memory address at register with immediate increment or decrement
@@ -218,33 +229,37 @@ impl Instruction {
     }
 
     /// Splits the 24-bit operand field of a memory op (and of rlr/wlr) into
-    /// three pieces: the 5-bit register index, the pre/post flag, and the
-    /// 18-bit signed byte count the register is adjusted by.
+    /// four pieces: the 5-bit register index, the pre flag, the writeback flag,
+    /// and the 17-bit signed byte count the register is adjusted by.
     ///
-    /// The flag is bit 18, sitting directly under the register field, which
-    /// keeps the immediate contiguous in bits 17..0. That placement is what
-    /// makes "no immediate, post" encode to all-zero bits below the register,
-    /// so a bare memory op keeps the word it has always had. Putting the flag
-    /// at bit 0 instead would buy the same information for one more shift and
-    /// would break that property.
+    /// The flags are bits 18 and 17, sitting directly under the register field,
+    /// which keeps the immediate contiguous in bits 16..0. That placement is
+    /// what makes "no immediate, post" encode to all-zero bits below the
+    /// register, so a bare memory op keeps the word it has always had. Putting
+    /// the flags at bit 0 instead would buy the same information for one more
+    /// shift and would break that property.
     #[inline]
     fn decode_ri(word: u32) -> RegIdImm17 {
         // Extract 5-bit register index (bits 23..19)
         // 0x1F is binary 11111, which masks out everything except the lowest 5 bits.
         let reg = ((word >> 19) & 0x1F) as u8;
 
-        // Bit 18 is the pre/post flag: 0 adjusts after the access, 1 before it.
+        // Bit 18 is the pre flag, and on its own it means "adjust before the
+        // access" rather than after it. It is also what makes bit 17 readable:
+        // pre 0 is post, pre 1 splits on the writeback bit below.
         let pre = (word >> 18) & 1 == 1;
 
-        // Bit 17 decide writeback or not
+        // Bit 17 is the writeback flag, but only when bit 18 asks for it: post
+        // always commits the adjustment, so the decoder forces the flag on
+        // rather than trusting a bit no post word needs to set.
         let writeback = if pre { (word >> 17) & 1 == 1 } else { true };
 
-        // Extract 18-bit immediate (bits 17..0)
-        // 0x0001FFFF is binary 0000_0000_0000_0001_1111_1111_1111_1111 (18 ones)
+        // Extract 17-bit immediate (bits 16..0)
+        // 0x0001FFFF is binary 0000_0000_0000_0001_1111_1111_1111_1111 (17 ones)
         let imm17 = word & 0x0001FFFF;
 
-        // Sign-extend the 18-bit value to a full 32-bit i32
-        // Shift left by 15 (32 - 17) to put the 18th sign bit at bit 31, then arithmetic shift right
+        // Sign-extend the 17-bit value to a full 32-bit i32
+        // Shift left by 15 (32 - 17) to put the 17th sign bit at bit 31, then arithmetic shift right
         let offset = ((imm17 as i32) << 15) >> 15;
 
         (reg, pre, writeback, offset)
@@ -282,7 +297,7 @@ impl Instruction {
             0x24 => Ok(Self::jmp(Self::decode_i(word))),
             0x25 => Ok(Self::jlw(Self::decode_i(word))),
 
-            // --- Memory operations (8-bit opcode, 5-bit Rs1, 1-bit pre/post, 18-bit imm) ---
+            // --- Memory operations (8-bit opcode, 5-bit Rs1, 1-bit pre, 1-bit wb, 17-bit imm) ---
             0x30 => Ok(Self::rmb(Self::decode_ri(word))),
             0x31 => Ok(Self::rmbs(Self::decode_ri(word))),
             0x32 => Ok(Self::rmh(Self::decode_ri(word))),

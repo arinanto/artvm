@@ -28,6 +28,7 @@ pub enum Trap {
     JumpLinkEmpty,
     OutOfBoundAccess,
     BusFault,
+    IOFault,
     /// `addr & (len - 1) != 0` on a load, a store, or an instruction fetch, which
     /// is a 4-byte load at `PC`. Raised by `Memory::read`/`Memory::write` before
     /// the region is dispatched, so this outranks `BusFault` on a ROM store. A

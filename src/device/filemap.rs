@@ -6,11 +6,11 @@ use crate::memory::MmioDevice;
 use std::fs::File;
 use std::io::Error;
 
-use memmap2::MmapMut;
+use memmap2::{Mmap, MmapMut};
 
 const DATA_END: u64 = 0x0FFF_FFFF_FFFF; // Up to 16 TiB data window
-const CTRL_BASE: u64 = 0x1000_0000_0000;
-const CTRL_END: u64 = 0x1000_0000_003F; // Small 64-byte control region
+// const CTRL_BASE: u64 = 0x1000_0000_0000;
+const CTRL_END: u64 = 0x1000_0000_0016; // Small control region
 
 #[derive(PartialEq)]
 pub enum FileMapAuthorization {
@@ -26,43 +26,41 @@ pub enum FileMapMode {
 }
 
 pub struct FileMapDevice {
-    max_length: [u8; 8], // Rust complained like a bitch with u64
+    length: u64,           // Rust complained like a bitch with u64
+    length_bytes: [u8; 8], // Rust complained like a bitch with u64
     authorization: FileMapAuthorization,
     current_mode: FileMapMode,
     file: File,
-    mmap: Option<MmapMut>,
+    mmap: Option<Mmap>,
+    mutable_mmap: Option<MmapMut>,
 }
 
 impl FileMapDevice {
-    pub fn new(
-        file: File,
-        max_size: u64,
-        authorization: FileMapAuthorization,
-    ) -> Result<Self, Error> {
-        // let contents = match authorization {
-        //     FileMapAuthorization::Read => MapContents::Read(unsafe { Mmap::map(&file)? }),
-        //     FileMapAuthorization::ReadWrite => {
-        //         MapContents::ReadWrite(unsafe { MmapMut::map_mut(&file)? })
-        //     }
-        // };
+    pub fn new(file: File, authorization: FileMapAuthorization) -> Result<Self, Error> {
+        let starting_length = file.metadata().unwrap().len(); // unwrap here is fine since this is before VM start
 
         Ok(Self {
-            max_length: max_size.to_le_bytes(),
+            length: starting_length,
+            length_bytes: starting_length.to_le_bytes(),
             authorization,
             current_mode: FileMapMode::Closed, // Default to read mode
             file: file,
             mmap: const { None },
+            mutable_mmap: const { None },
         })
     }
 
     fn read_contents(&self, addr: u64, width: usize) -> Result<&[u8], Trap> {
-        if addr >= self.file.metadata().unwrap().len() {
+        if self.current_mode == FileMapMode::Closed || self.mmap.is_none() {
+            return Err(Trap::BusFault);
+        }
+
+        if addr >= self.length {
             return Err(Trap::OutOfBoundAccess);
         }
 
-        match width {
-            1 | 2 | 4 | 8 => {}
-            _ => return Err(Trap::BusFault),
+        if width != 1 {
+            return Err(Trap::BusFault); // only support byte operation for now
         }
 
         if addr % (width as u64) != 0 {
@@ -77,13 +75,20 @@ impl FileMapDevice {
     }
 
     fn write_contents(&mut self, addr: u64, width: usize, data: &[u8]) -> Result<(), Trap> {
-        if addr >= self.file.metadata().unwrap().len() {
+        if self.authorization != FileMapAuthorization::ReadWrite {
+            return Err(Trap::BusFault);
+        }
+
+        if self.current_mode != FileMapMode::ReadWrite || self.mutable_mmap.is_none() {
+            return Err(Trap::BusFault);
+        }
+
+        if addr >= self.length {
             return Err(Trap::OutOfBoundAccess);
         }
 
-        match width {
-            1 | 2 | 4 | 8 if data.len() == width => {}
-            _ => return Err(Trap::BusFault),
+        if width != 1 {
+            return Err(Trap::BusFault); // only support byte operation for now
         }
 
         if addr % (width as u64) != 0 {
@@ -93,7 +98,7 @@ impl FileMapDevice {
         let start = usize::try_from(addr).map_err(|_| Trap::BusFault)?;
         let end = start.checked_add(width).ok_or(Trap::BusFault)?;
 
-        let mmap = self.mmap.as_mut().ok_or(Trap::BusFault)?;
+        let mmap = self.mutable_mmap.as_mut().ok_or(Trap::BusFault)?;
         let slice = mmap.get_mut(start..end).ok_or(Trap::BusFault)?;
         slice.copy_from_slice(data);
 
@@ -102,8 +107,8 @@ impl FileMapDevice {
 
     fn get_authorization(&self) -> &[u8] {
         match self.authorization {
-            FileMapAuthorization::Read => &[0],
-            FileMapAuthorization::ReadWrite => &[1],
+            FileMapAuthorization::Read => &[1],
+            FileMapAuthorization::ReadWrite => &[2],
         }
     }
 
@@ -115,59 +120,75 @@ impl FileMapDevice {
         }
     }
 
-    fn close_file(&mut self) -> FileMapMode {
-        if let Some(mmap) = self.mmap.take() {
-            mmap.flush().unwrap(); // Crude error handling for now
-        }
-        FileMapMode::Closed
+    fn refresh_state(&mut self) -> Result<(), Trap> {
+        match self.current_mode {
+            FileMapMode::Closed => {
+                drop(self.mmap.take());
+                if let Some(mmap) = self.mutable_mmap.take() {
+                    mmap.flush().map_err(|_| Trap::IOFault)?; // Crude error handling for now
+                }
+            }
+            FileMapMode::Read | FileMapMode::ReadWrite => {
+                if self.mmap.is_some() || self.mutable_mmap.is_some() {
+                    return Err(Trap::BusFault); // paranoid checks
+                }
+
+                let mmap = unsafe { Mmap::map(&self.file).map_err(|_| Trap::IOFault)? };
+                self.mmap = Some(mmap);
+
+                if self.current_mode == FileMapMode::ReadWrite {
+                    let mut_mmap =
+                        unsafe { MmapMut::map_mut(&self.file).map_err(|_| Trap::IOFault)? };
+                    self.mutable_mmap = Some(mut_mmap);
+                }
+            }
+        };
+
+        Ok(())
     }
 
     fn set_current_mode(&mut self, mode_flag: &[u8]) -> Result<(), Trap> {
-        if self.current_mode != FileMapMode::Closed {
-            return Err(Trap::BusFault); // Must be closed before changing mode
-        }
-
         if mode_flag.len() < 1 {
             return Err(Trap::BusFault);
         }
 
-        if mode_flag[0] == 1 {
-            let mmap = unsafe { MmapMut::map_mut(&self.file).unwrap() };
-            self.mmap = Some(mmap);
-            self.current_mode = FileMapMode::Read;
-        }
-
         self.current_mode = match mode_flag[0] {
-            0 => self.close_file(),
-            1 => FileMapMode::Read,
-            2 => {
-                if self.authorization != FileMapAuthorization::ReadWrite {
+            0 => FileMapMode::Closed,
+            1 | 2 => {
+                if self.current_mode != FileMapMode::Closed {
                     return Err(Trap::BusFault);
                 } else {
-                    FileMapMode::ReadWrite
+                    match mode_flag[0] {
+                        1 => FileMapMode::Read,
+                        2 => {
+                            if self.authorization != FileMapAuthorization::ReadWrite {
+                                return Err(Trap::BusFault);
+                            } else {
+                                FileMapMode::ReadWrite
+                            }
+                        }
+                        _ => return Err(Trap::BusFault),
+                    }
                 }
             }
             _ => return Err(Trap::BusFault),
         };
 
-        let mmap = unsafe { MmapMut::map_mut(&self.file).unwrap() };
-        self.mmap = Some(mmap);
-
-        Ok(())
+        self.refresh_state()
     }
 
     fn set_file_len(&mut self, size: &[u8]) -> Result<(), Trap> {
-        if self.current_mode != FileMapMode::Closed || !self.mmap.is_none() {
+        if self.authorization != FileMapAuthorization::ReadWrite {
             return Err(Trap::BusFault);
         }
 
-        let target: [u8; 8] = size.try_into().map_err(|_| Trap::BusFault)?;
-        let max_length_u64 = u64::from_le_bytes(self.max_length);
-        let target_u64 = u64::from_le_bytes(target);
-        if target_u64 > max_length_u64 {
-            return Err(Trap::OutOfBoundAccess);
+        if self.current_mode != FileMapMode::Closed || self.mutable_mmap.is_some() {
+            return Err(Trap::BusFault);
         }
-        self.file.set_len(target_u64).unwrap();
+
+        self.length_bytes = size.try_into().map_err(|_| Trap::BusFault)?;
+        self.length = u64::from_le_bytes(self.length_bytes);
+        self.file.set_len(self.length).map_err(|_| Trap::IOFault)?;
 
         Ok(())
     }
@@ -177,7 +198,7 @@ impl MmioDevice for FileMapDevice {
     /// Tells the main memory bus the total address span owned by this slot.
     /// Must reach the end of the control region so control accesses aren't blocked by the bus.
     fn size(&self) -> u64 {
-        CTRL_END + 1 // 0x1000_0000_0040
+        CTRL_END
     }
 
     fn read(&self, addr: u64, width: usize) -> Result<&[u8], Trap> {
@@ -188,9 +209,7 @@ impl MmioDevice for FileMapDevice {
             // 2. Small control region (exact 8-byte aligned registers)
             0x1000_0000_0000 => Ok(self.get_authorization()),
             0x1000_0000_0001 => Ok(self.get_current_mode()),
-            0x1000_0000_0002 => Ok(&self.max_length), // This is where Rust is bitching with u64
-            // 0x1000_0000_0010 => self.read_reg_len(size),
-            // 0x1000_0000_0018 => self.read_reg_irq(size),
+            0x1000_0000_0008 => Ok(&self.length_bytes), // This is where Rust is bitching with u64
 
             // 3. Unaligned offsets inside CTRL_BASE..=CTRL_END or anything above
             _ => Err(Trap::BusFault),
@@ -203,10 +222,9 @@ impl MmioDevice for FileMapDevice {
 
             0x1000_0000_0000 => Err(Trap::BusFault), // Read-only ID register
             0x1000_0000_0001 => self.set_current_mode(data),
-            0x1000_0000_0002 => self.set_file_len(data),
-            // 0x1000_0000_0018 => self.write_reg_irq(size, val),
+            0x1000_0000_0008 => self.set_file_len(data),
 
-            // Anything above 0x1000_0000_0018 (up to 0xFFFF_FFFF_FFFF) traps
+            // Anything above 0x1000_0000_0015 (up to 0xFFFF_FFFF_FFFF) traps
             _ => Err(Trap::BusFault),
         }
     }

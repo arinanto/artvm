@@ -525,6 +525,7 @@ impl<'a> fmt::Display for Cpu<'a> {
     /// There is no `SP` column, because there is no `SP` -- a stack lives in a
     /// register of the program's choosing, and r31 is only a convention.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        println!("\n\n----- Final CPU State -----");
         writeln!(
             f,
             "CPU State | PC: {:#010x} ({}) | LR: {:#018x} | ACC: {:#018x} | Halted: {}",

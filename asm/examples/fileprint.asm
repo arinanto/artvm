@@ -24,8 +24,8 @@
 ; Nothing distinguishes "the file ended" from "the file was empty": both are
 ; ACC = 0 with nothing printed, which is the same thing a filter like `cat`
 ; does. An unopenable device traps instead of halting, so it is not reported
-; through ACC -- the VM refuses mode 1 with BusFault only if slot 1 has nothing
-; in it, and main always attaches one.
+; through ACC -- and without `-f`, slot 1 does not exist at all, so it is the
+; mode write that traps OutOfBoundAccess in `Memory`, before the device sees it.
 ;
 ; Registers:
 ;
@@ -40,13 +40,13 @@
 ;     r8         cursor, advanced by the memory op itself
 ;     r14        cursor into the `addrs` table
 ;
-; Assemble and run, with a file already in place (the VM opens test_file.env
+; Assemble and run, with the file attached as slot 1. `-f ...:rw` opens it
 ; read/write and does not truncate it, so its current contents are what gets
-; printed):
+; printed; a bare path would attach it read-only instead.
 ;
 ;     printf 'Hello, ASCII!\n' > test_file.env
-;     customasm asm/examples/fileprint.asm -f binary -o asm/examples/fileprint.bin
-;     cargo run --release -- run asm/examples/fileprint.bin
+;     artvm asm asm/examples/fileprint.asm -o asm/examples/fileprint.artim
+;     artvm run asm/examples/fileprint.artim -f test_file.env:rw
 ;
 ;     printf 'abc\xffdef' > test_file.env     ; stops after "abc", ACC = 1, r0 = 0xFF
 

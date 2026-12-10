@@ -231,7 +231,7 @@ impl<'a> Cpu<'a> {
 
         // Budget spent. `run` owns the count; `step` is where it is enforced, so
         // a caller cannot step past `max_cycle` even if it ignores the flag.
-        if self.it <= 0 {
+        if self.it == 0 {
             return Err(Trap::MaxAllowedCycleExceeded);
         }
 

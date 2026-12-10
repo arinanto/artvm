@@ -57,6 +57,29 @@ pub enum PackError {
     TooLarge(usize),
 }
 
+/// Why a file could not be accepted as an `.artim` image.
+///
+/// Every variant means the file is not something this build can run, and the
+/// order they are checked in is the order the loader reports them: cheap
+/// structural checks first, the hash last.
+#[derive(Debug, Error, PartialEq)]
+pub enum LoadError {
+    #[error("file is {len} bytes, shorter than the {HEADER_LEN}-byte header")]
+    Truncated { len: usize },
+
+    #[error("not an .artim image: the first 8 bytes are not \"ARTISAIM\"")]
+    BadMagic,
+
+    #[error("unsupported image format version {found}; this build reads version {VERSION}")]
+    UnsupportedVersion { found: u16 },
+
+    #[error("header declares a {declared}-byte image, but {actual} bytes follow the header")]
+    LengthMismatch { declared: usize, actual: usize },
+
+    #[error("image digest does not match the SHA3-256 in the header; the file is corrupt")]
+    DigestMismatch,
+}
+
 /// Wraps a flat ROM image in an `.artim` header and returns the whole file.
 ///
 /// The digest covers `image` alone; the header is not hashed, so the checksum
@@ -72,6 +95,81 @@ pub fn pack(image: &[u8]) -> Result<Vec<u8>, PackError> {
     out.extend_from_slice(image);
 
     Ok(out)
+}
+
+/// Validates an `.artim` file and returns the flat ROM image inside it.
+///
+/// The inverse of [`pack`], and deliberately zero-copy: the returned slice
+/// borrows the caller's buffer, which is already a `Vec<u8>` from `fs::read`,
+/// so a loaded image costs one allocation rather than two. `Memory::new` copies
+/// it into ROM at offset 0 anyway, which is what keeps [`HEADER_LEN`] == 46 --
+/// not a multiple of 4 -- harmless.
+///
+/// The checks run in this order, and each one exists to stop a specific kind of
+/// accidental input from reaching the CPU:
+///
+/// 1. **Length**: fewer than [`HEADER_LEN`] bytes cannot even hold a header, so
+///    nothing is read out of it. This is also what a 0-byte file hits.
+/// 2. **Magic**: rejects a raw `.bin`, a truncated copy, or any other file. This
+///    is the check whose failure is worth a hint in the caller's message.
+/// 3. **Version**: a newer container may have fields this build would read as
+///    image bytes, so the version has to be refused rather than guessed.
+/// 4. **Length field**: must equal the bytes actually present. Both directions
+///    are errors: a short file was truncated after packing, and a long one has
+///    trailing bytes that are not part of the digest and would otherwise be
+///    silently ignored.
+/// 5. **Digest**: SHA3-256 over the image alone; the header is not hashed, so
+///    this catches a changed payload, and nothing about the header. Only now,
+///    because it is the one check that costs work proportional to the image.
+///
+/// The length is checked before the digest because a digest cannot notice a
+/// missing tail: hashing whatever bytes are present would agree with itself.
+/// The declared length is what makes truncation detectable at all, and the
+/// trailing-byte case is the same check from the other side -- bytes past the
+/// declared end are outside the digest, so accepting them would mean running an
+/// image the header does not describe.
+pub fn unpack(bytes: &[u8]) -> Result<&[u8], LoadError> {
+    if bytes.len() < HEADER_LEN {
+        return Err(LoadError::Truncated { len: bytes.len() });
+    }
+
+    if bytes[..MAGIC.len()] != MAGIC {
+        return Err(LoadError::BadMagic);
+    }
+
+    // The header length is checked above, so every fixed-size field below is
+    // guaranteed to be present; `try_into` is the type-level way to say that
+    // without indexing arithmetic of its own.
+    let version = u16::from_be_bytes(
+        bytes[MAGIC.len()..MAGIC.len() + size_of::<u16>()]
+            .try_into()
+            .expect("header length was checked"),
+    );
+    if version != VERSION {
+        return Err(LoadError::UnsupportedVersion { found: version });
+    }
+
+    let length_at = MAGIC.len() + size_of::<u16>();
+    let declared = u32::from_be_bytes(
+        bytes[length_at..length_at + size_of::<u32>()]
+            .try_into()
+            .expect("header length was checked"),
+    ) as usize;
+
+    let image = &bytes[HEADER_LEN..];
+    if declared != image.len() {
+        return Err(LoadError::LengthMismatch {
+            declared,
+            actual: image.len(),
+        });
+    }
+
+    let digest = &bytes[length_at + size_of::<u32>()..HEADER_LEN];
+    if Sha3_256::digest(image).as_slice() != digest {
+        return Err(LoadError::DigestMismatch);
+    }
+
+    Ok(image)
 }
 
 #[cfg(test)]
@@ -112,5 +210,97 @@ mod tests {
     fn version_is_one() {
         assert_eq!(VERSION, 1);
         assert_eq!(HEADER_LEN, 46);
+    }
+
+    #[test]
+    fn unpack_reverses_pack() {
+        let packed = pack(IMAGE).unwrap();
+
+        assert_eq!(unpack(&packed).unwrap(), IMAGE);
+    }
+
+    #[test]
+    fn unpack_rejects_a_file_shorter_than_a_header() {
+        let packed = pack(IMAGE).unwrap();
+
+        assert_eq!(
+            unpack(&packed[..HEADER_LEN - 1]),
+            Err(LoadError::Truncated {
+                len: HEADER_LEN - 1
+            })
+        );
+        assert_eq!(unpack(&[]), Err(LoadError::Truncated { len: 0 }));
+    }
+
+    #[test]
+    fn unpack_rejects_a_raw_binary() {
+        let mut raw = vec![0u8; HEADER_LEN];
+        raw[..IMAGE.len()].copy_from_slice(IMAGE);
+
+        assert_eq!(unpack(&raw), Err(LoadError::BadMagic));
+    }
+
+    #[test]
+    fn unpack_rejects_an_unknown_version() {
+        let mut packed = pack(IMAGE).unwrap();
+        packed[8..10].copy_from_slice(&2u16.to_be_bytes());
+
+        assert_eq!(
+            unpack(&packed),
+            Err(LoadError::UnsupportedVersion { found: 2 })
+        );
+    }
+
+    #[test]
+    fn unpack_rejects_a_length_that_disagrees_with_the_file() {
+        // Trailing bytes: the header still describes a valid image, the file does
+        // not. Silently ignoring them is the bug this check exists to prevent.
+        let mut longer = pack(IMAGE).unwrap();
+        longer.push(0xAA);
+        assert_eq!(
+            unpack(&longer),
+            Err(LoadError::LengthMismatch {
+                declared: IMAGE.len(),
+                actual: IMAGE.len() + 1,
+            })
+        );
+
+        // Truncated payload: the declared length no longer matches either.
+        let packed = pack(IMAGE).unwrap();
+        let shorter = &packed[..packed.len() - 1];
+        assert_eq!(
+            unpack(shorter),
+            Err(LoadError::LengthMismatch {
+                declared: IMAGE.len(),
+                actual: IMAGE.len() - 1,
+            })
+        );
+
+        // A forged length field is refused the same way, without hashing.
+        let mut forged = pack(IMAGE).unwrap();
+        forged[10..14].copy_from_slice(&99u32.to_be_bytes());
+        assert_eq!(
+            unpack(&forged),
+            Err(LoadError::LengthMismatch {
+                declared: 99,
+                actual: IMAGE.len(),
+            })
+        );
+    }
+
+    #[test]
+    fn unpack_rejects_a_corrupt_payload() {
+        let mut packed = pack(IMAGE).unwrap();
+        packed[HEADER_LEN] ^= 0xFF;
+
+        assert_eq!(unpack(&packed), Err(LoadError::DigestMismatch));
+    }
+
+    #[test]
+    fn unpack_rejects_a_corrupt_digest() {
+        let mut packed = pack(IMAGE).unwrap();
+        packed[14] ^= 0xFF;
+
+        assert_eq!(unpack(&packed), Err(LoadError::DigestMismatch));
     }
 }

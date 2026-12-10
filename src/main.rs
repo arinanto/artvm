@@ -12,6 +12,7 @@ mod memory;
 use std::fs::OpenOptions;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::str::FromStr;
 
 use clap::{Args, Parser, Subcommand};
 
@@ -48,7 +49,7 @@ enum Command {
 
 #[derive(Debug, Args)]
 struct RunArgs {
-    /// Assembled ROM image to load.
+    /// Assembled ROM image to load, as emitted by `artvm asm`.
     #[arg(value_name = "IMAGE")]
     image: PathBuf,
 
@@ -60,6 +61,53 @@ struct RunArgs {
         default_value_t = DEFAULT_MAX_CYCLES
     )]
     max_cycles: u32,
+
+    /// Attach a host file as an MMIO slot, in the order given.
+    ///
+    /// `PATH` is opened read-only and must already exist. `PATH:rw` is opened
+    /// read-write and created when missing, and is never truncated. Slot 0 is
+    /// always the stdout device, so the first `-f` lands in slot 1.
+    #[arg(short = 'f', long = "file", value_name = "PATH[:rw]")]
+    files: Vec<FileArg>,
+}
+
+/// A `-f PATH[:rw]` argument, parsed before anything is opened.
+///
+/// The suffix is the whole of the permission model: no suffix means read-only,
+/// which is also the safe default for a typo. Parsing it here rather than at
+/// open time keeps `run` from having to guess, and means a bad argument is
+/// reported by `clap` before the image is read.
+#[derive(Debug, Clone, PartialEq)]
+struct FileArg {
+    path: PathBuf,
+    writable: bool,
+}
+
+/// Suffix that upgrades an attachment from read-only to read-write.
+const RW_SUFFIX: &str = ":rw";
+
+impl FromStr for FileArg {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        // Stripped from the right, so `a:b:rw` keeps the colon in `a:b`. A path
+        // that genuinely ends in `:rw` is therefore not addressable through
+        // `-f` -- the same trade `scp` makes, and an empty path is refused
+        // rather than opened as "".
+        let (path, writable) = match s.strip_suffix(RW_SUFFIX) {
+            Some(path) => (path, true),
+            None => (s, false),
+        };
+
+        if path.is_empty() {
+            return Err("empty path".to_string());
+        }
+
+        Ok(Self {
+            path: PathBuf::from(path),
+            writable,
+        })
+    }
 }
 
 #[derive(Debug, Args)]
@@ -97,21 +145,37 @@ fn main() -> ExitCode {
     }
 }
 
-/// `artvm run IMAGE`: load a flat image and execute it.
+/// `artvm run IMAGE`: load a packed image and execute it.
 fn run(args: RunArgs) -> ExitCode {
-    let rom = std::fs::read(&args.image).unwrap_or_else(|err| {
-        eprintln!("cannot read ROM image {}: {err}", args.image.display());
-        eprintln!("assemble one first, e.g.: artvm asm asm/examples/stdout.asm");
-        std::process::exit(1);
-    });
+    let bytes = match std::fs::read(&args.image) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            eprintln!("cannot read image {}: {err}", args.image.display());
+            eprintln!("assemble one first, e.g.: artvm asm asm/examples/stdout.asm");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    // `unpack` borrows `bytes`, so the image runs straight out of the file
+    // buffer; `Memory::new` copies it into ROM when it boots.
+    let rom = match image::unpack(&bytes) {
+        Ok(rom) => rom,
+        Err(err) => {
+            eprintln!("cannot load {}: {err}", args.image.display());
+            if matches!(err, image::LoadError::BadMagic) {
+                eprintln!("a raw image is not runnable; pack one with: artvm asm <SOURCE>");
+            }
+            return ExitCode::FAILURE;
+        }
+    };
 
     println!(
-        "Starting ArtVM on {} ({} bytes)...",
+        "Starting ArtVM on {} ({} byte image)...",
         args.image.display(),
         rom.len()
     );
 
-    execute(&rom, args.max_cycles)
+    execute(rom, args.max_cycles, &args.files)
 }
 
 /// `artvm asm SOURCE [--emit | --run]`: assemble, then either pack to `.artim`
@@ -132,7 +196,10 @@ fn assemble_cmd(args: AsmArgs) -> ExitCode {
             args.source.display(),
             rom.len()
         );
-        return execute(&rom, args.max_cycles);
+        // `--run` hands the assembler's output over directly: it is already a
+        // flat ROM image, so packing and unpacking it first would only prove
+        // that the packer works, not that the file on disk does.
+        return execute(&rom, args.max_cycles, &[]);
     }
 
     let packed = match image::pack(&rom) {
@@ -165,23 +232,33 @@ fn assemble_cmd(args: AsmArgs) -> ExitCode {
 
 /// Boots a memory and a CPU over `rom`, runs to `hlt` or to a fault, and dumps
 /// the final state either way. Exit code is success only for an ordinary halt.
-fn execute(rom: &[u8], max_cycles: u32) -> ExitCode {
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open("test_file.env")
-        .unwrap();
+///
+/// Device slots are deterministic and allocated the same way on every run: slot
+/// 0 is the stdout device and the `-f` arguments fill the rest in command-line
+/// order. A program addresses a device by slot number, so reordering `-f`
+/// changes what the program sees; that is a property of the CLI, not of the VM.
+fn execute(rom: &[u8], max_cycles: u32, files: &[FileArg]) -> ExitCode {
+    let mut devices: Vec<Box<dyn MmioDevice>> = Vec::with_capacity(1 + files.len());
+    devices.push(Box::new(StdoutDevice::new()));
+
+    for spec in files {
+        match open_file(spec) {
+            Ok(device) => devices.push(Box::new(device)),
+            Err(err) => {
+                eprintln!("cannot attach {}: {err}", spec.path.display());
+                return ExitCode::FAILURE;
+            }
+        }
+    }
 
     let ram_size = 256 * 1024 * 1024; // 256 MiB
-    let devices: Vec<Box<dyn MmioDevice>> = vec![
-        Box::new(StdoutDevice::new()),
-        Box::new(
-            FileMapDevice::new(file, 1 * 1024 * 1024, FileMapAuthorization::ReadWrite).unwrap(),
-        ),
-    ];
-    let mut memory = Memory::new(rom, ram_size, devices).unwrap();
+    let mut memory = match Memory::new(rom, ram_size, devices) {
+        Ok(memory) => memory,
+        Err(err) => {
+            eprintln!("cannot boot: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
     let mut cpu = Cpu::new(&mut memory);
 
     // The budget is re-armed by `run` on every call, so this is a per-run limit
@@ -199,6 +276,33 @@ fn execute(rom: &[u8], max_cycles: u32) -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// Opens one `-f` attachment with the options its suffix asks for.
+///
+/// The two branches differ by more than a flag: a read-write attachment may
+/// create the file, so a program that only writes can start from nothing, and
+/// it never truncates, so an existing file's contents survive to be read back.
+/// A read-only attachment must already exist -- creating it would hand the VM a
+/// silent empty file where the user pointed at a typo.
+///
+/// `FileMapDevice::new` records the length it sees now; a zero-length file is
+/// legal to attach and the program grows it through the length register before
+/// mapping anything.
+fn open_file(spec: &FileArg) -> std::io::Result<FileMapDevice> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+
+    let authorization = if spec.writable {
+        options.write(true).create(true);
+        FileMapAuthorization::ReadWrite
+    } else {
+        options.create(false);
+        FileMapAuthorization::Read
+    };
+
+    let file = options.open(&spec.path)?;
+    FileMapDevice::new(file, authorization)
 }
 
 #[cfg(test)]
@@ -256,5 +360,55 @@ mod tests {
 
         let length = u32::from_be_bytes(packed[10..14].try_into().unwrap()) as usize;
         assert_eq!(length, rom.len());
+    }
+
+    /// A plain path attaches read-only: the safe default, and the one a typo
+    /// should get.
+    #[test]
+    fn file_argument_defaults_to_read_only() {
+        let spec = FileArg::from_str("test_file.env").unwrap();
+
+        assert_eq!(spec.path, PathBuf::from("test_file.env"));
+        assert!(!spec.writable);
+    }
+
+    /// `:rw` is a suffix on the argument, not part of the path, and it is what
+    /// turns on both `write` and `create` at open time.
+    #[test]
+    fn file_argument_rw_suffix_grants_write() {
+        let spec = FileArg::from_str("test_file.env:rw").unwrap();
+
+        assert_eq!(spec.path, PathBuf::from("test_file.env"));
+        assert!(spec.writable);
+    }
+
+    /// Colons that do not end the argument belong to the path, including one
+    /// immediately before a `rw` that is not preceded by a colon.
+    #[test]
+    fn file_argument_keeps_colons_that_are_not_the_suffix() {
+        let spec = FileArg::from_str("dir/with:colon/rw").unwrap();
+        assert_eq!(spec.path, PathBuf::from("dir/with:colon/rw"));
+        assert!(!spec.writable);
+
+        let nested = FileArg::from_str("a:rw:rw").unwrap();
+        assert_eq!(nested.path, PathBuf::from("a:rw"));
+        assert!(nested.writable);
+    }
+
+    #[test]
+    fn file_argument_rejects_an_empty_path() {
+        assert_eq!(FileArg::from_str("").unwrap_err(), "empty path");
+        assert_eq!(FileArg::from_str(":rw").unwrap_err(), "empty path");
+    }
+
+    /// The loader and the packer round-trip a real assembled program, so a
+    /// packed example is runnable without a second code path.
+    #[test]
+    fn packed_example_loads_back_to_the_same_rom() {
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("asm/examples/stdout.asm");
+        let rom = assemble::assemble(&source).unwrap();
+        let packed = image::pack(&rom).unwrap();
+
+        assert_eq!(image::unpack(&packed).unwrap(), &rom[..]);
     }
 }

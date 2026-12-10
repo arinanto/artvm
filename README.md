@@ -33,7 +33,7 @@ byte that is not basic ASCII.
   program keeps in a register. Calls are `jlw` (immediate target) and `jlr` (register
   target), both of which write `PC + 4` into `LR`; `rtl` returns through `LR` and clears
   it. Nesting is `wlr`/`rlr`, which move `LR` through memory with a pre/post-index flag.
-- `decode` covers all 48 assigned opcodes and `step` implements all of them; the match has
+- `decode` covers all 59 assigned opcodes and `step` implements all of them; the match has
   no catch-all arm, so an unimplemented variant would not compile. An unassigned opcode is
   a `Trap::IllegalInstruction` with no payload yet — no panic. There is no `encode`:
   going from instructions back to bytes is customasm's job.
@@ -166,16 +166,18 @@ are 64-bit and region-tagged (bits 63..56 select ROM, RAM, MMIO or the random po
 | Jumps           | `0x20`–`0x25`           | 8-bit opcode, 24-bit signed **word** offset (`jlw` links)     |
 | Memory          | `0x30`–`0x3A`           | 8-bit opcode, 5-bit `Rs1`, **1-bit pre, 1-bit writeback**, 17-bit signed byte count |
 | Register jumps  | `0x40`–`0x41`           | 8-bit opcode, 5-bit `Rs1` (`jlr` links)                       |
-| Register        | `0x50`–`0x5D`           | 8-bit opcode, 5-bit `Rs1`, 19 bits unused                     |
+| Register + float | `0x50`–`0x68`           | 8-bit opcode, 5-bit `Rs1`, 19 bits unused (5-bit `Rs2` + 14 unused for `mul`/`muls`/`div`/`divs`/`feq`/`flt`/`fle`) |
 | Link register   | `0xE0`–`0xE3`           | `llr`/`slr` take a register; `rlr`/`wlr` take the memory operand |
 | Zero-operand    | `0xF0`, `0xF1`, `0xF2`, `0xF3`, `0xFE`, `0xFF` | 8-bit opcode, 24 bits unused |
 
-The register block is uniform except for its last four opcodes: `mul`, `muls`, `div` and
-`divs` take a second register in bits 18..14 and leave 14 unused, because they produce two
-results and `ACC` holds one. `Rs1` is the operand and survives; `Rs2` is where the second
-result goes.
+The register block runs `0x50`–`0x5D` and is uniform except for its last four opcodes:
+`mul`, `muls`, `div` and `divs` take a second register in bits 18..14 and leave 14 unused,
+because they produce two results and `ACC` holds one. `Rs1` is the operand and survives;
+`Rs2` is where the second result goes. The float block at `0x5E`–`0x68` reuses both shapes:
+the conversions and the four arithmetic ops take one register, and `feq`/`flt`/`fle` take
+two — they compare `Rs1` against `Rs2` and write `1`/`0` to `ACC`.
 
-48 assigned, 208 free. `0x00` is deliberately unassigned and traps — a zero word is a bug,
+59 assigned, 197 free. `0x00` is deliberately unassigned and traps — a zero word is a bug,
 not a no-op, which is why `nop` sits at `0xFE` next to `hlt` rather than at 0. `0xF4`–`0xFD`
 are unassigned for the same reason: they belonged to the retired
 control-flow layout, so a stale image that reaches one traps instead of executing as
@@ -218,6 +220,16 @@ Semantics that are decided now, and easy to get wrong:
   throws the remainder away. `Rs1` is the operand and is not written — that second register
   field exists so the operand survives — while naming `Rs1` twice restores the old
   destructive form.
+- **Floats are `f64` bit patterns in the same slots, not a second register file.** `fcld`/
+  `fclsd` convert a register from an integer, `fcdl`/`fcdls` convert one back (truncating
+  toward zero, saturating on overflow and NaN → 0, so no conversion traps), and
+  `fadd`/`fsub`/`fmul`/`fdiv` read `ACC` as the left operand and a register as the right.
+  `feq`/`flt`/`fle` are the exception in the other direction: they read two registers and
+  ignore `ACC` as an input, writing 1/0 to it. Arithmetic rounds to nearest, ties to even;
+  `fdiv` by zero gives ±∞ (NaN for `0/0`) where integer division gives 0; every arithmetic
+  NaN is canonicalised to `0x7FF8_0000_0000_0000`; and IEEE comparisons make any NaN false
+  against everything, itself included. There is no float immediate, no rounding-mode
+  control, no FP status and no FP trap — an unrepresentable result is a number.
 - **`shr` is logical, `shrs` is arithmetic, `shl` is logical.** A shift count above 63 is
   `Trap::IllegalOperand`; counts are `u64`, so negative is unrepresentable.
 - **Jump targets are unvalidated.** `jtr`, `jlr` and `jlw` accept any address; a
@@ -290,7 +302,7 @@ Semantics that are decided now, and easy to get wrong:
   shows at the fault.
 - [ ] Tests. `cargo test` runs zero, partly because the crate is binary-only — integration
   tests need `src/lib.rs` plus a thin `main.rs`. Without an `encode` the cheap check is
-  no longer a round trip: it is a table of `word -> Instruction` cases over all 48
+  no longer a round trip: it is a table of `word -> Instruction` cases over all 59
   opcodes, plus the example dumps as golden values. The control-flow unit matters more
   today: a taken `Jxx` must land exactly on its label and a not-taken one on `pc + 4`
   (the off-by-one-word bug this loop already had), `jmp #0` must burn the budget rather
@@ -323,7 +335,7 @@ special-purpose instruction the ISA could never make safe against the other end 
 the same `LR` slot, and a general-purpose pointer.
 
 **Why flag bits rather than a block of pre-index opcodes.** Opcodes were never the
-constraint (208 are free), so the choice came down to where the state lives.
+constraint (197 are free), so the choice came down to where the state lives.
 `{Rs1, pre, writeback, imm17}` keeps one `decode_ri` and one `indexed_addr` for all 13
 memory-touching instructions, and every future memory op inherits the addressing modes for
 free. The cost is two bits of immediate reach and two flag bits in `decode_ri`; the
@@ -347,7 +359,7 @@ that door is still open and nothing is encoded against it.
 `mul`, `muls`, `div` and `divs` used to write their second result back over their operand,
 so the instruction destroyed the value it had just read. `Rs1` is now read and left alone,
 and the second result goes to an explicit `Rs2` in bits 18..14, with 14 bits unused. That
-is the whole cost: no opcode was spent, `0x5E`–`0xDF` stays free, and the other ten
+is the whole cost: no opcode was spent, `0x69`–`0xDF` stays free, and the other ten
 R-type mnemonics keep their single register and their 19 unused bits.
 
 The alternative on the earlier list was new opcodes — `MOD` and `MULH` beside a
@@ -368,6 +380,27 @@ already built has to be reassembled rather than trusted.
 field for a remainder, and discards one — the only place a result is still lost
 silently.
 
+### Decided: `f64` in the existing registers, no FP state
+
+Floating point reuses the 64-bit slots rather than adding a register file: an `f64` is a
+bit pattern in `ACC` or `r0`–`r31`, and only the opcode decides that the bits are a float.
+The block spends `0x5E`–`0x68` and reuses the two encodings that already existed — one
+register for conversions and arithmetic, two for the compares — so it adds no status
+word, no rounding-mode control and no traps.
+
+Three smaller decisions follow from "a float is just bits":
+
+- Conversions source from a register and write `ACC`, so no instruction needs `ACC` as
+  both source and destination, and float → integer truncates toward zero.
+- Float → integer saturates (NaN → 0) instead of trapping, matching the integer block's
+  "divide by zero yields 0" stance: a run does not stop because one operand was odd.
+- Every arithmetic NaN is canonicalised to `0x7FF8_0000_0000_0000`, so the `ACC` bits a
+  NaN produces are reproducible across hosts instead of carrying a host-chosen payload.
+
+What the block does not have is as deliberate as what it does: no `f32`, no float
+immediates, no `fne`/`fge` (a compare plus `not`, with the NaN caveat), and no unordered
+comparison result.
+
 ### ISA decisions still open
 
 - [ ] `divs` relies on `wrapping_div` for `i64::MIN / -1` (yields `MIN`, remainder 0) while
@@ -385,8 +418,8 @@ silently.
       private and reset per call.
 - [ ] Write down the block reservations and what the free ranges are held for
       (`ANDI`/`ORI`/`XORI` near `0x06`; `0x26`–`0x2F` above the jump block; `0x3B`–`0x3F`
-      above memory; `0x42`–`0x4F` above the register jumps; `0x5E`–`0xDF` above the ALU;
-      `0xE4`–`0xEF` above the link register ops; `0xF4`–`0xFD` inside the
+      above memory; `0x42`–`0x4F` above the register jumps; `0x69`–`0xDF` above the float
+      block; `0xE4`–`0xEF` above the link register ops; `0xF4`–`0xFD` inside the
       zero-operand block), so future additions have a rule. `0x00` is not free in that
       sense: it is held unassigned on purpose, so a zero word traps instead of executing
       as a `nop`. That is why `nop` went to `0xFE`.

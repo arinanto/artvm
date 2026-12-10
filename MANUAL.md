@@ -269,7 +269,9 @@ sta r3      ; r3 = ACC
 
 `lda`/`sta` are the general-purpose transfers; every ALU result lands in `ACC`. The four
 two-result ops (`mul`, `muls`, `div`, `divs`) also write one register directly, and the
-link-register ops move `LR`.
+link-register ops move `LR`. Floats follow the same shape (§6.5), with one exception:
+`feq`/`flt`/`fle` take both operands from registers and use `ACC` only as the 1/0
+destination.
 
 ### 5.4 `r31` and the stack convention
 
@@ -425,7 +427,51 @@ Naming the same register twice — `mul r11, r11` — is legal and puts the seco
 which is what the one-register spelling `mul r11` assembles to. Division by zero is not a
 trap: `div`/`divs` zero both destinations, `divi` zeroes `ACC` only.
 
-### 6.5 Link register operations
+### 6.5 Floating point (`f64`)
+
+Floats are not a separate register class: a value is a raw `f64` bit pattern in one of the
+same 64-bit slots. `fcld`/`fclsd` convert an integer register to a float, `fcdl`/`fcdls`
+convert a float register back, and the four arithmetic ops take the left operand from `ACC`
+and the right from a register. Everything writes `ACC`.
+
+| Opcode | Mnemonic       | Effect                                                       |
+| ------ | -------------- | ------------------------------------------------------------ |
+| `0x5E` | `fcld rN`      | `ACC = (rN as u64 as f64)`                                   |
+| `0x5F` | `fclsd rN`     | `ACC = (rN as i64 as f64)`                                   |
+| `0x60` | `fcdl rN`      | `ACC = (f64 bits in rN) as u64` — truncating, saturating     |
+| `0x61` | `fcdls rN`     | same, as `i64`                                               |
+| `0x62` | `feq rS1, rS2` | `ACC = (f64(rS1) == f64(rS2))` as 1/0                        |
+| `0x63` | `flt rS1, rS2` | `ACC = (f64(rS1) <  f64(rS2))` as 1/0                        |
+| `0x64` | `fle rS1, rS2` | `ACC = (f64(rS1) <= f64(rS2))` as 1/0                        |
+| `0x65` | `fadd rN`      | `ACC = f64(ACC) + f64(rN)`                                   |
+| `0x66` | `fsub rN`      | `ACC = f64(ACC) − f64(rN)`                                   |
+| `0x67` | `fmul rN`      | `ACC = f64(ACC) × f64(rN)`                                   |
+| `0x68` | `fdiv rN`      | `ACC = f64(ACC) ÷ f64(rN)`; divisor `0` gives ±∞, or NaN for `0/0` |
+
+Four asymmetries are worth memorizing:
+
+- **The comparisons do not read `ACC`.** `feq`/`flt`/`fle` read two registers and overwrite
+  `ACC` with `1` or `0`, unlike `fadd`, which uses `ACC` as its left operand. To compare the
+  value already in `ACC`, `sta` it to a register first.
+- **Conversions source from a register, not `ACC`.** `fcdl`/`fcdls` read the bits in `rN`, so
+  converting `ACC` is `sta rN` then `fcdl rN`, with the result landing back in `ACC`. `fcld`
+  reads its bits as *unsigned*, so `0xFFFF_FFFF_FFFF_FFFF` converts to 1.8e19 rather than
+  −1; `fclsd` is the signed form.
+- **Truncation, not rounding.** `fcdl`/`fcdls` round toward zero. Out-of-range and NaN
+  saturate rather than trap: NaN → 0, negatives → 0 for `fcdl`, ±∞ and overflow → the end of
+  the type.
+- **NaN is canonical.** Every arithmetic result that is NaN is stored as
+  `0x7FF8_0000_0000_0000`, so a hand-written NaN payload does not survive an operation.
+  IEEE comparison rules apply: a NaN compares false to everything, itself included, so
+  `feq`, `flt` and `fle` all answer 0 for it. There is no unordered result to test, so a
+  hand-rolled `>=` built as `flt; not` answers 1 for a NaN — IEEE says false — and `feq; not`
+  is exactly `!=`, which is true for a NaN and cannot be told apart from a real difference.
+
+Arithmetic rounds to nearest, ties to even, with no way to change it. There is no float
+immediate and no pseudo-instruction for one: load a `#d64` constant with `rmd` (§9.3), or
+build the bits in a register.
+
+### 6.6 Link register operations
 
 | Opcode | Mnemonic   | Effect                                                |
 | ------ | ---------- | ----------------------------------------------------- |
@@ -438,7 +484,7 @@ trap: `div`/`divs` zero both destinations, `divi` zeroes `ACC` only.
 adjust the register the same way. These four are the only instructions that move `LR` other
 than the linking jumps and `rtl`.
 
-### 6.6 Register jumps and zero-operand ops
+### 6.7 Register jumps and zero-operand ops
 
 | Opcode | Mnemonic | Effect                                                          |
 | ------ | -------- | --------------------------------------------------------------- |
@@ -451,9 +497,9 @@ than the linking jumps and `rtl`.
 | `0xFE` | `nop`    | `PC += 4`, nothing else                                         |
 | `0xFF` | `hlt`    | stop the run                                                    |
 
-### 6.7 Opcode map
+### 6.8 Opcode map
 
-Assigned: 48 of 256.
+Assigned: 59 of 256.
 
 ```
 0x01 ldi   0x02 addi  0x03 subi  0x04 muli  0x05 divi
@@ -464,6 +510,8 @@ Assigned: 48 of 256.
 0x50 lda   0x51 sta   0x52 and   0x53 or    0x54 xor
 0x55 shl   0x56 shr   0x57 shrs  0x58 add   0x59 sub
 0x5A mul   0x5B muls  0x5C div   0x5D divs
+0x5E fcld  0x5F fclsd 0x60 fcdl  0x61 fcdls 0x62 feq
+0x63 flt   0x64 fle   0x65 fadd  0x66 fsub  0x67 fmul  0x68 fdiv
 0xE0 llr   0xE1 slr   0xE2 rlr   0xE3 wlr
 0xF0 zero  0xF1 not   0xF2 lpc   0xF3 rtl   0xFE nop   0xFF hlt
 ```
@@ -473,7 +521,7 @@ unassigned — a zero word is a bug, not a no-op, which is why `nop` sits next t
 `0xFE`. `0xF4`–`0xFD` belonged to a retired control-flow layout and also trap, so a stale
 image fails instead of executing as something else.
 
-### 6.8 Semantics that bite
+### 6.9 Semantics that bite
 
 - **Signedness is per instruction.** `jgz`, `jlz`, `shrs`, `muls`, `divs` and `divi` read
   the same bits as `i64`; everything else is unsigned or wrapping. `ldi #-1` then `sub`
@@ -497,6 +545,16 @@ image fails instead of executing as something else.
 - **`hlt` falls through one word.** `PC` in the dump is `hlt`'s address plus 4.
 - **`LR` is one slot.** Nothing checks nesting depth; only emptiness is detectable, and only
   by `rtl`.
+- **Floating point is `f64` on raw bits, and the register shapes are not uniform.**
+  `fadd`/`fsub`/`fmul`/`fdiv` read `ACC` as the left operand, but `feq`/`flt`/`fle` read two
+  registers and ignore `ACC` as an input; conversions read `rN` and never `ACC`. A value is
+  only a float by convention — put integer bits where a float op expects them and you get
+  a reinterpretation, not a conversion.
+- **No float trap ever fires, and NaN is canonical.** `fdiv` by zero gives ±∞ (NaN for
+  `0/0`) where `divi` gives 0, float→int saturates (NaN → 0) instead of trapping, and every
+  arithmetic NaN is rewritten to `0x7FF8_0000_0000_0000`. IEEE comparisons make a NaN false
+  against itself, so every compare answers 0 for a NaN — but a hand-built `>=` from
+  `flt; not` answers 1, where IEEE says false.
 
 ---
 
@@ -794,6 +852,11 @@ Useful idioms:
 | any small negative| `ldi #-n`; immediates sign-extend, so `addi #-1` decrements |
 | RAM base + offset | build the base once, `addi #offset`                        |
 
+A float literal comes in the same way, because there is no float immediate: write the
+`f64` bit pattern as a `#d64` (`1.0` is `0x3FF0_0000_0000_0000`, `−2.5` is
+`0xC004_0000_0000_0000`) and `rmd` it, or build the pattern with integer ops and put it in
+a register for `fadd`/`fmul`/… and the compares.
+
 ### 9.4 Alignment
 
 `#align` counts **bits**, not bytes: on this 8-bit bank, `#align 32` pads to 4 bytes and
@@ -958,6 +1021,9 @@ artvm run fileprint.artim -f hello.txt:rw
 it. Those `.bin` files are gitignored build artifacts, not tracked sources, so generate them
 first — and a stale copy, left over from an older ruleset, fails the test.
 
+The float block (`0x5E`–`0x68`) is newer than `validation.asm`'s last test, so none of those
+eleven opcodes is exercised by it yet.
+
 ---
 
 ## 12. Limits and known gaps
@@ -966,8 +1032,10 @@ Things that are not there, so you do not go looking:
 
 - **No stdin, no console.** Output only; input requires `-f`.
 - **No system calls, no handler table, no interrupts.** The first fault ends the run.
-- **No floating point**, and no 128-bit arithmetic beyond the two-word products of
-  `mul`/`muls`.
+- **Floating point is `f64` only**: no `f32` or narrower type, no float immediate or
+  pseudo-instruction, no rounding-mode control, no FP status or traps, and no 128-bit
+  arithmetic beyond the two-word products of `mul`/`muls`. A float constant is a `#d64`
+  in ROM read with `rmd`.
 - **No 64-bit immediate and no pseudo-instructions.** Build wide constants by hand.
 - **No offset-addressing spelling**, despite the encoding and the VM supporting it.
 - **No assembly-time alignment or jump-target checks.**

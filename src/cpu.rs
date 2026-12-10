@@ -246,6 +246,22 @@ impl<'a> Cpu<'a> {
         }
     }
 
+    /// Puts a NaN result on one canonical bit pattern instead of whatever
+    /// payload the host's f64 carried. IEEE leaves the payload
+    /// implementation-defined, so without this two runs on two machines could
+    /// disagree on the ACC bits a NaN produces, and a hand-written NaN in data
+    /// could survive one operation and not the next. 0x7FF8_0000_0000_0000 is
+    /// the standard quiet NaN: sign 0, all exponent bits set, quiet bit set,
+    /// payload 0. Non-NaN values pass through untouched.
+    #[inline]
+    fn f64_to_canon_bits(val: f64) -> u64 {
+        if val.is_nan() {
+            0x7FF8_0000_0000_0000 // Canonical quiet NaN
+        } else {
+            val.to_bits()
+        }
+    }
+
     /// Executes the instruction at `PC` and reports what the loop should do
     /// next. `PC` itself is not touched here: the caller decides, from the
     /// returned `NextStep`, whether to advance it or load a branch target.
@@ -439,6 +455,73 @@ impl<'a> Cpu<'a> {
                     self.acc = dividend.wrapping_div(divisor) as u64;
                     reg!(mut self, rs2) = dividend.wrapping_rem(divisor) as u64;
                 }
+                Ok(NextStep::Continue)
+            }
+            Instruction::fcld(reg_id) => {
+                let float_val = reg!(self, reg_id) as f64;
+                self.acc = float_val.to_bits();
+                Ok(NextStep::Continue)
+            }
+            Instruction::fclsd(reg_id) => {
+                let int_val = reg!(self, reg_id) as i64;
+                let float_val = int_val as f64;
+                self.acc = Self::f64_to_canon_bits(float_val);
+                Ok(NextStep::Continue)
+            }
+            Instruction::fcdl(reg_id) => {
+                let float_val = f64::from_bits(reg!(self, reg_id));
+                self.acc = float_val as u64;
+                Ok(NextStep::Continue)
+            }
+            Instruction::fcdls(reg_id) => {
+                let float_val = f64::from_bits(reg!(self, reg_id));
+                self.acc = (float_val as i64) as u64;
+                Ok(NextStep::Continue)
+            }
+            Instruction::feq((rs1, rs2)) => {
+                let lhs = f64::from_bits(reg!(self, rs1));
+                let rhs = f64::from_bits(reg!(self, rs2));
+                self.acc = u64::from(lhs == rhs);
+                Ok(NextStep::Continue)
+            }
+            Instruction::flt((rs1, rs2)) => {
+                let lhs = f64::from_bits(reg!(self, rs1));
+                let rhs = f64::from_bits(reg!(self, rs2));
+                self.acc = u64::from(lhs < rhs);
+                Ok(NextStep::Continue)
+            }
+            Instruction::fle((rs1, rs2)) => {
+                let lhs = f64::from_bits(reg!(self, rs1));
+                let rhs = f64::from_bits(reg!(self, rs2));
+                self.acc = u64::from(lhs <= rhs);
+                Ok(NextStep::Continue)
+            }
+            Instruction::fadd(reg_id) => {
+                let lhs = f64::from_bits(self.acc);
+                let rhs = f64::from_bits(reg!(self, reg_id));
+                let res = lhs + rhs;
+                self.acc = Self::f64_to_canon_bits(res);
+                Ok(NextStep::Continue)
+            }
+            Instruction::fsub(reg_id) => {
+                let lhs = f64::from_bits(self.acc);
+                let rhs = f64::from_bits(reg!(self, reg_id));
+                let res = lhs - rhs;
+                self.acc = Self::f64_to_canon_bits(res);
+                Ok(NextStep::Continue)
+            }
+            Instruction::fmul(reg_id) => {
+                let lhs = f64::from_bits(self.acc);
+                let rhs = f64::from_bits(reg!(self, reg_id));
+                let res = lhs * rhs;
+                self.acc = Self::f64_to_canon_bits(res);
+                Ok(NextStep::Continue)
+            }
+            Instruction::fdiv(reg_id) => {
+                let lhs = f64::from_bits(self.acc);
+                let rhs = f64::from_bits(reg!(self, reg_id));
+                let res = lhs / rhs;
+                self.acc = Self::f64_to_canon_bits(res);
                 Ok(NextStep::Continue)
             }
 

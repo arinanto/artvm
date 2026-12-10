@@ -9,7 +9,7 @@
 ; Instructions are 32-bit wide:
 ;     8-bit Opcode, 24-bit Immediate                    (I-Type)
 ;     8-bit Opcode, 5-bit Rs1, 19-bit Unused            (R-Type)
-;     8-bit Opcode, 5-bit Rs1, 5-bit Rs2, 14-bit Unused (mul/muls/div/divs)
+;     8-bit Opcode, 5-bit Rs1, 5-bit Rs2, 14-bit Unused (mul/muls/div/divs, feq/flt/fle)
 ;     8-bit Opcode, 5-bit Rs1, 1-bit pre, 1-bit wb, 17-bit imm (memory, LR ops)
 ;
 ; Machine state is ACC, r0..r31, PC and LR. There is no SP register and no
@@ -315,6 +315,70 @@
     div {rs1: reg}              => $le(0x5C`8 @ rs1 @ rs1 @ 0`14)
     divs {rs1: reg}, {rs2: reg} => $le(0x5D`8 @ rs1 @ rs2 @ 0`14)
     divs {rs1: reg}             => $le(0x5D`8 @ rs1 @ rs1 @ 0`14)
+
+    ; --- Floating Point (0x5E .. 0x68) ---
+    ; f64 values are raw bit patterns living in the same 64-bit registers and
+    ; in ACC. There is no FP register file, no FP status word, no rounding-mode
+    ; control and no floating-point trap: an instruction produces a number or a
+    ; NaN and writes ACC (or Rs2-like fields are simply absent here). Arithmetic
+    ; rounds to nearest, ties to even -- the host's default -- and that is the
+    ; only rounding the machine has.
+    ;
+    ; Two shapes, and the asymmetry is worth seeing before writing any code:
+    ;
+    ;   fcld/fclsd, fadd/fsub/fmul/fdiv, fcdl/fcdls  -- one register, ALU shape.
+    ;       Rs1 is read and left alone; ACC is the destination.
+    ;   feq/flt/fle                                  -- two registers.
+    ;       Both are read; ACC receives 1 or 0. ACC is *not* an input here,
+    ;       unlike fadd. To compare the value in ACC, sta it to a register first.
+    ;
+    ; The encoding follows the same split: decode_r() for the one-register rules
+    ; (8-bit opcode, 5-bit Rs1, 19-bit unused) and decode_rr() for the compares
+    ; (8-bit opcode, 5-bit Rs1, 5-bit Rs2, 14-bit unused), exactly as mul and
+    ; div are encoded. Rs2 may name Rs1 in a compare; nothing is written to
+    ; either, so `feq r7, r7` is simply "is r7 equal to itself", and a NaN there
+    ; still answers 0.
+    ;
+    ; Conversions. fcld reads Rs1 as an *unsigned* integer and fclsd as a
+    ; signed one; both write the bits of the resulting f64 into ACC, and neither
+    ; can fail or produce a NaN -- every integer in range converts exactly, and
+    ; above 2^53 the odd integers round rather than trap. The reverse pair takes
+    ; the f64 *bits* from Rs1, not from ACC: fcdl converts to an unsigned
+    ; integer and fcdls to a signed one, truncating toward zero rather than
+    ; rounding. Out-of-range and NaN saturate the way Rust's `as` does -- NaN to
+    ; 0, negatives to 0 for fcdl, +/-infinity and overflow to the end of the
+    ; type -- so a bad conversion is a number, never a trap. Converting ACC
+    ; itself therefore costs a round trip: sta to a register, then fcdl/fcdls.
+    ;
+    ; NaN. Every arithmetic result that is NaN is written as one canonical
+    ; pattern, 0x7FF8_0000_0000_0000, rather than carrying a payload, so a NaN
+    ; produced by hand in data does not survive an operation. Comparisons are
+    ; IEEE: a NaN compares false against everything, itself included, so feq,
+    ; flt and fle all answer 0 for it. There is no unordered result to test, and
+    ; no fne/fge: `feq` then `not` is exactly IEEE `!=` -- true for a NaN, and
+    ; unable to tell a NaN from a real difference -- while `flt` then `not` is a
+    ; hand-rolled `>=` that answers 1 for a NaN where IEEE says false. flt and
+    ; fle are Rs1 < Rs2 and Rs1 <= Rs2 in that order.
+    ;
+    ; fadd/fsub/fmul/fdiv take ACC as the left operand, so whatever bits are in
+    ; ACC are reinterpreted as f64 -- an integer left there is not converted, it
+    ; is nonsense-as-a-float. And a zero divisor is not a trap: fdiv gives
+    ; +/-infinity, or NaN for 0/0, where divi quietly yields 0.
+    ;
+    ; There is no float immediate and no pseudo-instruction for one: a literal
+    ; constant is a #d64 in ROM read with rmd, or bits built up in a register.
+    ; 0x69 is the next free opcode after this block, before the LR ops at 0xE0.
+    fcld {rs1: reg}             => $le(0x5E`8 @ rs1 @ 0`19)
+    fclsd {rs1: reg}            => $le(0x5F`8 @ rs1 @ 0`19)
+    fcdl {rs1: reg}             => $le(0x60`8 @ rs1 @ 0`19)
+    fcdls {rs1: reg}            => $le(0x61`8 @ rs1 @ 0`19)
+    feq {rs1: reg}, {rs2: reg}  => $le(0x62`8 @ rs1 @ rs2 @ 0`14)
+    flt {rs1: reg}, {rs2: reg}  => $le(0x63`8 @ rs1 @ rs2 @ 0`14)
+    fle {rs1: reg}, {rs2: reg}  => $le(0x64`8 @ rs1 @ rs2 @ 0`14)
+    fadd {rs1: reg}             => $le(0x65`8 @ rs1 @ 0`19)
+    fsub {rs1: reg}             => $le(0x66`8 @ rs1 @ 0`19)
+    fmul {rs1: reg}             => $le(0x67`8 @ rs1 @ 0`19)
+    fdiv {rs1: reg}             => $le(0x68`8 @ rs1 @ 0`19)
 
     ; --- Link Register Ops (0xE0 .. 0xE3) ---
     ; LR is a single 64-bit slot, seeded to 0, written by jlr and jlw with

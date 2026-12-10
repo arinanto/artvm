@@ -41,8 +41,9 @@ one in a register and moves it with the memory instructions, which is what `wlr`
 reserves the space, and a program's stack and its data share RAM with the machine
 having no opinion about which wins.
 
-`ACC` is the destination of almost everything and the implicit first operand of
-everything, so most instructions are 2-address with `ACC` fixed:
+`ACC` is the destination of almost everything and the implicit first operand of most ALU
+ops, so most instructions are 2-address with `ACC` fixed. The float compares at the end of
+the register block are the exception: they read two registers and only write `ACC`.
 
 ```
 lda r3      ; ACC = r3
@@ -68,9 +69,10 @@ R-type           31      24 23   19 18                          0
                  | opcode  |  Rs1  |  0 ... 0  (19 bits, unused)  |
                  +---------+-------+-----------------------------+
 
-R2-type          31      24 23   19 18   14 13                    0
-   (mul, muls,   +---------+-------+-------+----------------------+
-    div, divs)   | opcode  |  Rs1  |  Rs2  |  0 ... 0 (14 unused) |
+R2-type  (mul, muls, div, divs, feq, flt, fle)
+                 31      24 23   19 18   14 13                    0
+                 +---------+-------+-------+----------------------+
+                 | opcode  |  Rs1  |  Rs2  |  0 ... 0 (14 unused) |
                  +---------+-------+-------+----------------------+
 
 I-type           31      24 23                                 0
@@ -95,7 +97,7 @@ zero-operand     31      24 23                                 0
 register field can never name something that does not exist. `Rs2` is the same 5 bits one
 field lower, at 18..14 — that is where a memory op keeps its two flags and the top of its
 immediate, so the two shapes are not interchangeable even though both fit in 24 bits; the
-opcode decides which shape a word is. 48 opcodes are assigned and 208 are free; `0x00`
+opcode decides which shape a word is. 59 opcodes are assigned and 197 are free; `0x00`
 is deliberately unassigned and traps — a zero word is a bug (an
 unwritten table entry, a jump into cleared memory), and this machine reports it rather
 than stepping over it. `nop` is at `0xFE`, next to `hlt`.
@@ -260,6 +262,53 @@ written against the old form still assemble. Old **images** do not: a `mul r11` 
 emitted by the previous ruleset has `Rs2 = r0` in those bits, and the VM now writes `r0`,
 so rebuild rather than trust anything already assembled.
 
+### Floating point — `R-type` (one register) and `R2-type` (two)
+
+A float is not a new storage class. An `f64` is 8 bytes of bit pattern in an ordinary
+register or in `ACC`, and `f64::from_bits` is the entire conversion between the two views:
+there is no FP register file, no status word, no rounding-mode control and no FP trap.
+
+| Op  | Mnemonic | Encoding     | Semantics |
+| --- | -------- | ------------ | --------- |
+| 5E  | `fcld`   | `5E rs1`     | `ACC = f64(unsigned Rs1)` |
+| 5F  | `fclsd`  | `5F rs1`     | `ACC = f64(signed Rs1)` |
+| 60  | `fcdl`   | `60 rs1`     | `ACC = u64(f64 bits in Rs1)`, truncated, saturating |
+| 61  | `fcdls`  | `61 rs1`     | `ACC = i64(f64 bits in Rs1)`, truncated, saturating |
+| 62  | `feq`    | `62 rs1 rs2` | `ACC = (f64(Rs1) == f64(Rs2))` as 1/0 |
+| 63  | `flt`    | `63 rs1 rs2` | `ACC = (f64(Rs1) <  f64(Rs2))` as 1/0 |
+| 64  | `fle`    | `64 rs1 rs2` | `ACC = (f64(Rs1) <= f64(Rs2))` as 1/0 |
+| 65  | `fadd`   | `65 rs1`     | `ACC = f64(ACC) + f64(Rs1)` |
+| 66  | `fsub`   | `66 rs1`     | `ACC = f64(ACC) − f64(Rs1)` |
+| 67  | `fmul`   | `67 rs1`     | `ACC = f64(ACC) × f64(Rs1)` |
+| 68  | `fdiv`   | `68 rs1`     | `ACC = f64(ACC) ÷ f64(Rs1)`; divisor `0` → ±∞, or NaN for `0/0` |
+
+The four conversion and arithmetic mnemonics take one register and reuse the `R-type`
+field; `feq`/`flt`/`fle` take two and reuse the `R2-type` field, exactly as `mul`/`div` do.
+`Rs1` is read and left alone in every one of them, and `ACC` is always the destination.
+
+Three things to keep straight, because the block is not uniform:
+
+- **Arithmetic reads `ACC` as the left operand.** `fadd r1` is `ACC = ACC + r1`, with the
+  bits on both sides reinterpreted as `f64`. Integer bits sitting in `ACC` are therefore a
+  bit pattern, not a number — the ISA never converts implicitly.
+- **The compares do not read `ACC`.** `feq r1, r2` tests `r1` against `r2` and overwrites
+  `ACC` with 1 or 0. To compare what is in `ACC`, `sta` it to a register first.
+- **Conversions source from a register, never from `ACC`.** `fcdl r1` converts the bits in
+  `r1`; converting `ACC` costs `sta rN` first, and the result comes back in `ACC`.
+
+Rounding is round-to-nearest, ties-to-even, with no control over it. Float → integer
+truncates toward zero and saturates instead of trapping: NaN → 0, negatives → 0 for `fcdl`,
+±∞ and overflow → the end of the type. Integer → float cannot fail. Every arithmetic result
+that is NaN is written as the canonical `0x7FF8_0000_0000_0000` rather than carrying a
+payload, and comparisons are IEEE — a NaN is false against everything, itself included, so
+`feq`, `flt` and `fle` all answer 0 for it. There is no unordered result: `flt; not` (a
+hand-rolled `>=`) answers 1 for a NaN where IEEE says false, and `feq; not` is exactly `!=`,
+true for a NaN and indistinguishable there from a genuine difference. `fdiv` by zero is
+±∞ / NaN, not the integer `divi`'s 0.
+
+There is no float immediate: a literal is a `#d64` in ROM read with `rmd` (§7), or bits
+built in a register.
+
 ### Link register ops — `R-type` (two of them) and the same memory operand
 
 | Op  | Mnemonic | Semantics |
@@ -321,7 +370,8 @@ instruction but not its slot.
   and after, or widen with `mul` before truncating).
 - **Division by zero is 0, not a trap.** `div`/`divs` zero *both* `ACC` and `Rs2`; `divi`
   zeroes `ACC` only. `divs` also follows the host: `i64::MIN / -1` yields `i64::MIN`,
-  remainder 0. Check the divisor yourself if either case matters.
+  remainder 0. Check the divisor yourself if either case matters. Floating point is the
+  opposite: `fdiv` by zero gives ±∞, or NaN for `0/0`, and nothing traps.
 - **The two-result ops destroy `Rs2`, not `Rs1`.** `mul`/`muls` write the high half of the
   product to `Rs2` and `div`/`divs` the remainder, leaving the operand intact. `divi` is
   the exception with nowhere to put a remainder and throws it away. Writing `Rs1` twice
@@ -351,6 +401,15 @@ instruction but not its slot.
 - **`PC` is the current instruction, not the next.** Relative jumps count from it, `lpc`
   reads it, and the link written by `jlw`/`jlr` is `PC + 4`. Nothing anywhere compensates
   with `− 4`.
+- **Floats have no trap and no second register file.** `fcdl`/`fcdls` saturate on NaN and
+  overflow instead of trapping, every arithmetic NaN is rewritten to
+  `0x7FF8_0000_0000_0000`, and every compare answers 0 for a NaN — so `flt; not`, a
+  hand-rolled `>=`, answers 1 where IEEE says false. The storage class is still `u64`; only
+  the instruction decides that the bits are an `f64`.
+- **The float block is not uniform about `ACC`.** Arithmetic takes `ACC` as the left
+  operand, the compares ignore it as an input, and the conversions read a register. A
+  value only becomes a float where a float instruction says so; nothing converts on the
+  way in or out.
 
 ---
 
@@ -496,6 +555,7 @@ Cheap idioms worth remembering:
 | `0xFFFF_FFFF` | `ldi #-1` then `shr` by a register holding 32 |
 | any small negative | `ldi #-n` — immediates sign-extend, so `addi #-1` decrements |
 | a 64-bit address | shift into place, or `rmd [r31]` a `#d64` from ROM |
+| a float literal | `#d64` its bit pattern (`1.0` = `0x3FF0_0000_0000_0000`) and `rmd` it |
 | `RAM base + off` | build the base once, `addi #off` (offsets are small and positive) |
 
 ---

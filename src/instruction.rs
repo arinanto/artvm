@@ -9,7 +9,8 @@
 //! Instructions are 32-bit wide: 8-bit Opcode, 24-bit Immediate (I-Type)
 //!                          or: 8-bit Opcode, 5-bit Rs1, 19-bit Unused (R-Type)
 //!                          or: 8-bit Opcode, 5-bit Rs1, 5-bit Rs2, 14-bit Unused
-//!                              (the two-result ops: mul, muls, div, divs)
+//!                              (mul, muls, div, divs and the float compares
+//!                               feq, flt, fle)
 //!                          or: 8-bit Opcode, 5-bit Rs1, 1-bit pre, 1-bit writeback,
 //!                              17-bit Immediate (memory ops and the two LR memory ops)
 //!
@@ -193,6 +194,46 @@ pub enum Instruction {
     muls(RegIdRegId), // [0x5B] Signed multiply (low -> ACC, high -> Rs2)
     div(RegIdRegId),  // [0x5C] Unsigned divide (quotient -> ACC, rem -> Rs2)
     divs(RegIdRegId), // [0x5D] Signed divide (quotient -> ACC, rem -> Rs2)
+    // --- Floating point (f64 only, 0x5E .. 0x68) ---
+    // A float is not a new storage class: it is an f64 bit pattern in one of
+    // the same 64-bit slots, and `f64::from_bits`/`to_bits` is the whole of the
+    // conversion between the two views. There is no FP register file, no status
+    // word, no rounding-mode control and no FP trap -- every rule below
+    // terminates, and an unrepresentable result is a number (NaN or +/-infinity)
+    // rather than a Trap.
+    //
+    // Both R-type shapes are reused in place: the conversions and arithmetic
+    // take one register through decode_r(), the comparisons take two through
+    // decode_rr(), the same field split mul/div use. Rs1 is always read and left
+    // alone; ACC is always the destination. ACC is an *input* for fadd/fsub/
+    // fmul/fdiv only, where it is the left operand -- so an integer left there is
+    // reinterpreted as a bit pattern, not converted. The comparisons read two
+    // registers and no ACC, which is the asymmetry to remember.
+    //
+    // Conversions source from Rs1, never from ACC, so converting ACC itself costs
+    // a `sta` first. Integer -> float cannot fail or produce a NaN; float ->
+    // integer truncates toward zero and saturates the way Rust's `as` does
+    // (NaN -> 0, negatives -> 0 for fcdl, +/-infinity and overflow to the end of
+    // the type), so no conversion is the instruction that traps.
+    //
+    // Arithmetic rounds to nearest, ties to even, with no way to ask otherwise.
+    // A NaN result is written in one canonical pattern instead of carrying a
+    // payload, so NaN payloads are not observable and a hand-written NaN does not
+    // survive an operation. Comparisons follow IEEE: NaN compares false against
+    // everything, itself included, and only 1/0 is produced -- no unordered
+    // result and no fne/fge. fdiv by zero yields +/-infinity (NaN for 0/0),
+    // unlike the integer divi, which yields 0.
+    fcld(RegId),     // [0x5E] ACC = f64(unsigned Rs1)
+    fclsd(RegId),    // [0x5F] ACC = f64(signed Rs1)
+    fcdl(RegId),     // [0x60] ACC = u64(f64 bits in Rs1), truncated, saturating
+    fcdls(RegId),    // [0x61] ACC = i64(f64 bits in Rs1), truncated, saturating
+    feq(RegIdRegId), // [0x62] ACC = (f64(Rs1) == f64(Rs2)) as 1/0
+    flt(RegIdRegId), // [0x63] ACC = (f64(Rs1) <  f64(Rs2)) as 1/0
+    fle(RegIdRegId), // [0x64] ACC = (f64(Rs1) <= f64(Rs2)) as 1/0
+    fadd(RegId),     // [0x65] ACC = f64(ACC) + f64(Rs1)
+    fsub(RegId),     // [0x66] ACC = f64(ACC) - f64(Rs1)
+    fmul(RegId),     // [0x67] ACC = f64(ACC) * f64(Rs1)
+    fdiv(RegId),     // [0x68] ACC = f64(ACC) / f64(Rs1)
 
     // LR specific ops. rlr/wlr take the same {register, pre, writeback, imm17}
     // operand as the memory ops, and adjust the register the same way.
@@ -332,6 +373,17 @@ impl Instruction {
             0x5B => Ok(Self::muls(Self::decode_rr(word))),
             0x5C => Ok(Self::div(Self::decode_rr(word))),
             0x5D => Ok(Self::divs(Self::decode_rr(word))),
+            0x5E => Ok(Self::fcld(Self::decode_r(word))),
+            0x5F => Ok(Self::fclsd(Self::decode_r(word))),
+            0x60 => Ok(Self::fcdl(Self::decode_r(word))),
+            0x61 => Ok(Self::fcdls(Self::decode_r(word))),
+            0x62 => Ok(Self::feq(Self::decode_rr(word))),
+            0x63 => Ok(Self::flt(Self::decode_rr(word))),
+            0x64 => Ok(Self::fle(Self::decode_rr(word))),
+            0x65 => Ok(Self::fadd(Self::decode_r(word))),
+            0x66 => Ok(Self::fsub(Self::decode_r(word))),
+            0x67 => Ok(Self::fmul(Self::decode_r(word))),
+            0x68 => Ok(Self::fdiv(Self::decode_r(word))),
 
             // LR specific ops
             0xE0 => Ok(Self::llr(Self::decode_r(word))),

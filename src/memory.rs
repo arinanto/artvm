@@ -104,6 +104,23 @@ impl Memory {
         addr & DEV_OFFSET_MASK
     }
 
+    #[inline]
+    pub fn rom_fast_fetch(&self, addr: u64) -> Result<u32, Trap> {
+        if !addr.is_multiple_of(4) {
+            return Err(Trap::MisalignedAccess);
+        }
+
+        let offset = addr as usize;
+
+        let slice = self
+            .rom
+            .get(offset..)
+            .and_then(<[u8]>::first_chunk::<4>)
+            .ok_or(Trap::OutOfBoundAccess)?;
+
+        Ok(u32::from_le_bytes(*slice))
+    }
+
     /// Reads `LEN_USIZE` bytes at `addr` and returns them by value.
     ///
     /// By value because one region has nothing to loan out: `0xFF` is a live

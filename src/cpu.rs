@@ -108,6 +108,12 @@ use crate::error::{Trap, VmError};
 use crate::instruction::Instruction;
 use crate::memory::Memory;
 
+const ICACHE_LEN: usize = 512;
+const EMPTY_ICACHE_ENTRY: ICacheEntry = ICacheEntry {
+    addr: u64::MAX,
+    inst: Instruction::nop,
+};
+
 /// What the loop should do after an instruction ran. Nothing in `step` writes
 /// `PC`, so this choice is explicit instead of implied by arithmetic on it.
 enum NextStep {
@@ -124,9 +130,9 @@ struct ICacheEntry {
 
 // Everything is plain unsigned on the CPU, only instructions have signess.
 pub struct Cpu<'a> {
-    acc: u64,                           // The Accumulator
-    registers: [u64; 32],               // R0 to R31
-    icache: [Option<ICacheEntry>; 512], // 128 entries instruction cache
+    acc: u64,                          // The Accumulator
+    registers: [u64; 32],              // R0 to R31
+    icache: [ICacheEntry; ICACHE_LEN], // 512 entries instruction cache
     memory: &'a mut Memory, // Byte-addressable main memory (e.g., initialized to a fixed size like 65536)
     pc: u64,                // Program Counter: address of the instruction being executed
     lr: u64,                // Link register: 0 when empty, jlw/jlr write PC+4, rtl erases it
@@ -141,7 +147,7 @@ impl<'a> Cpu<'a> {
         Cpu {
             acc: 0,    // The Accumulator
             registers, // R0 to R31
-            icache: [const { None }; 512],
+            icache: [EMPTY_ICACHE_ENTRY; ICACHE_LEN],
             memory, // Byte-addressable main memory (e.g., initialized to a fixed size like 65536)
             pc: 0,  // Program Counter: address of the instruction being executed
             lr: 0,  // no pending link; 0 is unreachable as a real jlw/jlr link
@@ -171,8 +177,13 @@ impl<'a> Cpu<'a> {
     /// a non-executable address — true because this is the only writer of one.
     #[inline]
     fn fetch_and_decode(&self) -> Result<Instruction, Trap> {
-        if self.pc < 0x0200_0000_0000_0000 {
-            let word = self.memory.read_word(self.pc)?;
+        let addr = self.pc;
+        if addr < 0x0200_0000_0000_0000 {
+            let word = if addr < 0x0000_0000_03FF_FFFF {
+                self.memory.rom_fast_fetch(addr)?
+            } else {
+                self.memory.read_word(addr)?
+            };
             Instruction::decode(word)
         } else {
             Err(Trap::NoExecuteAddress)
@@ -236,13 +247,12 @@ impl<'a> Cpu<'a> {
 
         let mut pc = start_pc;
         while pc <= end_pc {
-            let cache_idx = ((pc >> 2) as usize) % self.icache.len();
-            if let Some(entry) = &self.icache[cache_idx] {
-                if entry.addr == pc {
-                    self.icache[cache_idx] = None;
-                }
+            let cache_idx = ((pc >> 2) as usize) & ICACHE_LEN - 1;
+            let entry = &self.icache[cache_idx];
+            if entry.addr == pc {
+                self.icache[cache_idx] = EMPTY_ICACHE_ENTRY;
             }
-            pc = pc + 4;
+            pc += 4;
         }
     }
 
@@ -282,20 +292,17 @@ impl<'a> Cpu<'a> {
             return Err(Trap::MaxAllowedCycleExceeded);
         }
 
-        let cache_idx = ((self.pc >> 2) as usize) % self.icache.len();
-        let instruction = match &self.icache[cache_idx] {
-            // Cache hit: slot is Some AND the stored PC matches our current PC
-            Some(entry) if entry.addr == self.pc => entry.inst,
-
-            // Cache miss: slot is None OR occupied by a different PC (collision)
-            _ => {
-                let decoded = self.fetch_and_decode()?;
-                self.icache[cache_idx] = Some(ICacheEntry {
-                    addr: self.pc,
-                    inst: decoded,
-                });
-                decoded
-            }
+        let idx = ((self.pc >> 2) as usize) & ICACHE_LEN - 1;
+        let entry = &self.icache[idx]; // Copy the 12-ish byte entry out
+        let instruction = if entry.addr == self.pc {
+            entry.inst
+        } else {
+            let decoded = self.fetch_and_decode()?;
+            self.icache[idx] = ICacheEntry {
+                addr: self.pc,
+                inst: decoded,
+            };
+            decoded
         };
 
         match instruction {

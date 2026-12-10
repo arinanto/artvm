@@ -214,8 +214,9 @@ The target comes from a register, so **neither touches `ACC`** — an argument c
 and a result can ride out. `jlr` is a call to a target computed at runtime (a jump table,
 a handler, a frame-relative return); `jtr` is the same jump without the link.
 
-Neither validates its target: a misaligned or out-of-region address is caught by the next
-fetch, one instruction later, with `LR` already written. `jlr` overwrites `LR`
+Neither validates its target: a misaligned or non-executable address is caught by the next
+fetch, one instruction later, with `LR` already written — `MisalignedAccess`, or
+`NoExecuteAddress` for anything at or above `0x0200_0000_0000_0000`. `jlr` overwrites `LR`
 unconditionally, so a routine entered this way that calls anything must save `LR` first.
 
 ```
@@ -361,9 +362,16 @@ instruction but not its slot.
 | Tag  | Region | Size            | Behaviour |
 | ---- | ------ | --------------- | --------- |
 | 0x00 | ROM    | 64 MiB          | the image is loaded at offset 0; **stores trap `BusFault`** |
-| 0x01 | RAM    | 256 MiB (`main`) | read/write, and **executable** — `PC` may point into it |
+| 0x01 | RAM    | 256 MiB (`main`) | read/write — `PC` may point into it |
 | 0x02 | MMIO   | device slots    | slot = bits 55..48, device offset = low 48 bits |
+| 0xFF | RNG    | one port        | offset 0 only: every read draws host entropy, stores trap |
 | else | —      | —               | `BusFault` |
+
+- **Only ROM and RAM are executable.** A fetch whose `PC` is at or above
+  `0x0200_0000_0000_0000` — MMIO, `0xFF`, any unassigned tag — traps `NoExecuteAddress`
+  before the word is read, so nothing is fetched, no device is called and no entropy is
+  drawn. A `jtr` into those tags therefore cannot execute whatever the bytes would decode
+  to.
 
 - **A label is a ROM offset**, i.e. an address with tag 0, so `ldi #msg` produces a value
   the memory instructions accept directly.
@@ -385,6 +393,10 @@ instruction but not its slot.
   `Memory` before the device is called, and an empty slot is `OutOfBoundAccess` too.
 - **ROM is immutable, RAM is not**, which is the only reason self-modifying code works:
   stage instructions into RAM and `jtr` to them.
+- **Region `0xFF` is a source, not storage.** Offset 0 is the only address it answers, at
+  any width; each read draws fresh bytes from the host's OS entropy source, and a store
+  there traps `BusFault` the way a store to ROM does. Reads draw rather than address, so two
+  reads of the same address never agree and no sequence is reproducible.
 
 ---
 
@@ -615,9 +627,11 @@ never has to distinguish an instruction from a macro and nobody reaches for Shif
 | `IllegalOperand` | a shift count above 63 (also a malformed register index, unreachable via the assembler) |
 | `JumpRelativeToBeyondAddress` | never, on the current path: `jump_relative_if` uses `checked_add_signed`, and the 24-bit offset cannot reach past a 64-bit address space |
 | `JumpLinkEmpty` | `rtl` with `LR == 0`: no `jlw`/`jlr` has run, or the link was already spent |
-| `OutOfBoundAccess` | past the end of ROM or RAM, past the last device slot, or at/past a device's `size()` |
-| `BusFault` | an unassigned region, a store into ROM, or a device that refuses |
+| `OutOfBoundAccess` | past the end of ROM or RAM, past the last device slot, at/past a device's `size()`, or a `0xFF` offset other than 0 |
+| `BusFault` | an unassigned region, a store into ROM or `0xFF`, or a device that refuses |
 | `MisalignedAccess` | a load, store or instruction fetch off its width boundary |
+| `NoExecuteAddress` | a fetch whose `PC` is at or above `0x0200_0000_0000_0000`: MMIO, `0xFF`, or an unassigned tag — decided before the word is read |
+| `IOFault` | a host call the VM needs failed: file map/resize, or entropy for region `0xFF` |
 | `MaxAllowedCycleExceeded` | the `-c` budget ran out |
 
 Nothing recovers: the run ends, `main` prints the state dump, then the error on stderr,

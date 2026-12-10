@@ -199,9 +199,11 @@
     ; cannot do that for a computed target, and the old JTA/JRA style link could
     ; not do it at all, because it hijacked ACC to carry the return address.
     ;
-    ; Nothing here checks the target: whether it is aligned, mapped or even a
-    ; word is the next fetch's problem, so a bad jtr surfaces one instruction
-    ; later as MisalignedAccess or IllegalInstruction, not as a failed branch.
+    ; Nothing here checks the target: whether it is aligned, executable, mapped
+    ; or even a word is the next fetch's problem, so a bad jtr surfaces one
+    ; instruction later as NoExecuteAddress (target in MMIO, 0xFF or an
+    ; unassigned region), MisalignedAccess or IllegalInstruction, not as a failed
+    ; branch.
     ;
     ; jlr overwrites LR unconditionally and LR holds one link. A routine entered
     ; by jlr or jlw that calls anything must save LR first -- slr to a register,
@@ -215,11 +217,24 @@
     ; half (16), word (32) and double (64); the S suffix on a load reads
     ; sign-extended, while the WM* stores write the low 8/16/32/64 bits of ACC.
     ; Memory is byte-addressed and region-tagged: ROM at 0x00 is read-only, RAM
-    ; at 0x01 is readable, writable and executable, and 0x02 is device slots
-    ; (slot in bits 55..48, offset in the low 48; slot 0 is the StdoutDevice's
-    ; character port at offset 0). A store to a ROM address traps with BusFault
-    ; instead of quietly doing nothing, and an access at or past a device's
-    ; size() traps OutOfBoundAccess in Memory before the device is called.
+    ; at 0x01 is readable, writable and executable, 0x02 is device slots (slot
+    ; in bits 55..48, offset in the low 48; slot 0 is the StdoutDevice's
+    ; character port at offset 0), and 0xFF is a random source. A store to a ROM
+    ; address traps with BusFault instead of quietly doing nothing, and an
+    ; access at or past a device's size() traps OutOfBoundAccess in Memory
+    ; before the device is called.
+    ;
+    ; Region 0xFF answers offset 0 only, at any width; every read of it draws
+    ; fresh bytes from the host's OS entropy source, and a store there traps
+    ; BusFault the way a store to ROM does. Reads draw rather than address, so
+    ; two reads of the same address never agree and a byte read is unrelated to
+    ; the double read before it.
+    ;
+    ; Only ROM and RAM can be executed from. A fetch whose PC is at or above
+    ; 0x0200_0000_0000_0000 (MMIO, 0xFF, or an unassigned tag) traps
+    ; NoExecuteAddress before the word is read, so nothing is fetched, no device
+    ; is called and no entropy is drawn -- a jtr into those regions cannot run
+    ; whatever the bytes there would decode to.
     ;
     ; The VM does enforce alignment, per access width and before it dispatches
     ; on the region: `addr & (len - 1)` must be 0, or the access traps

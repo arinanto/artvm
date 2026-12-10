@@ -9,6 +9,7 @@ const REGION_SHIFT: u32 = 56;
 const REGION_ROM: u8 = 0x00;
 const REGION_RAM: u8 = 0x01;
 const REGION_DEV: u8 = 0x02;
+const REGION_RNG: u8 = 0xFF;
 
 const OFFSET_MASK: u64 = (1 << REGION_SHIFT) - 1;
 
@@ -31,9 +32,14 @@ pub trait MmioDevice {
 }
 
 /// Region-tagged 64-bit address space: bits 63..56 pick the region (ROM `0x00`,
-/// RAM `0x01`, MMIO `0x02`) and the low 56 bits are the offset inside it. Reads
-/// and writes dispatch on the region, so a load and an instruction fetch take
-/// the same path — which is what makes RAM executable.
+/// RAM `0x01`, MMIO `0x02`, random source `0xFF`) and the low 56 bits are the
+/// offset inside it. Reads and writes dispatch on the region, so a load and an
+/// instruction fetch take the same path. Only ROM and RAM can be executed from,
+/// though, and that gate is not here: `Cpu::fetch_and_decode` rejects a `PC` at or
+/// above `0x0200_0000_0000_0000` with `Trap::NoExecuteAddress` before this type
+/// is consulted, so MMIO, the random port and every unassigned tag are data-only.
+/// The comparison works because ROM and RAM are the two lowest region tags —
+/// executability is a property of the tag, spelled as a numeric bound.
 ///
 /// Both paths share one alignment rule, checked before the region is dispatched:
 /// an access must sit on a multiple of its own width. A misaligned store to ROM
@@ -41,11 +47,16 @@ pub trait MmioDevice {
 /// The region tag lives in bits 63..56 and cannot affect the verdict; alignment
 /// is a property of the offset alone. Fetching is `read::<4>` at `PC`, so the
 /// rule reaches jumps too: a target that is not a multiple of 4 traps on the
-/// next step, before anything is decoded.
+/// next step, before anything is decoded — unless the target sits above ROM and
+/// RAM, where the executability gate answers first and it is `NoExecuteAddress`.
 ///
 /// Devices live in region `0x02`: the slot is bits 55..48 of the offset and the
 /// device sees only the low 48 bits. An access at or past the slot's `size()` is
 /// decided here, before the device is called.
+///
+/// Region `0xFF` is not a device and holds nothing: offset 0 is the only address
+/// it answers, at any width, and every read of it draws fresh bytes from the host
+/// (see [`Self::read`]). A store there is `BusFault`, the way a store to ROM is.
 pub struct Memory {
     rom: Box<[u8]>, // [0x0000_0000_0000_0000 .. 0x0000_0000_03FF_FFFF] 64 MiB read-only memory where the first program is loaded on VM start
     ram: Box<[u8]>, // [0x0100_0000_0000_0000 .. + ram.len()] Main memory configurable up to 64 PiB address wise (almost impossible on real machine) during startup
@@ -93,8 +104,11 @@ impl Memory {
         addr & DEV_OFFSET_MASK
     }
 
-    /// Reads `LEN_USIZE` bytes at `addr`, borrowing them straight out of the
-    /// region rather than copying them out.
+    /// Reads `LEN_USIZE` bytes at `addr` and returns them by value.
+    ///
+    /// By value because one region has nothing to loan out: `0xFF` is a live
+    /// source, not storage. ROM, RAM and MMIO therefore copy at most 8 bytes per
+    /// access, which is all the callers below ever needed.
     ///
     /// # Alignment
     ///
@@ -108,9 +122,15 @@ impl Memory {
     /// `MisalignedAccess` first, before the region gets a say. Then, per region:
     /// `UnsupportedHost` (a ROM or RAM offset that does not fit a `usize`),
     /// `OutOfBoundAccess` (past the end of ROM or RAM, past the last device slot,
-    /// or at or past the device's `size()`), `BusFault` (unassigned region, or a
-    /// device that refuses the read).
-    fn read<const LEN_USIZE: usize>(&self, addr: u64) -> Result<&[u8; LEN_USIZE], Trap> {
+    /// at or past the device's `size()`, or any `0xFF` offset other than 0),
+    /// `BusFault` (unassigned region, or a device that refuses the read), and
+    /// `IOFault` (the host entropy source refused).
+    ///
+    /// Region `0xFF` draws, it does not store: each successful read consumes host
+    /// entropy, so a byte read and the low byte of a double read at the same
+    /// address are unrelated, and no two reads agree. A value worth keeping has to
+    /// be moved into a register or RAM.
+    fn read<const LEN_USIZE: usize>(&self, addr: u64) -> Result<[u8; LEN_USIZE], Trap> {
         // Per-width alignment, decided before the region gets a say.
         if (addr & (LEN_USIZE as u64 - 1)) != 0 {
             return Err(Trap::MisalignedAccess);
@@ -134,7 +154,7 @@ impl Memory {
                     .and_then(<[u8]>::first_chunk::<LEN_USIZE>)
                     .ok_or(Trap::OutOfBoundAccess)?;
 
-                Ok(slice)
+                Ok(*slice)
             }
             REGION_DEV => {
                 let dev_slot = Self::device_slot(offset_u64) as usize;
@@ -150,8 +170,17 @@ impl Memory {
                 // broken the contract; there is no partial read to hand back.
                 let array_ref = raw_slice.first_chunk::<LEN_USIZE>().ok_or(Trap::BusFault)?;
 
-                Ok(array_ref)
+                Ok(*array_ref)
             }
+            REGION_RNG => match offset_u64 {
+                0 => {
+                    let mut buf = [0u8; LEN_USIZE];
+                    getrandom::fill(&mut buf).map_err(|_| Trap::IOFault)?;
+                    Ok(buf)
+                }
+                // 8 => // Possible future seeded RNG or other flavors of byte stream generators
+                _ => Err(Trap::OutOfBoundAccess),
+            },
             _ => Err(Trap::BusFault),
         }
     }
@@ -161,8 +190,10 @@ impl Memory {
     /// Same alignment contract and same error order as [`Self::read`], with one
     /// difference in the outcome: ROM is read-only, so a store there is a
     /// `BusFault` — unless the address is also misaligned, in which case
-    /// `MisalignedAccess` wins, because alignment is decided first. A store into
-    /// region `0x02` is handed to the device, which accepts or refuses it.
+    /// `MisalignedAccess` wins, because alignment is decided first. Region `0xFF`
+    /// is read-only in the same way, and it does not even consult the offset: a
+    /// store anywhere in it is `BusFault`. A store into region `0x02` is handed to
+    /// the device, which accepts or refuses it.
     fn write<const LEN_USIZE: usize>(
         &mut self,
         addr: u64,
@@ -218,19 +249,19 @@ impl Memory {
     }
 
     pub fn read_byte(&self, addr: u64) -> Result<u8, Trap> {
-        Ok(u8::from_le_bytes(*self.read(addr)?))
+        Ok(u8::from_le_bytes(self.read(addr)?))
     }
 
     pub fn read_half(&self, addr: u64) -> Result<u16, Trap> {
-        Ok(u16::from_le_bytes(*self.read(addr)?))
+        Ok(u16::from_le_bytes(self.read(addr)?))
     }
 
     pub fn read_word(&self, addr: u64) -> Result<u32, Trap> {
-        Ok(u32::from_le_bytes(*self.read(addr)?))
+        Ok(u32::from_le_bytes(self.read(addr)?))
     }
 
     pub fn read_double(&self, addr: u64) -> Result<u64, Trap> {
-        Ok(u64::from_le_bytes(*self.read(addr)?))
+        Ok(u64::from_le_bytes(self.read(addr)?))
     }
 
     pub fn write_byte(&mut self, addr: u64, data: u8) -> Result<(), Trap> {

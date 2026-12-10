@@ -150,10 +150,33 @@ impl<'a> Cpu<'a> {
         }
     }
 
+    /// Fetches the word at `PC` and decodes it, after refusing a `PC` that is not
+    /// in an executable region.
+    ///
+    /// Executability is a region-tag test: anything at or above the MMIO base
+    /// `0x0200_0000_0000_0000` — devices, the random source at `0xFF`, and every
+    /// unassigned tag — is `Trap::NoExecuteAddress`, decided before `Memory` is
+    /// asked. A bad jump therefore costs nothing: no word is read, no device is
+    /// called, no entropy is drawn, and the dump shows the jump target still in
+    /// `PC`. The gate also outranks alignment on a fetch, so `jtr` to
+    /// `0xFF00_0000_0000_0001` reports `NoExecuteAddress`, not `MisalignedAccess`;
+    /// loads and stores to that same address keep the alignment-first order.
+    ///
+    /// The bound is numeric because ROM and RAM are the two lowest region tags. A
+    /// region added below `0x02` would have to be admitted here, and one added
+    /// above would be rejected whatever its intent: the map lives in `memory.rs`,
+    /// this literal is the policy that reads it.
+    ///
+    /// Only reached on an instruction-cache miss, so no cache entry can ever name
+    /// a non-executable address — true because this is the only writer of one.
     #[inline]
     fn fetch_and_decode(&self) -> Result<Instruction, Trap> {
-        let word = self.memory.read_word(self.pc)?;
-        Instruction::decode(word).map_err(|_| Trap::IllegalInstruction)
+        if self.pc < 0x0200_0000_0000_0000 {
+            let word = self.memory.read_word(self.pc)?;
+            Instruction::decode(word)
+        } else {
+            Err(Trap::NoExecuteAddress)
+        }
     }
 
     /// ACC reinterpreted as signed. Only the instructions the ISA calls signed

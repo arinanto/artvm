@@ -39,12 +39,16 @@ byte that is not basic ASCII.
   going from instructions back to bytes is customasm's job.
 - `Memory` is a region-tagged 64-bit address space: 64 MiB read-only ROM at region `0x00`
   (the image is loaded at offset 0), RAM at `0x01` (256 MiB in `main`), MMIO at `0x02`
-  (one slot so far, the `StdoutDevice`). ROM rejects stores with `BusFault`; `step` fetches
-  the instruction through the same path as a load, so RAM is executable and the PC may point
-  into it. That path also checks alignment: an access must sit on a multiple of its own
-  width, and the check runs before the region is dispatched. MMIO adds one more gate ahead
-  of dispatch: an offset at or past the device's `size()` is `OutOfBoundAccess`, so a device
-  is only ever handed addresses it claims.
+  (one slot so far, the `StdoutDevice`), and a random source at `0xFF` (one 64-bit port at
+  offset 0: every read draws host entropy, a store traps `BusFault`). ROM rejects stores
+  with `BusFault`; only the two lowest tags execute — `Cpu::fetch_and_decode` refuses a `PC`
+  at or above `0x0200_0000_0000_0000` with `Trap::NoExecuteAddress` *before* it reads, so
+  nothing is fetched, no device is called and no entropy is drawn, and MMIO and `0xFF` are
+  data-only. Otherwise a fetch takes the same path as a load, and that path also checks
+  alignment: an access must sit on a multiple of its own width, and the check runs before
+  the region is dispatched — for a fetch, after the executability gate. MMIO adds one more
+  gate ahead of dispatch: an offset at or past the device's `size()` is `OutOfBoundAccess`,
+  so a device is only ever handed addresses it claims.
 - `main` takes a required `<ROM>` positional and an optional `-c/--max-cycles`, loads the
   image, unpauses, runs under that budget (1 Mi instructions by default), then prints
   `Cpu`. A completed run prints the dump and exits 0; a trap prints the dump, then the
@@ -85,7 +89,7 @@ every number here.
 ```
 src/instruction.rs   ISA spec (module docs), Instruction enum, decode
 src/cpu.rs           Machine state, NextStep, step, run, indexed_addr, budget, dump
-src/memory.rs        Region-tagged address space, ROM/RAM/MMIO, alignment and bounds checks
+src/memory.rs        Region-tagged address space, ROM/RAM/MMIO/random, alignment, bounds
 src/error.rs         Trap and VmError
 src/main.rs          CLI (clap derive), load image, run, print state
 asm/artisa.ruleset.asm customasm rules — the assembler's copy of the opcode table
@@ -154,7 +158,7 @@ Options:
 
 32-bit instructions, 8-bit opcode. 32 registers (`r0`–`r31`) plus a single accumulator
 `ACC`; all 33 are stored as `u64`. Memory is byte-addressable and little-endian; addresses
-are 64-bit and region-tagged (bits 63..56 select ROM, RAM or MMIO).
+are 64-bit and region-tagged (bits 63..56 select ROM, RAM, MMIO or the random port).
 
 | Block           | Opcodes                 | Format                                                        |
 | --------------- | ----------------------- | ------------------------------------------------------------- |
@@ -217,26 +221,37 @@ Semantics that are decided now, and easy to get wrong:
 - **`shr` is logical, `shrs` is arithmetic, `shl` is logical.** A shift count above 63 is
   `Trap::IllegalOperand`; counts are `u64`, so negative is unrepresentable.
 - **Jump targets are unvalidated.** `jtr`, `jlr` and `jlw` accept any address; a
-  misaligned or out-of-region target is caught by the next `step`, one instruction later,
-  with `LR` already written. Only `rtl` can fail as a branch.
+  misaligned target, or one outside ROM and RAM, is caught by the next `step`, one
+  instruction later, with `LR` already written — `MisalignedAccess` or
+  `NoExecuteAddress`. Only `rtl` can fail as a branch.
 - **Alignment is per access width, and checked before the region.** `Memory::read` and
   `Memory::write` reject `addr & (len - 1) != 0` for lengths of 1, 2, 4 and 8 with
   `Trap::MisalignedAccess`, ahead of any region dispatch — so a misaligned store to ROM
   reports `MisalignedAccess`, not `BusFault`, and RAM is never touched on a bad store. A
   byte access has mask 0 and so can never trap. Because fetch is a 4-byte read of `PC`, the
   same rule covers instruction fetch: a jump to a non-multiple of 4 is accepted by the jump
-  and then traps on the next `step`, before anything is decoded. `MisalignedAccess` is
-  therefore not confined to the memory instructions. Nothing enforces alignment at assembly
-  time — `#align` in the examples is the programmer's own discipline.
+  and then traps on the next `step`, before anything is decoded — unless the target is
+  outside ROM and RAM, in which case `NoExecuteAddress` is decided before the read.
+  `MisalignedAccess` is therefore not confined to the memory instructions. Nothing enforces
+  alignment at assembly time — `#align` in the examples is the programmer's own discipline.
 - **`lpc` reads the PC and nothing else does.** It yields the address of the `lpc`
   instruction itself — the same base the relative jumps and the assembler use, and the only
   way to learn an address without being handed a label. `slr` and `llr` are the other two
   machine-register accesses: they move `LR` to and from a general register, and `rlr`/`wlr`
   do the same through memory. Nothing else in the ISA can write `LR`.
-- **RAM is executable.** The instruction word is read through the same region-tagged path
-  as a load, so the PC may point into region `0x01`. ROM stores trap, which keeps a
-  program's own image immutable; RAM has no such protection, which is what makes
-  self-modifying code possible at all.
+- **Only ROM and RAM are executable, and the region tag decides.** The instruction word is
+  read through the same region-tagged path as a load, so the PC may point into region `0x01`
+  and self-modifying code works. Everything else is data-only: `Cpu::fetch_and_decode`
+  rejects a `PC` at or above `0x0200_0000_0000_0000` with `Trap::NoExecuteAddress` before
+  the word is read, so a `jtr` into MMIO or `0xFF` executes nothing, calls no device and
+  draws no entropy. The bound is a numeric one because ROM and RAM are the two lowest tags;
+  the tag is what makes RAM executable, not the contents. ROM stores trap, which keeps a
+  program's own image immutable.
+- **Region `0xFF` is a source, not storage.** Offset 0 is the only address it answers, at
+  any width, and every read draws fresh bytes from the host's OS entropy source. Reads do
+  not address: two reads of the same address never agree, and a `rmb` there is unrelated to
+  the `rmd` before it. A value worth keeping goes into a register or RAM. There is no seed,
+  so no program that reads `0xFF` is reproducible.
 - **A step either advances or branches, never both.** `NextStep::Continue` adds 4 to `PC`,
   `NextStep::Jump(addr)` assigns it, and nothing else writes `PC` — no `-4` compensation
   anywhere. A branch is not a state-free step, though: `jlw`/`jlr` write `LR` before
@@ -267,11 +282,12 @@ Semantics that are decided now, and easy to get wrong:
   mask stops meaning anything. Either constrain the width or check data placement in the
   assembler.
 - [ ] Validate jump targets at transfer time rather than on the next `step`. `jtr`, `jlr`
-  and `jlw` all accept any address; a misaligned or out-of-region one is reported by the
+  and `jlw` all accept any address; a misaligned or non-executable one is reported by the
   fetch that follows, one instruction later, with `LR` already written. `jump_relative_if`
   already returns a `Result` and already holds the final byte address, so both the
-  alignment check (`MisalignedAccess`) and a region check fit there. Pick one behaviour and
-  state why, because it also decides what the state dump shows at the fault.
+  alignment check (`MisalignedAccess`) and the executability check (`NoExecuteAddress`) fit
+  there. Pick one behaviour and state why, because it also decides what the state dump
+  shows at the fault.
 - [ ] Tests. `cargo test` runs zero, partly because the crate is binary-only — integration
   tests need `src/lib.rs` plus a thin `main.rs`. Without an `encode` the cheap check is
   no longer a round trip: it is a table of `word -> Instruction` cases over all 48

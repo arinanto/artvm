@@ -64,13 +64,16 @@
 //! It holds the address of the instruction being executed, which is why a
 //! relative jump and `lpc` can both count from it with no bias.
 //!
-//! Executable memory is not a special case: the instruction word is read through
-//! the same region-tagged path as any load, so PC may point into RAM. That path
-//! also applies the same alignment rule -- a 4-byte access on a multiple of 4 --
-//! so a fetch at an address that is not word-aligned traps `MisalignedAccess`
-//! before anything is decoded. ROM (region 0x00) rejects stores, so a program's
-//! own image is immutable; RAM does not, which is the only reason self-modifying
-//! code is possible.
+//! Executable memory is almost not a special case: the instruction word is read
+//! through the same region-tagged path as any load, so PC may point into RAM, and
+//! that path applies the same alignment rule -- a 4-byte access on a multiple of 4
+//! -- so a fetch at an address that is not word-aligned traps `MisalignedAccess`
+//! before anything is decoded. What fetch does add is a region gate: a PC at or
+//! above `0x0200_0000_0000_0000` -- MMIO, the random source at 0xFF, or an
+//! unassigned tag -- traps `NoExecuteAddress` before the read, so only ROM and RAM
+//! execute and those regions cannot be run into whatever their bytes decode to.
+//! ROM (region 0x00) rejects stores, so a program's own image is immutable; RAM
+//! does not, which is the only reason self-modifying code is possible.
 //!
 //! lpc is the only instruction that reads PC: it yields the address of the lpc
 //! itself, which is what makes position-independent code possible and what a

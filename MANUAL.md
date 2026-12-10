@@ -366,7 +366,10 @@ by 4, so you write a label or a byte address and the encoding counts words.
 | `0x25` | `jlw target` | always, and `LR = PC + 4` before jumping   |
 
 A taken jump is not a fault: it arrives as an ordinary step that loads `PC` with the target.
-An untaken jump falls through to `PC + 4`.
+An untaken jump falls through to `PC + 4`. The jump itself never validates its target: a bad
+one is reported by the fetch that follows, as `NoExecuteAddress` (target at or above
+`0x0200_0000_0000_0000`), `MisalignedAccess` (target not a multiple of 4), or
+`IllegalInstruction` (a word that does not decode).
 
 ### 6.3 Memory operations
 
@@ -502,12 +505,13 @@ image fails instead of executing as something else.
 Addresses are 64-bit and region-tagged: bits 63..56 select the region, the low 56 bits are
 the offset inside it.
 
-| Tag  | Region | Size                       | Behaviour                                             |
-| ---- | ------ | -------------------------- | ----------------------------------------------------- |
-| 0x00 | ROM    | 64 MiB                     | image at offset 0; **stores trap `BusFault`**          |
-| 0x01 | RAM    | 256 MiB                    | read/write and **executable**                          |
-| 0x02 | MMIO   | device slots               | slot in bits 55..48, device offset in the low 48 bits  |
-| else | —      | —                          | `BusFault`                                             |
+| Tag  | Region | Size                       | Behaviour                                               | Executable |
+| ---- | ------ | -------------------------- | ------------------------------------------------------- | ---------- |
+| 0x00 | ROM    | 64 MiB                     | image at offset 0; **stores trap `BusFault`**           | yes        |
+| 0x01 | RAM    | 256 MiB                    | read/write                                              | yes        |
+| 0x02 | MMIO   | device slots               | slot in bits 55..48, device offset in the low 48 bits   | no         |
+| 0xFF | RNG    | one 64-bit port            | offset 0 only; reads are random; **stores trap**        | no         |
+| else | —      | —                          | `BusFault` on any load or store                         | no         |
 
 Handy constants:
 
@@ -517,15 +521,23 @@ RAM  base   0x0100_0000_0000_0000
 RAM  last   0x0100_0000_0FFF_FFFF     (256 MiB)
 r31 initial 0x0100_0000_1000_0000     one past RAM: the empty-stack mark
 MMIO base   0x0200_0000_0000_0000     slot 0, offset 0 = stdout character register
+RNG  port   0xFF00_0000_0000_0000     offset 0 only: reads are entropy, stores trap
 ```
 
+- **Only ROM and RAM execute.** Executability is the region tag, not the contents: `PC` at
+  or above `0x0200_0000_0000_0000` traps `NoExecuteAddress` **before** the word is read, so
+  nothing is fetched, no device is called and no entropy is drawn. MMIO and `0xFF` are
+  therefore data-only, and a `jtr` into them cannot run whatever the bytes would decode to.
+  This gate is the one check that runs ahead of the alignment rule of §7.2: a `PC` that is
+  both out of region and misaligned reports `NoExecuteAddress`.
 - **A label is a ROM offset**, i.e. an address with tag 0, so `ldi #msg` produces a value the
   memory ops accept directly. That only works while the address fits 24 signed bits, so a
   label must sit below 8 MiB — room no image in this tree comes close to using.
 - **RAM addresses are not loadable by `ldi`** — the tag byte is above the immediate window.
   Build them: `ldi #2; shl (56)` for MMIO, or read a `#d64` constant out of ROM (§9.3).
 - **ROM is immutable, RAM is not.** Store to ROM traps `BusFault`; staging instructions into
-  RAM and `jtr`-ing to them is how self-modifying code works.
+  RAM and `jtr`-ing to them is how self-modifying code works. Region `0xFF` refuses stores
+  the same way, but nothing executes from it (§7.3).
 
 ### 7.1 Devices are addressed by slot
 
@@ -554,7 +566,47 @@ Every load, store **and instruction fetch** requires `addr & (width − 1) == 0`
 The check runs **before** the region is dispatched, so a misaligned store to ROM is
 `MisalignedAccess`, not `BusFault`. Because fetch is a 4-byte read, a jump to an address that
 is not a multiple of 4 is accepted by the jump and traps on the *next* step, with the jump
-already taken. Nothing checks alignment at assembly time; `#align` is discipline (§9.4).
+already taken. For a fetch this is the second check, not the first: executability (§7) is
+decided ahead of it, so a misaligned `PC` above `0x0200_0000_0000_0000` reports
+`NoExecuteAddress` instead. Nothing checks alignment at assembly time; `#align` is
+discipline (§9.4).
+
+### 7.3 The random source
+
+Region `0xFF` is the one region that is not memory. It answers a single address,
+offset 0 — `0xFF00_0000_0000_0000` — and every read there returns fresh bytes from the
+host's OS entropy source (`getrandom`). The ISA's four read widths all work, and the width
+decides how many bytes come back:
+
+| Access at offset 0          | Result                                               |
+| --------------------------- | ---------------------------------------------------- |
+| `rmb`                       | 1 fresh byte, zero-extended into `ACC`               |
+| `rmh`, `rmhs`               | 2 fresh bytes                                        |
+| `rmw`, `rmws`               | 4 fresh bytes                                        |
+| `rmd`                       | 8 fresh bytes                                        |
+| any store, any width        | `BusFault`                                           |
+| any load at offset ≠ 0      | `OutOfBoundAccess` (a misaligned load traps first)   |
+| a fetch (`jtr`/`jlw` there) | `NoExecuteAddress` — decided before anything is read |
+
+Reads **draw**, they do not address. Two reads of offset 0 never agree, and the low byte of a
+`rmd` shares nothing with an `rmb` taken at the same address — each access is its own draw
+from the OS. A random value worth keeping has to be moved into a register or RAM. There is
+no seeding and no repeatable sequence, so a program that reads `0xFF` cannot be reproduced
+run to run.
+
+Building the address is the usual two steps, since the tag byte is above `ldi`'s window
+(§9.3):
+
+```asm
+    ldi #56                     ; shift count
+    sta r1
+    ldi #-1                     ; 0xFFFF_FFFF_FFFF_FFFF
+    shl r1                      ; ACC = 0xFF00_0000_0000_0000
+```
+
+When the host call fails — a sandbox that filters `getrandom`, a kernel before the pool is
+initialised — the read traps `IOFault` instead of returning bytes. Nothing recovers, as
+with every other trap.
 
 ---
 
@@ -821,10 +873,11 @@ the last instruction left behind — including a pointer a faulting memory op al
 | `IllegalOperand`              | a shift count above 63 (also a malformed register index, unreachable through the assembler) |
 | `JumpRelativeToBeyondAddress` | a relative jump whose target overflows 64-bit address space — needs a `PC` near the top, so only after an unchecked `jtr` |
 | `JumpLinkEmpty`               | `rtl` with `LR == 0`: no link was armed, or it was already spent  |
-| `OutOfBoundAccess`            | past the end of ROM or RAM, an unattached device slot, or at/past a device's `size()` |
-| `BusFault`                    | an unassigned region tag, a store into ROM, or a device refusal   |
+| `OutOfBoundAccess`            | past the end of ROM or RAM, an unattached device slot, at/past a device's `size()`, or a `0xFF` offset other than 0 |
+| `BusFault`                    | an unassigned region tag, a store into ROM or `0xFF`, or a device refusal |
 | `MisalignedAccess`            | a load, store or instruction fetch off its width boundary         |
-| `IOFault`                     | the host could not map or resize the file behind a `FileMapDevice` |
+| `NoExecuteAddress`            | a fetch whose `PC` is at or above `0x0200_0000_0000_0000` — MMIO, `0xFF`, or an unassigned tag; decided before the word is read |
+| `IOFault`                     | the host could not map or resize the file behind a `FileMapDevice`, or refused entropy to region `0xFF` |
 | `MaxAllowedCycleExceeded`     | the `-c` budget ran out                                          |
 
 Nothing recovers: the first trap ends the run. There is no handler, no trap-and-continue,
@@ -848,6 +901,8 @@ and no way to inspect state mid-run except by halting earlier.
 | `OutOfBoundAccess` on a pop                                  | popping an empty stack: `r31` still holds the one-past-RAM mark       |
 | `JumpLinkEmpty`                                              | `rtl` with no `jlw`/`jlr`, a second return, or a clobbered `LR`      |
 | `MaxAllowedCycleExceeded`                                    | infinite loop, `jmp` with offset 0, or a budget too small            |
+| `NoExecuteAddress` after a jump                              | the target is at or above `0x0200_…`: MMIO, `0xFF`, a mistyped region tag, or an uninitialised register in a `jtr` — `PC` in the dump is the target |
+| `IOFault`                                                    | the host refused entropy (sandbox/seccomp) or a file mapping          |
 | program prints nothing and halts                             | wrote to a wrong address (e.g. `2` instead of `0x0200_…`), or the cursor is wrong |
 
 ### 10.4 Counting instructions
@@ -921,7 +976,9 @@ Things that are not there, so you do not go looking:
 - **A trap carries no `PC` or offending word.** The dump is the only location clue.
 - **One link register**, no stack instruction, no depth checking.
 - **RAM (256 MiB) and ROM (64 MiB) are fixed in `main`.** No flag changes them.
-- **Device set is fixed:** stdout plus file mappers. No timer, no RNG, no network.
+- **Device set is fixed:** stdout plus file mappers. No timer, no network. The random
+  port in region `0xFF` is not a device — it needs no slot and holds no state.
+- **No seed for the random port**, so a program that reads it cannot be reproduced.
 - **A zero word is illegal on purpose**, so cleared memory is never executable.
 
 ---

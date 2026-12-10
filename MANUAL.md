@@ -5,7 +5,7 @@ toolchain you drive, the machine you program, the memory map, the two MMIO devic
 assembler's rules, and how to read a failure. It does not explain how the VM is built: that
 is `README.md` (project internals) and `asm/README.md` (instruction encoding).
 
-Verified against `artvm 0.3.0` on 10-12-2026. Where this manual and the sources disagree,
+Verified against `artvm 0.5.0` on 10-12-2026. Where this manual and the sources disagree,
 the sources win:
 
 | File                     | Settles                                                        |
@@ -39,7 +39,7 @@ on. (That filename is therefore reserved — see §9.1.)
 ```sh
 cargo build --release          # target/release/artvm
 ./target/release/artvm --version
-artvm 0.3.0
+artvm 0.5.0
 ```
 
 `.cargo/config.toml` carries static musl linker settings for `x86_64`/`aarch64`, so a
@@ -337,11 +337,13 @@ Operand syntax:
 | `rN`                 | register, `r0`–`r31`; `r32` is an assembly error              |
 | `rN` / `[rN]`        | memory operand, post-index, byte count 0                     |
 | `[rN], #imm`         | post-index: access at `rN`, then `rN += imm`                 |
+| `[rN, #imm]`         | offset: access at `rN + imm`, `rN` untouched                 |
 | `[rN, #imm]!`        | pre-index: `rN += imm`, then access at `rN`                  |
 
-The `!` is the writeback marker, borrowed from ARM64. Offset addressing (access at
-`rN + imm`, register untouched) exists in the encoding and in the VM but has **no
-assembler spelling** — `[rN, #imm]` without the `!` is a match error.
+The `!` is the writeback marker, borrowed from ARM64, and it is the only thing that
+distinguishes pre-index from offset: with it the adjustment is committed to `rN`, without
+it `rN` is read and never written. `[rN], #imm` and `[rN, #imm]!` move the register before
+the access is attempted; offset never moves it at all.
 
 ### 6.1 Immediate and accumulator ops
 
@@ -896,8 +898,6 @@ that case never has to distinguish an instruction from a macro.
   `[r5], #0x10000` assembles and means −65,536.
 - **Provide pseudo-instructions, a stack, register allocation, or a 64-bit load.** What you
   write is what the machine gets.
-- **Spell offset addressing.** `[rN, #imm]` without `!` is a match error, even though the
-  encoding and the VM support it.
 
 ---
 
@@ -952,7 +952,7 @@ and no way to inspect state mid-run except by halting earlier.
 | ----------------------------------------------------------- | ------------------------------------------------------------------- |
 | `no match found for instruction` for every line              | missing `#include "artisa.ruleset.asm"`                             |
 | `argument is out of range for type i24`                      | literal wider than 24 signed bits; build it at run time              |
-| `[rN, #imm]` refuses to assemble                             | offset mode has no spelling; add `!` or use post-index               |
+| `[rN, #imm]` leaves `rN` unmoved                            | that is offset by design; add `!` for pre-index                     |
 | `BadMagic` / `truncated` on `run`                            | running a raw `.bin`; pack it with `artvm asm`                       |
 | `IllegalInstruction` with `PC: 0x0`                          | the entry word is zero — empty/wrong image, or code not at offset 0  |
 | `MisalignedAccess` right after a jump                        | jump target not a multiple of 4; the assembler truncated it          |
@@ -1017,9 +1017,12 @@ printf 'Hello, ASCII!\n' > hello.txt
 artvm run fileprint.artim -f hello.txt:rw
 ```
 
-`cargo test` re-assembles every example and compares it byte for byte with the `.bin` beside
-it. Those `.bin` files are gitignored build artifacts, not tracked sources, so generate them
-first — and a stale copy, left over from an older ruleset, fails the test.
+`cargo test` re-assembles every example and compares it byte for byte with the `.artim`
+beside it — the packed container `artvm asm` writes, not a raw image. The test unpacks the
+artifact first, so a wrong magic, version, length or digest fails with its own message
+before any bytes are compared. Those `.artim` files are gitignored build artifacts, not
+tracked sources, so generate them first with `artvm asm <source>` — and a stale copy, left
+over from an older ruleset, fails the test.
 
 The float block (`0x5E`–`0x68`), offset addressing, self-modifying code and the random
 source are all exercised by `validation.asm`. Faults are not: each one needs its own image,
@@ -1038,7 +1041,6 @@ Things that are not there, so you do not go looking:
   arithmetic beyond the two-word products of `mul`/`muls`. A float constant is a `#d64`
   in ROM read with `rmd`.
 - **No 64-bit immediate and no pseudo-instructions.** Build wide constants by hand.
-- **No offset-addressing spelling**, despite the encoding and the VM supporting it.
 - **No assembly-time alignment or jump-target checks.**
 - **No disassembler, no debugger, no breakpoints.** `-c` and the final dump are the surface.
 - **No cycle count reported.** `run` returns nothing about budget consumption; bisect `-c`.

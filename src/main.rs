@@ -311,11 +311,15 @@ mod tests {
     use std::path::Path;
 
     /// Every committed example must still assemble, and must still match the
-    /// `.bin` next to it byte for byte. This is the test that catches the two
-    /// regressions that would otherwise be silent: the embedded ruleset drifting
-    /// from `src/instruction.rs`, and a `customasm` version changing encodings.
+    /// `.artim` next to it. This is the test that catches the two regressions that
+    /// would otherwise be silent: the embedded ruleset drifting from
+    /// `src/instruction.rs`, and a `customasm` version changing encodings. The
+    /// artifact is `artvm asm`'s own output, so the test also proves the packed
+    /// container a user actually runs is the one the source describes: it is
+    /// unpacked first, which validates the magic, version, length and digest
+    /// before the ROM inside is compared byte for byte.
     #[test]
-    fn committed_examples_assemble_to_their_bin() {
+    fn committed_examples_assemble_to_their_artim() {
         let examples = Path::new(env!("CARGO_MANIFEST_DIR")).join("asm/examples");
         let mut checked = 0;
 
@@ -325,8 +329,13 @@ mod tests {
                 continue;
             }
 
-            let expected = std::fs::read(path.with_extension("bin")).unwrap_or_else(|err| {
-                panic!("no .bin next to {}: {err}", path.display());
+            let artifact = path.with_extension("artim");
+            let bytes = std::fs::read(&artifact).unwrap_or_else(|err| {
+                panic!("no .artim next to {}: {err}", path.display());
+            });
+
+            let expected = image::unpack(&bytes).unwrap_or_else(|err| {
+                panic!("{} is not a valid .artim: {err}", artifact.display())
             });
 
             let assembled = assemble::assemble(&path)
@@ -337,7 +346,7 @@ mod tests {
                 expected,
                 "{} assembles to different bytes than {}",
                 path.display(),
-                path.with_extension("bin").display()
+                artifact.display()
             );
 
             checked += 1;

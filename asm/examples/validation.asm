@@ -62,9 +62,9 @@
 ;   9  floats: fcld/fclsd/fcdl/fcdls including unsigned input, truncation and
 ;      saturation; fadd/fsub/fmul/fdiv; feq/flt/fle both ways; a NaN staying
 ;      false to itself and canonical through arithmetic; fdiv by zero
-;  10  offset addressing, the third pre/writeback code that has no assembler
-;      spelling: the word is emitted as data, read and written at Rs1 + imm, and
-;      Rs1 has to come through untouched
+;  10  offset addressing, the third pre/writeback code: written as
+;      `[r20, #8]` with no `!`, read and written at Rs1 + imm, and Rs1 has to
+;      come through untouched
 ;  11  self-modifying code and the instruction cache: two words written into RAM,
 ;      called through jlr, then rewritten and called again -- the second call must
 ;      see the new word, not the cached one
@@ -800,10 +800,9 @@ test_floats:
     ; -------------------------------------------------------------------------
     ; 10. Offset addressing: pre=1, writeback=0 (Test 10)
     ; -------------------------------------------------------------------------
-    ; This is the third code of the two flag bits, and the assembler has no
-    ; spelling for it, so the words are emitted as data. Fields are
-    ; {opcode, Rs1=20, pre=1, wb=0, imm=8}; the address is r20 + 8 and r20 must
-    ; come through untouched, unlike both indexed forms.
+    ; This is the third code of the two flag bits: `[rN, #imm]` with no `!`, so
+    ; pre=1 and writeback=0. The address is r20 + 8 and r20 must come through
+    ; untouched, unlike both indexed forms.
 test_offset:
     ldi #10
     sta r30
@@ -820,13 +819,13 @@ test_offset:
     sta r21         ; r21 remembers the base, to prove r20 does not move
 
     ldi #777
-    #d32 $le(0x3AA40008)    ; wmd [r20, #8] in offset mode
+    wmd [r20, #8]   ; offset: mem[r20 + 8] = 777, r20 unchanged
 
     lda r20
     sub r21         ; 0 only if the offset form left r20 alone
     jnz fail
 
-    #d32 $le(0x36A40008)    ; rmd [r20, #8] in offset mode
+    rmd [r20, #8]   ; offset: ACC = mem[r20 + 8], r20 unchanged
     sta r10
     ldi #777
     sta r29

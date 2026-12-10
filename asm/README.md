@@ -160,10 +160,10 @@ have a spelling are:
   forces writeback on whenever `pre` is 0, so bit 17 is not consulted here.
 - **pre** (`pre` 1, `writeback` 1, written with a trailing `!`): `Rs1 += imm`, *then*
   access at `Rs1`.
-- **offset** (`pre` 1, `writeback` 0): access at `Rs1 + imm` and leave `Rs1` alone. This
-  one is decoded, `indexed_addr` implements it and `Instruction::wmd((r, true, false, imm))`
-  says it, but no spelling below reaches it — the assembler cannot yet ask for offset
-  addressing, so no source in the tree produces this mode.
+- **offset** (`pre` 1, `writeback` 0, written with a comma inside the brackets and no
+  `!`): access at `Rs1 + imm` and leave `Rs1` alone. The `!` is the whole difference from
+  pre: it is the bit that says the adjustment is written back, so `Instruction::wmd((r,
+  true, false, imm))` is `[rN, #imm]` and `(r, true, true, imm)` is `[rN, #imm]!`.
 
 The fourth bit pattern, `pre` 0 with writeback 0, cannot behave differently from post,
 because the bit is forced on there; it is dead rather than missing.
@@ -187,7 +187,7 @@ Multi-byte accesses must be aligned to their own width or they trap `MisalignedA
 
 The immediate is a *byte* count, not an index and not a scale: `rmd [r5], #1` walks by one
 byte even though a double is eight wide, and the stride that matches the width is the
-program's to state. Four spellings, and three of them are one word:
+program's to state. Five spellings, and three of them are one word:
 
 | Source | Flag | Meaning |
 | ------ | ---- | ------- |
@@ -195,6 +195,7 @@ program's to state. Four spellings, and three of them are one word:
 | `rmd [r21]` | post | access at r21, move nothing |
 | `rmd [r21], #8` | post | access at r21, then `r21 += 8` |
 | `rmd [r21, #-8]!` | pre | `r21 -= 8`, then access at r21 |
+| `rmd [r21, #8]` | offset | access at r21 + 8, leave r21 alone |
 
 The brackets and the `!` are the assembler's spelling, borrowed from ARM64's
 `[sp, #-16]!` / `[sp], #16`; `!` sets both flag bits, and the post forms leave bit 17 at
@@ -385,8 +386,9 @@ instruction but not its slot.
   `jtr`, `jlr` and `jlw` accept any target, and a bad one is caught by the next fetch,
   one instruction later. `jlr`/`jlw` also overwrite `LR` without looking at it, so a
   clobbered link is not a fault — it is a wrong jump on the next return.
-- **The register is written before the access is attempted**, in both spellings above, and
-  wrapping. A faulting load or store therefore leaves the pointer already moved, which is
+- **The register is written before the access is attempted**, in the post and pre
+  spellings above, and wrapping. A faulting load or store therefore leaves the pointer
+  already moved, which is
   what the state dump after the trap shows. With `pre` that move is the only thing that
   happened; with `post` it is the access that failed and the pointer moved anyway. The
   third code, offset, never writes `Rs1` at all, so nothing has moved when it faults.
@@ -600,7 +602,7 @@ table:
 | ---- | ------ |
 | `#bankdef rom { #bits 8; #outp 0 }` | 8-bit output units from address 0: labels are byte offsets |
 | ``#subruledef reg { r{n: u5} => n`5 }`` | `r0`–`r31` in the 5-bit field; `r32` is an assembly error |
-| ``#subruledef memop`` | the four memory spellings: `rN`, `[rN]`, `[rN], #imm`, `[rN, #imm]!` |
+| ``#subruledef memop`` | the five memory spellings: `rN`, `[rN]`, `[rN], #imm`, `[rN, #imm]`, `[rN, #imm]!` |
 | ``ldi #{imm: i24} => $le(0x01`8 @ imm`24)`` | opcode then immediate, little-endian |
 | ``jmp {target: u32} => offset = (target - $) / 4`` | word offset from `$`, via a `$assert`ed range |
 

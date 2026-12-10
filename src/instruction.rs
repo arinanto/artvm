@@ -55,8 +55,8 @@
 //! move it, then access where it now points) both commit the move -- ARM64's
 //! post-index and pre-index. The third code, pre=1 with writeback=0, is offset:
 //! the address is Rs1 + imm and Rs1 is left alone, ARM64's plain offset form.
-//! Only post and pre have an assembler spelling so far, so offset is decoded and
-//! executed but cannot be written yet. A pre-decrement store is a push, a
+//! All three have an assembler spelling: `[rN, #imm]` is offset, `[rN, #imm]!`
+//! is pre and `[rN], #imm` is post. A pre-decrement store is a push, a
 //! post-increment load is a walk, and because the immediate is a byte count on
 //! the register rather than a scaled displacement, no field ever needed scaling.
 //!

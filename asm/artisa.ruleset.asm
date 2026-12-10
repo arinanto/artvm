@@ -59,13 +59,14 @@
 ; on decode. Four fields is the whole field: 5 + 1 + 1 + 17 = 24, and the second
 ; flag is what cost the immediate its top bit.
 ;
-; Four spellings, in the ARM64 shape, because the register moves and the reader
+; Five spellings, in the ARM64 shape, because the register moves and the reader
 ; should be able to see where:
 ;
 ;     rmd r21              post, imm 0   (the alias: same word as the next line)
 ;     rmd [r21]            post, imm 0
 ;     rmd [r21], #8        post: access at r21, then r21 += 8
 ;     rmd [r21, #-8]!      pre:  r21 -= 8, then access at r21
+;     rmd [r21, #8]        offset: access at r21 + 8, r21 unchanged
 ;
 ; The `!` is the writeback marker, spelled and placed the way `[sp, #-16]!` and
 ; `[sp], #16` are in ARM64. It is encoded: it sets bits 18 and 17 together, so
@@ -76,13 +77,15 @@
 ; rather than two independent switches, and it is why no post word ever lost its
 ; writeback on the way here.
 ;
-; Two of the four `(pre, writeback)` codes therefore have a spelling and two do
-; not. `pre=0, writeback=1` could not behave differently from post -- the decoder
-; never consults the bit there -- so it is dead, not missing. `pre=1,
+; Three of the four `(pre, writeback)` codes therefore have a spelling and one
+; does not. `pre=0, writeback=1` could not behave differently from post -- the
+; decoder never consults the bit there -- so it is dead, not missing. `pre=1,
 ; writeback=0` is offset addressing: the address is Rs1 + imm and Rs1 is left
-; alone, a displacement form rather than a writeback one. The decoder produces
-; it, `Instruction::wmd((r, true, false, imm))` says it, and no rule here can
-; ask for it yet, so no source in the tree reaches that mode.
+; alone, a displacement form rather than a writeback one. It is spelled with the
+; comma inside the brackets and no `!`, so the one character difference from
+; `[r21, #8]!` is exactly the writeback bit: `!` means "and keep the adjustment".
+; Bit 18 is set and bit 17 is clear, which is `Instruction::wmd((r, true, false,
+; imm))` and is what the decoder splits back apart.
 ;
 ; The bare `rmd r21` alias is there for two reasons. One, with no pointer motion
 ; in the source it is the terse form. Two, every memory op written before either
@@ -99,7 +102,7 @@
 ; still leaves the register moved, because post forces writeback and a 17-bit
 ; sign extension recovers -8 -- but the word is not the same word it was.
 ;
-; Four entries because customasm matches patterns and has no optional operands.
+; Five entries because customasm matches patterns and has no optional operands.
 ; Only the opcodes that decode this field through decode_ri() take `memop`;
 ; jtr/jlr/llr/slr take a bare `reg`, so a stray immediate there is a match error
 ; instead of a field the VM would silently ignore.
@@ -118,6 +121,10 @@
     [{rs1: reg}], #{imm: i17} => {
         ; assert removed for test
         (rs1 << 19) | (imm & 0x1FFFF)
+    }
+    [{rs1: reg}, #{imm: i17}] => {
+        ; assert removed for test
+        (rs1 << 19) | 0x40000 | (imm & 0x1FFFF)
     }
     [{rs1: reg}, #{imm: i17}]! => {
         ; assert removed for test

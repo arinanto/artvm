@@ -199,8 +199,9 @@ Semantics that are decided now, and easy to get wrong:
   assembler's marker for the move-before-access form, borrowed from ARM64, and it sets both
   mode bits. Two bits are encoded — `pre` at 18 and writeback at 17 — because the decoder
   keeps a third code for offset addressing, where the address is `Rs1 + imm` and `Rs1` is
-  left alone. No spelling in the assembler produces it yet, so no source here can ask for
-  it. In post and pre the adjustment happens before the access is attempted, so a faulting
+  left alone. It is spelled `[rN, #imm]` — the same brackets and comma as pre-index, with
+  the `!` omitted, so the marker alone decides whether the adjustment is written back. In
+  post and pre the adjustment happens before the access is attempted, so a faulting
   access leaves the pointer already moved; offset never writes the register at all.
 - **`LR` is the only link, and only `rtl` checks it.** `jlw` and `jlr` write `PC + 4` into
   `LR` before branching; `rtl` jumps there and clears it, trapping `JumpLinkEmpty` when

@@ -25,7 +25,7 @@ use crate::memory::{Memory, MmioDevice};
 /// instructions covers the heaviest example, so the default sits far above that
 /// on purpose: a run is supposed to end at `hlt`, not on the budget, and `-c` is
 /// the knob for cutting one short.
-const DEFAULT_MAX_CYCLES: u32 = 1_048_576;
+const DEFAULT_MAX_CYCLES: u64 = 1_073_741_824;
 
 #[derive(Debug, Parser)]
 #[command(version, about)]
@@ -60,7 +60,7 @@ struct RunArgs {
         value_name = "N",
         default_value_t = DEFAULT_MAX_CYCLES
     )]
-    max_cycles: u32,
+    max_cycles: u64,
 
     /// Attach a host file as an MMIO slot, in the order given.
     ///
@@ -135,7 +135,7 @@ struct AsmArgs {
         value_name = "N",
         default_value_t = DEFAULT_MAX_CYCLES
     )]
-    max_cycles: u32,
+    max_cycles: u64,
 }
 
 fn main() -> ExitCode {
@@ -237,7 +237,7 @@ fn assemble_cmd(args: AsmArgs) -> ExitCode {
 /// 0 is the stdout device and the `-f` arguments fill the rest in command-line
 /// order. A program addresses a device by slot number, so reordering `-f`
 /// changes what the program sees; that is a property of the CLI, not of the VM.
-fn execute(rom: &[u8], max_cycles: u32, files: &[FileArg]) -> ExitCode {
+fn execute(rom: &[u8], max_cycles: u64, files: &[FileArg]) -> ExitCode {
     let mut devices: Vec<Box<dyn MmioDevice>> = Vec::with_capacity(1 + files.len());
     devices.push(Box::new(StdoutDevice::new()));
 

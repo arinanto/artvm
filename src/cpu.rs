@@ -601,8 +601,8 @@ impl<'a> Cpu<'a> {
     /// attempt after that fails. On success this returns `Ok(())` without
     /// reporting consumption: neither the cycles used nor `it` remaining leaves
     /// the struct.
-    pub fn run(&mut self, max_cycle: u32) -> Result<(), VmError> {
-        self.it = max_cycle as u64;
+    pub fn run(&mut self, max_cycle: u64) -> Result<(), VmError> {
+        self.it = max_cycle;
 
         loop {
             if self.halted {

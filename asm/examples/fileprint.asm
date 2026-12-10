@@ -44,11 +44,11 @@
 ; read/write and does not truncate it, so its current contents are what gets
 ; printed; a bare path would attach it read-only instead.
 ;
-;     printf 'Hello, ASCII!\n' > test_file.env
+;     printf 'Hello, ASCII!\n' > hello.txt
 ;     artvm asm asm/examples/fileprint.asm -o asm/examples/fileprint.artim
-;     artvm run asm/examples/fileprint.artim -f test_file.env:rw
+;     artvm run asm/examples/fileprint.artim -f hello.txt:rw
 ;
-;     printf 'abc\xffdef' > test_file.env     ; stops after "abc", ACC = 1, r0 = 0xFF
+;     printf 'abc\xffdef' > hello.txt     ; stops after "abc", ACC = 1, r0 = 0xFF
 
 #include "../artisa.ruleset.asm"
 

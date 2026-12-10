@@ -8,6 +8,10 @@ assembler's opcode table in `asm/artisa.ruleset.asm`, and the ISA developer guid
 semantics, memory model, control flow, assembler usage — in `asm/README.md`. Working and
 teaching conventions live in `AGENTS.md`.
 
+If you are writing ArtISA programs and running them on the `artvm` binary, start with
+[`MANUAL.md`](MANUAL.md) — command line, ISA reference, memory map, devices, assembler and
+debugging from the user's side.
+
 ## Status
 
 **It runs real programs end to end, memory included.** Four examples assemble and run

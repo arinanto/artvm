@@ -88,14 +88,14 @@ pub type Imm24 = i32;
 
 // Technically the same as Imm24.
 // The label here just because it's not confusing.
-pub type Imm18 = i32;
+pub type Imm17 = i32;
 
 // The memory operand: register, then which side of the access the register is
 // adjusted on, then the byte count it is adjusted by. `false` is post (access at
 // the register, then move it), `true` is pre (move the register, then access at
 // it). Three pieces in one 24-bit field, which is why this is still a tuple of
 // three rather than a struct with a name nobody would type twice.
-pub type RegIdImm18 = (RegId, bool, Imm18);
+pub type RegIdImm17 = (RegId, bool, bool, Imm17);
 
 pub type RegIdRegId = (RegId, RegId);
 
@@ -131,17 +131,17 @@ pub enum Instruction {
     // store is therefore a one-instruction push, and a post-increment load is a
     // one-instruction walk. Flag 0 with an immediate of 0 is the plain case, and
     // it is the same word a bare memory op has always encoded to.
-    rmb(RegIdImm18),  // [0x30] Read memory byte (8-bit) to ACC
-    rmbs(RegIdImm18), // [0x31] Read memory byte (8-bit) to ACC sign extended
-    rmh(RegIdImm18),  // [0x32] Read memory half (16-bit) to ACC
-    rmhs(RegIdImm18), // [0x33] Read memory half (16-bit) to ACC sign extended
-    rmw(RegIdImm18),  // [0x34] Read memory word (32-bit) to ACC
-    rmws(RegIdImm18), // [0x35] Read memory word (32-bit) to ACC sign extended
-    rmd(RegIdImm18),  // [0x36] Read memory double (64-bit) to ACC
-    wmb(RegIdImm18),  // [0x37] Store from ACC to memory byte (8-bit)
-    wmh(RegIdImm18),  // [0x38] Store from ACC to memory half (16-bit)
-    wmw(RegIdImm18),  // [0x39] Store from ACC to memory word (32-bit)
-    wmd(RegIdImm18),  // [0x3A] Store from ACC to memory double (64-bit)
+    rmb(RegIdImm17),  // [0x30] Read memory byte (8-bit) to ACC
+    rmbs(RegIdImm17), // [0x31] Read memory byte (8-bit) to ACC sign extended
+    rmh(RegIdImm17),  // [0x32] Read memory half (16-bit) to ACC
+    rmhs(RegIdImm17), // [0x33] Read memory half (16-bit) to ACC sign extended
+    rmw(RegIdImm17),  // [0x34] Read memory word (32-bit) to ACC
+    rmws(RegIdImm17), // [0x35] Read memory word (32-bit) to ACC sign extended
+    rmd(RegIdImm17),  // [0x36] Read memory double (64-bit) to ACC
+    wmb(RegIdImm17),  // [0x37] Store from ACC to memory byte (8-bit)
+    wmh(RegIdImm17),  // [0x38] Store from ACC to memory half (16-bit)
+    wmw(RegIdImm17),  // [0x39] Store from ACC to memory word (32-bit)
+    wmd(RegIdImm17),  // [0x3A] Store from ACC to memory double (64-bit)
 
     // Special register based control flow (no ACC clobbering). The target is
     // read out of Rs1, so ACC is untouched and may carry an argument in or a
@@ -155,16 +155,16 @@ pub enum Instruction {
     // Two shapes in this block. Everything below unless noted takes one
     // register in bits 23..19 and leaves 19 bits unused. The four two-result
     // ops take two, in bits 23..19 and 18..14, and leave 14 unused.
-    lda(RegId),       // [0x50] Load ACC from Register
-    sta(RegId),       // [0x51] Store ACC into Register
-    and(RegId),       // [0x52] Bitwise ACC and Rs1
-    or(RegId),        // [0x53] Bitwise ACC or Rs1
-    xor(RegId),       // [0x54] Bitwise ACC xor Rs1
-    shl(RegId),       // [0x55] Logical/Arithmetic shift left
-    shr(RegId),       // [0x56] Logical shift right (unsigned)
-    shrs(RegId),      // [0x57] Arithmetic shift right (signed)
-    add(RegId),       // [0x58] Add Register to ACC
-    sub(RegId),       // [0x59] Subtract Register from ACC
+    lda(RegId),  // [0x50] Load ACC from Register
+    sta(RegId),  // [0x51] Store ACC into Register
+    and(RegId),  // [0x52] Bitwise ACC and Rs1
+    or(RegId),   // [0x53] Bitwise ACC or Rs1
+    xor(RegId),  // [0x54] Bitwise ACC xor Rs1
+    shl(RegId),  // [0x55] Logical/Arithmetic shift left
+    shr(RegId),  // [0x56] Logical shift right (unsigned)
+    shrs(RegId), // [0x57] Arithmetic shift right (signed)
+    add(RegId),  // [0x58] Add Register to ACC
+    sub(RegId),  // [0x59] Subtract Register from ACC
     // Two registers because these produce two values and ACC only holds one.
     // Rs1 is the operand and is never written -- the VM reads it into a local
     // before Rs2 is stored, so a divisor survives the instruction and a loop can
@@ -184,8 +184,8 @@ pub enum Instruction {
     // as the memory ops, and adjust the register the same way.
     llr(RegId),      // [0xE0] Load LR from register
     slr(RegId),      // [0xE1] Store LR to register
-    rlr(RegIdImm18), // [0xE2] Load LR from memory address at register with immediate increment or decrement
-    wlr(RegIdImm18), // [0xE3] Write LR to memory address at register with immediate increment or decrement
+    rlr(RegIdImm17), // [0xE2] Load LR from memory address at register with immediate increment or decrement
+    wlr(RegIdImm17), // [0xE3] Write LR to memory address at register with immediate increment or decrement
 
     // --- Zero-Operand ---
     // No operand fields. zero and not rewrite ACC in place; lpc is the only PC
@@ -228,7 +228,7 @@ impl Instruction {
     /// at bit 0 instead would buy the same information for one more shift and
     /// would break that property.
     #[inline]
-    fn decode_ri(word: u32) -> RegIdImm18 {
+    fn decode_ri(word: u32) -> RegIdImm17 {
         // Extract 5-bit register index (bits 23..19)
         // 0x1F is binary 11111, which masks out everything except the lowest 5 bits.
         let reg = ((word >> 19) & 0x1F) as u8;
@@ -236,15 +236,18 @@ impl Instruction {
         // Bit 18 is the pre/post flag: 0 adjusts after the access, 1 before it.
         let pre = (word >> 18) & 1 == 1;
 
+        // Bit 17 decide writeback or not
+        let writeback = if pre { (word >> 17) & 1 == 1 } else { true };
+
         // Extract 18-bit immediate (bits 17..0)
-        // 0x0003FFFF is binary 0000_0000_0000_0011_1111_1111_1111_1111 (18 ones)
-        let imm18 = word & 0x0003FFFF;
+        // 0x0001FFFF is binary 0000_0000_0000_0001_1111_1111_1111_1111 (18 ones)
+        let imm17 = word & 0x0001FFFF;
 
         // Sign-extend the 18-bit value to a full 32-bit i32
-        // Shift left by 14 (32 - 18) to put the 18th sign bit at bit 31, then arithmetic shift right
-        let offset = ((imm18 as i32) << 14) >> 14;
+        // Shift left by 15 (32 - 17) to put the 18th sign bit at bit 31, then arithmetic shift right
+        let offset = ((imm17 as i32) << 15) >> 15;
 
-        (reg, pre, offset)
+        (reg, pre, writeback, offset)
     }
 
     #[inline]

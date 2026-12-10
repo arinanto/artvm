@@ -10,7 +10,7 @@
 ;     8-bit Opcode, 24-bit Immediate                    (I-Type)
 ;     8-bit Opcode, 5-bit Rs1, 19-bit Unused            (R-Type)
 ;     8-bit Opcode, 5-bit Rs1, 5-bit Rs2, 14-bit Unused (mul/muls/div/divs)
-;     8-bit Opcode, 5-bit Rs1, 1-bit pre/post, 18-bit imm  (memory ops, LR ops)
+;     8-bit Opcode, 5-bit Rs1, 1-bit pre, 1-bit wb, 17-bit imm (memory, LR ops)
 ;
 ; Machine state is ACC, r0..r31, PC and LR. There is no SP register and no
 ; push/pop: r31 is a stack pointer *by convention* only, because Cpu::new seeds
@@ -52,9 +52,12 @@
 }
 
 ; The memory operand: Rs1, optionally addressed through brackets, plus a signed
-; 18-bit byte count the register is adjusted by. Instruction::decode_ri() splits
-; the 24-bit field into three pieces -- bits 23..19 the register, bit 18 the
-; pre/post flag, bits 17..0 the immediate, sign-extended to 64 bits on decode.
+; 17-bit byte count the register is adjusted by, and a second flag saying whether
+; that adjustment is committed to the register at all. Instruction::decode_ri()
+; splits the 24-bit field into four pieces -- bits 23..19 the register, bit 18
+; pre/post, bit 17 writeback, bits 16..0 the immediate, sign-extended to 64 bits
+; on decode. Four fields is the whole field: 5 + 1 + 1 + 17 = 24, and the second
+; flag is what cost the immediate its top bit.
 ;
 ; Four spellings, in the ARM64 shape, because the register moves and the reader
 ; should be able to see where:
@@ -65,41 +68,60 @@
 ;     rmd [r21, #-8]!      pre:  r21 -= 8, then access at r21
 ;
 ; The `!` is the writeback marker, spelled and placed the way `[sp, #-16]!` and
-; `[sp], #16` are in ARM64, and it is not encoded anywhere: it is what selects
-; the flag bit. Post is the default, so the trailing-comma form needs no marker.
+; `[sp], #16` are in ARM64. It is encoded: it sets bits 18 and 17 together, so
+; `!` means both "adjust before the access" and "keep the adjustment". Post is
+; the default, so the trailing-comma form needs no marker and leaves bit 17 at
+; 0 -- and the decoder reads bit 17 only when bit 18 is set, forcing writeback on
+; for post. That is what makes the two read as one "the register moves" story
+; rather than two independent switches, and it is why no post word ever lost its
+; writeback on the way here.
+;
+; Two of the four `(pre, writeback)` codes therefore have a spelling and two do
+; not. `pre=0, writeback=1` could not behave differently from post -- the decoder
+; never consults the bit there -- so it is dead, not missing. `pre=1,
+; writeback=0` is offset addressing: the address is Rs1 + imm and Rs1 is left
+; alone, a displacement form rather than a writeback one. The decoder produces
+; it, `Instruction::wmd((r, true, false, imm))` says it, and no rule here can
+; ask for it yet, so no source in the tree reaches that mode.
 ;
 ; The bare `rmd r21` alias is there for two reasons. One, with no pointer motion
-; in the source it is the terse form. Two, every memory op written before the
-; flag existed keeps assembling unchanged: post with an immediate of 0 is
-; all-zero bits below the register, which is exactly the word those sources
-; always had.
+; in the source it is the terse form. Two, every memory op written before either
+; flag existed keeps assembling to the word it always had: post with an
+; immediate of 0 is all-zero bits below the register.
 ;
 ; So `rmd r21`, `rmd [r21]` and `rmd [r21], #0` are one word. `rmd [r21, #0]!`
-; is a *different* word -- the flag is set -- that behaves identically, because an
-; adjustment of 0 does nothing on either side. Allowed, never worth writing.
+; is a *different* word -- both flags are set -- that behaves identically, because
+; an adjustment of 0 does nothing on either side. Allowed, never worth writing.
+;
+; One word did change hands when bit 17 stopped being part of the immediate: a
+; post form with a *negative* displacement used to carry that displacement's sign
+; bit at 17, and now carries 0 there. `rmd [r5], #-8` still decodes to -8 and
+; still leaves the register moved, because post forces writeback and a 17-bit
+; sign extension recovers -8 -- but the word is not the same word it was.
 ;
 ; Four entries because customasm matches patterns and has no optional operands.
 ; Only the opcodes that decode this field through decode_ri() take `memop`;
 ; jtr/jlr/llr/slr take a bare `reg`, so a stray immediate there is a match error
 ; instead of a field the VM would silently ignore.
 ;
-; The window is -131,072 .. 131,071 (-0x20000 .. 0x1FFFF), what a signed 18-bit
-; field holds. customasm's `i18` is looser than that in the same way `i24` is: it
-; takes any 18-bit pattern up to 0x3FFFF, so `#-1` and `#0x3FFFF` assemble to one
-; word, and `#0x20000` silently becomes -131,072. The `$assert` closes that hole;
+; The window is -65,536 .. 65,535 (-0x10000 .. 0xFFFF), what a signed 17-bit
+; field holds. customasm's `i17` is looser than that in the same way `i24` is: it
+; takes any 17-bit pattern up to 0x1FFFF, so `#-1` and `#0x1FFFF` assemble to one
+; word, and `#0x10000` silently becomes -65,536. The `$assert` closes that hole;
 ; it is the one place here where the assembler is stricter than its operand type,
 ; and deliberately, because an immediate that silently flips sign is worth a line
-; of error message.
+; of error message. A displacement past 64 KiB is not an error the ISA can absorb
+; either: it needs a second instruction to move the base register instead.
 #subruledef memop {
     {rs1: reg} => (rs1 << 19)
     [{rs1: reg}] => (rs1 << 19)
-    [{rs1: reg}], #{imm: i18} => {
-        $assert(imm >= -0x20000 && imm <= 0x1FFFF)
-        (rs1 << 19) | (imm & 0x3FFFF)
+    [{rs1: reg}], #{imm: i17} => {
+        $assert(imm >= -0x10000 && imm <= 0xFFFF)
+        (rs1 << 19) | (imm & 0x1FFFF)
     }
-    [{rs1: reg}, #{imm: i18}]! => {
-        $assert(imm >= -0x20000 && imm <= 0x1FFFF)
-        (rs1 << 19) | 0x40000 | (imm & 0x3FFFF)
+    [{rs1: reg}, #{imm: i17}]! => {
+        $assert(imm >= -0x10000 && imm <= 0xFFFF)
+        (rs1 << 19) | 0x60000 | (imm & 0x1FFFF)
     }
 }
 
@@ -187,7 +209,7 @@
     jtr {rs1: reg} => $le(0x40`8 @ rs1 @ 0`19)
     jlr {rs1: reg} => $le(0x41`8 @ rs1 @ 0`19)
 
-    ; --- Memory Operations (R-Type: 8-bit Opcode, 5-bit Rs1, 1-bit pre/post, 18-bit imm) ---
+    ; --- Memory Operations (8-bit Opcode, 5-bit Rs1, 1-bit pre, 1-bit wb, 17-bit imm) ---
     ; Rs1 holds the address, not the data: put the address in a register first
     ; (`ldi #label` / `sta rN`) and pass that register. Widths are byte (8),
     ; half (16), word (32) and double (64); the S suffix on a load reads
@@ -221,10 +243,12 @@
     ; the width is the program's to state -- a `rmd [r5], #1` walk reads
     ; overlapping doubles and traps MisalignedAccess on the second one, not on
     ; the first, and the width being walked is not what the immediate means. And
-    ; the register is written *before* the access is attempted, in both modes,
-    ; wrapping -- so a faulting access leaves the pointer already moved, visible
-    ; in the CPU dump main prints after the trap, and in pre mode the move is the
-    ; only thing that happened before the trap.
+    ; the register is written *before* the access is attempted, in both spellings
+    ; above, wrapping -- so a faulting access leaves the pointer already moved,
+    ; visible in the CPU dump main prints after the trap, and in pre mode the move
+    ; is the only thing that happened before the trap. Offset mode, the third
+    ; code, is the exception: it computes Rs1 + imm, accesses there and leaves Rs1
+    ; untouched, so nothing has moved when it faults.
     rmb {op: memop}  => $le(0x30`8 @ op`24)
     rmbs {op: memop} => $le(0x31`8 @ op`24)
     rmh {op: memop}  => $le(0x32`8 @ op`24)
@@ -285,10 +309,11 @@
     ; complaining about nothing, while slr stores LR *into* Rs1. Rs1 is the
     ; source of the first and the destination of the second.
     ;
-    ; rlr and wlr are that same pair through memory, and they take the {Rs1,
-    ; pre/post, imm18} operand the memory ops take, with the same meaning: the
-    ; double is read or written at the address the flag selects, and Rs1 is
-    ; adjusted on the chosen side. Together they are the whole of a call frame:
+    ; rlr and wlr are that same pair through memory, and they take the {Rs1, pre,
+    ; writeback, imm17} operand the memory ops take, with the same meaning: the
+    ; double is read or written at the address the flags select, and Rs1 is
+    ; adjusted on the chosen side and only if writeback is set. Together they are
+    ; the whole of a call frame:
     ;
     ;     wlr [r31, #-8]!     ; push: r31 -= 8, then mem[r31] = LR
     ;     rlr [r31], #8       ; pop:  LR = mem[r31], then r31 += 8

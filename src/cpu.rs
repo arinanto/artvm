@@ -77,8 +77,8 @@ macro_rules! check_shift {
 }
 macro_rules! read_mem {
     ($vm:expr, $rpi:expr, $read_fn:ident, $extend:expr) => {{
-        let (reg, pre, imm) = $rpi;
-        let addr = $vm.indexed_addr(reg, pre, imm)?;
+        let (reg, pre, wb, imm) = $rpi;
+        let addr = $vm.indexed_addr(reg, pre, wb, imm)?;
         let data = $vm.memory.$read_fn(addr)?;
         $vm.acc = $extend(data);
         Ok(NextStep::Continue)
@@ -86,8 +86,8 @@ macro_rules! read_mem {
 }
 macro_rules! write_mem {
     ($vm:expr, $rpi:expr, $write_fn:ident, $ty:ty) => {{
-        let (reg, pre, imm) = $rpi;
-        let addr = $vm.indexed_addr(reg, pre, imm)?;
+        let (reg, pre, wb, imm) = $rpi;
+        let addr = $vm.indexed_addr(reg, pre, wb, imm)?;
         $vm.memory.$write_fn(addr, $vm.acc as $ty)?;
 
         // Only invalidate if the write landed in executable RAM (0x01...)
@@ -187,10 +187,10 @@ impl<'a> Cpu<'a> {
     /// when the immediate is 0, and before the caller attempts the access, so a
     /// faulting load or store leaves the pointer already moved.
     #[inline]
-    fn indexed_addr(&mut self, reg: u8, pre: bool, imm: i32) -> Result<u64, Trap> {
+    fn indexed_addr(&mut self, reg: u8, pre: bool, wb: bool, imm: i32) -> Result<u64, Trap> {
         let base = reg!(self, reg);
         let updated = base.wrapping_add_signed(imm as i64);
-        reg!(mut self, reg) = updated;
+        reg!(mut self, reg) = if wb { updated } else { base };
 
         Ok(match pre {
             false => base,
@@ -420,13 +420,13 @@ impl<'a> Cpu<'a> {
                 reg!(mut self, reg_id) = self.lr;
                 Ok(NextStep::Continue)
             }
-            Instruction::rlr((reg, pre, imm)) => {
-                let addr = self.indexed_addr(reg, pre, imm)?;
+            Instruction::rlr((reg, pre, wb, imm)) => {
+                let addr = self.indexed_addr(reg, pre, wb, imm)?;
                 self.lr = self.memory.read_double(addr)?;
                 Ok(NextStep::Continue)
             }
-            Instruction::wlr((reg, pre, imm)) => {
-                let addr = self.indexed_addr(reg, pre, imm)?;
+            Instruction::wlr((reg, pre, wb, imm)) => {
+                let addr = self.indexed_addr(reg, pre, wb, imm)?;
                 self.memory.write_double(addr, self.lr)?;
 
                 if (addr >> 56) == 0x01 {

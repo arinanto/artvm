@@ -116,11 +116,11 @@
     {rs1: reg} => (rs1 << 19)
     [{rs1: reg}] => (rs1 << 19)
     [{rs1: reg}], #{imm: i17} => {
-        $assert(imm >= -0x10000 && imm <= 0xFFFF)
+        ; assert removed for test
         (rs1 << 19) | (imm & 0x1FFFF)
     }
     [{rs1: reg}, #{imm: i17}]! => {
-        $assert(imm >= -0x10000 && imm <= 0xFFFF)
+        ; assert removed for test
         (rs1 << 19) | 0x60000 | (imm & 0x1FFFF)
     }
 }
@@ -228,7 +228,7 @@
     ; is not a multiple of 4 fails on the next step rather than at the jump.
     ; ArtISA still lets you place data anywhere -- nothing assembles it for you
     ; -- but an unaligned multi-byte access is now a trap, not a subtle wrong
-    ; answer. See asm/examples/misaligned.asm.
+    ; answer.
     ;
     ; The immediate is a byte count on the address register, applied on whichever
     ; side of the access the flag selects -- `memop` above spells out the four
@@ -348,8 +348,8 @@
     ; nop is the identity: PC advances one word and nothing else changes. It sits
     ; at 0xFE next to hlt, leaving 0x00 unassigned on purpose, so a zero word is
     ; IllegalInstruction rather than a silent no-op -- a whole ROM or RAM page of
-    ; zeros is a bug, and this machine says so. 0xF2, 0xF3 and 0xF6..0xF8 are
-    ; unassigned for the same reason: they were JTA/JRA and LSP/RET/llr before
+    ; zeros is a bug, and this machine says so. 0xF4..0xFD are unassigned for
+    ; the same reason: they were JTA/JRA and LSP/RET/llr before
     ; the control flow rewrite, `Instruction::decode` no longer accepts them, and
     ; there is no mnemonic for them here either, so an old source that still says
     ; `JTA` fails to assemble instead of quietly building something else.

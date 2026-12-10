@@ -4,27 +4,21 @@ A toy ISA and its virtual machine, written in Rust as a hands-on study of instru
 encoding, machine state, and the execution loop. Learning project, not a product.
 
 The ISA specification lives in the module docs at the top of `src/instruction.rs`, the
-assembler's opcode table in `asm/artisa.inc`, and the ISA developer guide — encoding,
+assembler's opcode table in `asm/artisa.ruleset.asm`, and the ISA developer guide — encoding,
 semantics, memory model, control flow, assembler usage — in `asm/README.md`. Working and
 teaching conventions live in `AGENTS.md`.
 
 ## Status
 
-**It runs real programs end to end, memory included.** Five examples assemble and run
-against the current ISA: `hello.asm` (a smoke test), `stdout.asm` (the smallest
-`StdoutDevice` program), `romdata.asm` (32-bit blobs read out of ROM, a value round-tripped
-through RAM, and what sign extension does to `0xFF`), `misaligned.asm` (a run that dies of
-`Trap::MisalignedAccess` on purpose, because `Memory` enforces per-width alignment on every
-access), and `call.asm`, which checks the call machinery against itself — a leaf call, a
-call through a register, a frame in `r31` with a two-deep nesting — and prints one letter
-per passing check.
-
-Three more are still written against the retired call instructions (`CAL`/`RET`/`LSP`/
-`JLP`) and do not assemble: `collatz.asm` (Collatz(27) plus a sampler of every instruction
-class), `matmul.asm` (two 3x3 matrices from a 64-bit ROM blob, multiplied with
-self-modifying code staged into RAM), and `chacha20.asm` (RFC 8439's ChaCha20, its block
-function and its encryption, both test vectors off one shared block routine). Porting them
-is open work, listed below.
+**It runs real programs end to end, memory included.** Four examples assemble and run
+against the current ISA, and those four are the whole set: the other programs written for
+this machine now live in their own project. `stdout.asm` is the smallest `StdoutDevice`
+program; `call.asm` checks the call machinery against itself — a leaf call, a call through
+a register, a frame in `r31` with a two-deep nesting — and prints one letter per passing
+check; `validation.asm` is the instruction-set smoke test, one numbered test per
+instruction class, reporting through `r30` in the state dump; and `fileprint.asm` streams a
+file to stdout through the `FileMapDevice` and `StdoutDevice` windows, stopping at the first
+byte that is not basic ASCII.
 
 - `Cpu`: `ACC` + `r0`–`r31` (all `u64`), `PC`, `LR`, an interval timer `it` and a halted
   flag. `step` reads the word at `PC` — bounds-checked, little-endian — executes it, and
@@ -90,15 +84,11 @@ src/cpu.rs           Machine state, NextStep, step, run, indexed_addr, budget, d
 src/memory.rs        Region-tagged address space, ROM/RAM/MMIO, alignment and bounds checks
 src/error.rs         Trap and VmError
 src/main.rs          CLI (clap derive), load image, run, print state
-asm/artisa.inc       customasm rules — the assembler's copy of the opcode table
-asm/examples/        hello.asm (smoke test),
-                     stdout.asm (the smallest StdoutDevice program: a string to MMIO),
-                     romdata.asm (ROM blobs, byte and word reads, RAM round-trip),
-                     misaligned.asm (per-width alignment, a run that traps on purpose),
+asm/artisa.ruleset.asm customasm rules — the assembler's copy of the opcode table
+asm/examples/        stdout.asm (the smallest StdoutDevice program: a string to MMIO),
                      call.asm (jlw/jlr/rtl, a stack in r31, pre/post memory ops — self-checking),
-                     collatz.asm (register instruction sampler) — needs porting,
-                     matmul.asm (blob-loaded matrices, RAM-staged self-modifying code) — needs porting,
-                     chacha20.asm (RFC 8439 ChaCha20 block function and encryption) — needs porting
+                     validation.asm (instruction-set smoke test, one numbered test per class),
+                     fileprint.asm (FileMapDevice + StdoutDevice: a file streamed to stdout)
 ```
 
 ## Build
@@ -108,8 +98,7 @@ cargo build
 customasm asm/examples/call.asm              # writes call.bin next to the source
 cargo run -- asm/examples/call.bin           # prints 123456789AB when the calls work
 cargo run -- asm/examples/stdout.bin         # smallest StdoutDevice program
-cargo run -- asm/examples/romdata.bin        # ROM data, sign extension, RAM round-trip
-cargo run -- asm/examples/misaligned.bin     # a run that traps on purpose
+cargo run -- asm/examples/validation.bin     # smoke test: r30 = 0x7FFF in the dump means pass
 cargo run -- asm/examples/call.bin -c 100    # cut the run short, dump a live state
 cargo test                                   # 0 tests, still
 ```
@@ -119,11 +108,11 @@ required positional, so every run names its image and relative paths resolve aga
 working directory. `*.bin` is gitignored — assemble before the first run, or `main` exits
 1 with the command you need.
 
-Every example's header states what a run should produce: the dump register by register
-(`romdata.asm`), the bytes on stdout (`stdout.asm`), the state at which the run dies
-(`misaligned.asm`), or a line of check letters (`call.asm`, which checks itself and prints
-`123456789AB`). `hello.asm` is the exception — three instructions and nothing to compare.
-Diffing whichever of those a run prints is the only test the project has today.
+Every example's header states what a run should produce: the bytes on stdout
+(`stdout.asm`, `fileprint.asm`), a marker in the state dump (`validation.asm`, whose `r30`
+reads `0x7FFF` only if all seven tests passed), or a line of check letters (`call.asm`,
+which checks itself and prints `123456789AB`). Diffing whichever of those a run prints is
+the only test the project has today.
 
 ## Command line
 
@@ -167,11 +156,11 @@ are 64-bit and region-tagged (bits 63..56 select ROM, RAM or MMIO).
 | --------------- | ----------------------- | ------------------------------------------------------------- |
 | Immediate       | `0x01`–`0x05`           | 8-bit opcode, 24-bit sign-extended immediate                  |
 | Jumps           | `0x20`–`0x25`           | 8-bit opcode, 24-bit signed **word** offset (`jlw` links)     |
-| Memory          | `0x30`–`0x3A`           | 8-bit opcode, 5-bit `Rs1`, **1-bit pre/post**, 18-bit signed byte count |
+| Memory          | `0x30`–`0x3A`           | 8-bit opcode, 5-bit `Rs1`, **1-bit pre, 1-bit writeback**, 17-bit signed byte count |
 | Register jumps  | `0x40`–`0x41`           | 8-bit opcode, 5-bit `Rs1` (`jlr` links)                       |
 | Register        | `0x50`–`0x5D`           | 8-bit opcode, 5-bit `Rs1`, 19 bits unused                     |
 | Link register   | `0xE0`–`0xE3`           | `llr`/`slr` take a register; `rlr`/`wlr` take the memory operand |
-| Zero-operand    | `0xF0`, `0xF1`, `0xF4`, `0xF5`, `0xFE`, `0xFF` | 8-bit opcode, 24 bits unused |
+| Zero-operand    | `0xF0`, `0xF1`, `0xF2`, `0xF3`, `0xFE`, `0xFF` | 8-bit opcode, 24 bits unused |
 
 The register block is uniform except for its last four opcodes: `mul`, `muls`, `div` and
 `divs` take a second register in bits 18..14 and leave 14 unused, because they produce two
@@ -179,8 +168,8 @@ results and `ACC` holds one. `Rs1` is the operand and survives; `Rs2` is where t
 result goes.
 
 48 assigned, 208 free. `0x00` is deliberately unassigned and traps — a zero word is a bug,
-not a no-op, which is why `nop` sits at `0xFE` next to `hlt` rather than at 0. `0xF2`,
-`0xF3` and `0xF6`–`0xF8` are unassigned for the same reason: they belonged to the retired
+not a no-op, which is why `nop` sits at `0xFE` next to `hlt` rather than at 0. `0xF4`–`0xFD`
+are unassigned for the same reason: they belonged to the retired
 control-flow layout, so a stale image that reaches one traps instead of executing as
 something else, and a stale source fails to assemble.
 
@@ -190,16 +179,19 @@ Semantics that are decided now, and easy to get wrong:
   `jgz`/`jlz`/`shrs`/`muls`/`divs` reinterpret them as `i64`, everything else is unsigned
   or wrapping. This is why `zero` followed by `sub` leaves a bit pattern `jgz` calls negative.
 - **Immediates are sign-extended, at two widths.** `I-type` carries 24 bits (−8,388,608 …
-  8,388,607); the memory operand carries 18 (−131,072 … 131,071). Anything wider must be
-  assembled from shifts and ORs (`chacha20.asm` builds constants this way).
+  8,388,607); the memory operand carries 17 (−65,536 … 65,535). Anything wider must be
+  assembled from shifts and ORs.
 - **Relative jumps count words, relative to the jump itself** — its own address, not the
   following instruction. `PC` still holds that address while the jump executes, and
-  `artisa.inc` computes the same base from `$`, so no bias appears on either side.
+  `artisa.ruleset.asm` computes the same base from `$`, so no bias appears on either side.
 - **The memory operand moves its own pointer.** `rmd [r5], #8` is "read at `r5`, then
   `r5 += 8`"; `wmd [r31, #-8]!` is "`r31 -= 8`, then write at `r31`". The `!` is the
-  assembler's marker for the write-before-access form, borrowed from ARM64; only one flag
-  bit is encoded. The adjustment happens before the access is attempted either way, so a
-  faulting access leaves the pointer already moved.
+  assembler's marker for the move-before-access form, borrowed from ARM64, and it sets both
+  mode bits. Two bits are encoded — `pre` at 18 and writeback at 17 — because the decoder
+  keeps a third code for offset addressing, where the address is `Rs1 + imm` and `Rs1` is
+  left alone. No spelling in the assembler produces it yet, so no source here can ask for
+  it. In post and pre the adjustment happens before the access is attempted, so a faulting
+  access leaves the pointer already moved; offset never writes the register at all.
 - **`LR` is the only link, and only `rtl` checks it.** `jlw` and `jlr` write `PC + 4` into
   `LR` before branching; `rtl` jumps there and clears it, trapping `JumpLinkEmpty` when
   `LR == 0`. 0 is a sound sentinel because a fetched `PC` is a ROM or RAM address, so no
@@ -231,8 +223,7 @@ Semantics that are decided now, and easy to get wrong:
   same rule covers instruction fetch: a jump to a non-multiple of 4 is accepted by the jump
   and then traps on the next `step`, before anything is decoded. `MisalignedAccess` is
   therefore not confined to the memory instructions. Nothing enforces alignment at assembly
-  time — `#align` in the examples is the programmer's own discipline. See
-  `asm/examples/misaligned.asm` for the width table and a run that dies on it.
+  time — `#align` in the examples is the programmer's own discipline.
 - **`lpc` reads the PC and nothing else does.** It yields the address of the `lpc`
   instruction itself — the same base the relative jumps and the assembler use, and the only
   way to learn an address without being handed a label. `slr` and `llr` are the other two
@@ -260,11 +251,6 @@ Semantics that are decided now, and easy to get wrong:
 
 ### Implementation
 
-- [ ] Port the three examples left on the retired mnemonics — `collatz.asm`, `matmul.asm`
-  and `chacha20.asm` use `CAL`/`RET`/`LSP`/`JLP`, which no longer assemble. Their headers
-  also quote dumps and instruction counts measured under the old ISA, so the expected
-  values have to be re-derived rather than patched. `call.asm` is the model to port
-  against: it is the one file already written for this ISA.
 - [ ] Confirm the fetch consequence of the alignment policy, or mask it. `MisalignedAccess`
   covers instruction fetch as well, because fetch is a 4-byte `Memory::read` at `PC`: a
   jump to a non-multiple of 4 traps on the *next* step instead of decoding half of two
@@ -291,13 +277,14 @@ Semantics that are decided now, and easy to get wrong:
   than escape it, and `hlt` must leave `PC` one word past the end. The links need the same
   treatment: `jlw` and `jlr` must each land on their target with `LR` equal to their own
   address + 4, `rtl` must clear `LR` and must trap `JumpLinkEmpty` on a second return, and
-  `indexed_addr` must be pinned in both modes — post reads at the old address and moves
-  after, pre moves first and reads at the new one, and both leave the pointer moved when
-  the access faults. `call.asm` covers the success half of that from the outside; the traps
+  `indexed_addr` must be pinned in all three modes — post reads at the old address and
+  moves after, pre moves first and reads at the new one, offset reads at `Rs1 + imm` and
+  writes nothing, and post and pre both leave the pointer moved when the access faults.
+  `call.asm` covers the success half of that from the outside; the traps
   need the harness. `NextStep` is private, so these belong in `#[cfg(test)] mod tests`
   inside `cpu.rs`.
 
-### Decided: one link register, a stack by convention, one bit for pre/post
+### Decided: one link register, a stack by convention, two bits for pre/post and writeback
 
 The ISA has been through three control-flow layouts, and this one is deliberately the
 smallest. The link is `LR`, one slot, written by `jlw` and `jlr` with `PC + 4` and cleared
@@ -315,22 +302,25 @@ special-purpose instruction the ISA could never make safe against the other end 
 `wlr [r31, #-8]!` plus `rlr [r31], #8` is a frame in two instructions with none of that:
 the same `LR` slot, and a general-purpose pointer.
 
-**Why a flag bit rather than a block of pre-index opcodes.** Opcodes were never the
+**Why flag bits rather than a block of pre-index opcodes.** Opcodes were never the
 constraint (208 are free), so the choice came down to where the state lives.
-`{Rs1, flag, imm18}` keeps one `decode_ri` and one `indexed_addr` for all 13
-memory-touching instructions, and every future memory op inherits pre/post for free. The
-cost is one bit of immediate reach and a two-bit-aligned `decode_ri`; the alternative would
-cost 13 opcodes and a duplicated `match` arm per instruction. AArch64 resolves the same
-question the other way round because its 32-bit word is fully allocated — the writeback
-forms there share a 9-bit signed immediate (LDUR / pre / post / unprivileged in bits 11..10)
-while the plain offset form gets a 12-bit scaled one, and it pays for that by using a whole
-instruction family per addressing shape. ArtISA has neither the pressure nor the opcode
-shortage, so it takes the cheaper decode path and leaves the field layout alone.
+`{Rs1, pre, writeback, imm17}` keeps one `decode_ri` and one `indexed_addr` for all 13
+memory-touching instructions, and every future memory op inherits the addressing modes for
+free. The cost is two bits of immediate reach and two flag bits in `decode_ri`; the
+alternative would cost 13 opcodes and a duplicated `match` arm per instruction. AArch64
+resolves the same question the other way round because its 32-bit word is fully allocated —
+the writeback forms there share a 9-bit signed immediate (LDUR / pre / post / unprivileged in
+bits 11..10) while the plain offset form gets a 12-bit scaled one, and it pays for that by
+using a whole instruction family per addressing shape. ArtISA has neither the pressure nor
+the opcode shortage, so it takes the cheaper decode path and keeps one field layout instead
+of two.
 
-What that decision means for later: the flag is one bit, so a third mode (a
-non-writeback offset, say) would have to come out of the immediate — 18 bits down to 17 —
-or out of a new opcode block. Worth knowing before someone wants an addressing mode this
-field cannot express.
+What that decision means for later, and what it already cost: the field reached its limit
+at one flag bit, so the third mode (a non-writeback offset) came out of the immediate —
+18 bits down to 17, ±65,536 instead of ±131,072 — which is the trade the field was built to
+take rather than a surprise. The remaining option, a new opcode block for offset forms,
+would have bought back the bit and the reach at the price of a second instruction family;
+that door is still open and nothing is encoded against it.
 
 ### Decided: a second register field for the two-result ops
 
@@ -376,7 +366,7 @@ silently.
 - [ ] Write down the block reservations and what the free ranges are held for
       (`ANDI`/`ORI`/`XORI` near `0x06`; `0x26`–`0x2F` above the jump block; `0x3B`–`0x3F`
       above memory; `0x42`–`0x4F` above the register jumps; `0x5E`–`0xDF` above the ALU;
-      `0xE4`–`0xEF` above the link register ops; `0xF2`/`0xF3` and `0xF6`–`0xFD` inside the
+      `0xE4`–`0xEF` above the link register ops; `0xF4`–`0xFD` inside the
       zero-operand block), so future additions have a rule. `0x00` is not free in that
       sense: it is held unassigned on purpose, so a zero word traps instead of executing
       as a `nop`. That is why `nop` went to `0xFE`.

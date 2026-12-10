@@ -17,8 +17,9 @@
 //!     the next fetch is what notices a bad target.
 //!
 //! Because `PC` still points at the instruction while it runs, a relative jump
-//! adds its word offset to its own address -- the same base `asm/artisa.inc`
-//! computes from `$`, so neither side needs a bias. `lpc` reads that same value.
+//! adds its word offset to its own address -- the same base
+//! `asm/artisa.ruleset.asm` computes from `$`, so neither side needs a bias. `lpc` reads
+//! that same value.
 //! Nothing here subtracts 4.
 //!
 //! "The loop is the only writer of `PC`" is not the same claim as "a step

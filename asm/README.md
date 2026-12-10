@@ -6,13 +6,13 @@ history, see the [root README](../README.md).
 
 Three files are normative, in this order:
 
-| File                 | What it settles                                                     |
-| -------------------- | ------------------------------------------------------------------- |
-| `src/instruction.rs` | the ISA (module docs), the `Instruction` enum, `decode`             |
-| `src/cpu.rs`         | what each instruction *does* — `step` is the referee for semantics  |
-| `asm/artisa.inc`     | the assembler's copy of the opcode table: mnemonics and encodings   |
+| File                     | What it settles                                                     |
+| ------------------------ | ------------------------------------------------------------------- |
+| `src/instruction.rs`     | the ISA (module docs), the `Instruction` enum, `decode`             |
+| `src/cpu.rs`             | what each instruction *does* — `step` is the referee for semantics  |
+| `asm/artisa.ruleset.asm` | the assembler's copy of the opcode table: mnemonics and encodings    |
 
-`artisa.inc` and `instruction.rs` must agree bit for bit. When one changes, the other
+`artisa.ruleset.asm` and `instruction.rs` must agree bit for bit. When one changes, the other
 changes with it, and a stale image does not produce a wrong answer by accident — it
 decodes to a different instruction, because `decode` is what the VM actually consults.
 
@@ -78,12 +78,12 @@ I-type           31      24 23                                 0
                  | opcode  |  imm24: signed, sign-extended to 64 |
                  +---------+------------------------------------+
 
-memory op        31      24 23   19 18 17                      0
-                 +---------+-------+---+------------------------+
-                 | opcode  |  Rs1  | p | imm18: signed byte     |
-                 |         |       |   | count for Rs1          |
-                 +---------+-------+---+------------------------+
-                                     ^ pre/post flag
+memory op        31      24 23   19 18 17 16                   0
+                 +---------+-------+---+---+--------------------+
+                 | opcode  |  Rs1  | p | w | imm17: signed byte |
+                 |         |       |   |   | count for Rs1      |
+                 +---------+-------+---+---+--------------------+
+                                     ^   ^ pre/post, writeback
 
 zero-operand     31      24 23                                 0
                  +---------+------------------------------------+
@@ -93,9 +93,9 @@ zero-operand     31      24 23                                 0
 
 `Rs1` is a 5-bit register index, so `r0`–`r31` only; the decoder masks with `0x1F`, so a
 register field can never name something that does not exist. `Rs2` is the same 5 bits one
-field lower, at 18..14 — that is where a memory op keeps its pre/post flag and the top of
-its immediate, so the two shapes are not interchangeable even though both fit in 24 bits;
-the opcode decides which shape a word is. 48 opcodes are assigned and 208 are free; `0x00`
+field lower, at 18..14 — that is where a memory op keeps its two flags and the top of its
+immediate, so the two shapes are not interchangeable even though both fit in 24 bits; the
+opcode decides which shape a word is. 48 opcodes are assigned and 208 are free; `0x00`
 is deliberately unassigned and traps — a zero word is a bug (an
 unwritten table entry, a jump into cleared memory), and this machine reports it rather
 than stepping over it. `nop` is at `0xFE`, next to `hlt`.
@@ -147,13 +147,24 @@ them while `jez`/`jnz` only look at the bits.
 `LR`, then branches. `rtl` is the return (§3, zero-operand). Neither touches `ACC`, so a
 leaf can take its argument in `ACC` and hand its result back the same way.
 
-### Memory — `R-type` plus a pre/post flag and an 18-bit immediate
+### Memory — two flag bits and a 17-bit immediate
 
-`Rs1` holds the **address**, not the data. Every one of these accesses memory at the
-address in `Rs1` and then applies `imm18` to `Rs1` on the side the flag selects:
+`Rs1` holds the **address**, not the data. Every one of these reaches memory through `Rs1`
+and then applies `imm17` to `Rs1` — on the side of the access, and only if the writeback
+bit says so. The two bits are `pre` (18) and `writeback` (17), and the three codes that
+have a spelling are:
 
-- **post** (flag 0, the default): access at `Rs1`, *then* `Rs1 += imm`.
-- **pre** (flag 1, written with a trailing `!`): `Rs1 += imm`, *then* access at `Rs1`.
+- **post** (`pre` 0, the default): access at `Rs1`, *then* `Rs1 += imm`. The decoder
+  forces writeback on whenever `pre` is 0, so bit 17 is not consulted here.
+- **pre** (`pre` 1, `writeback` 1, written with a trailing `!`): `Rs1 += imm`, *then*
+  access at `Rs1`.
+- **offset** (`pre` 1, `writeback` 0): access at `Rs1 + imm` and leave `Rs1` alone. This
+  one is decoded, `indexed_addr` implements it and `Instruction::wmd((r, true, false, imm))`
+  says it, but no spelling below reaches it — the assembler cannot yet ask for offset
+  addressing, so no source in the tree produces this mode.
+
+The fourth bit pattern, `pre` 0 with writeback 0, cannot behave differently from post,
+because the bit is forced on there; it is dead rather than missing.
 
 | Op  | Mnemonic | Access |
 | --- | -------- | ------ |
@@ -184,8 +195,8 @@ program's to state. Four spellings, and three of them are one word:
 | `rmd [r21, #-8]!` | pre | `r21 -= 8`, then access at r21 |
 
 The brackets and the `!` are the assembler's spelling, borrowed from ARM64's
-`[sp, #-16]!` / `[sp], #16`; only the flag bit is encoded. This is the instruction pair
-that makes a stack cheap:
+`[sp, #-16]!` / `[sp], #16`; `!` sets both flag bits, and the post forms leave bit 17 at
+0. This is the instruction pair that makes a stack cheap:
 
 ```
         wlr [r31, #-8]!         ; push: r31 -= 8, then mem[r31] = LR
@@ -254,12 +265,12 @@ so rebuild rather than trust anything already assembled.
 | --- | -------- | --------- |
 | E0  | `llr`    | `LR = Rs1` |
 | E1  | `slr`    | `Rs1 = LR` |
-| E2  | `rlr`    | `LR = u64[Rs1]`, with the pre/post adjustment |
-| E3  | `wlr`    | `u64[Rs1] = LR`, with the pre/post adjustment |
+| E2  | `rlr`    | `LR = u64[Rs1]`, with the pre/post/writeback operand |
+| E3  | `wlr`    | `u64[Rs1] = LR`, with the pre/post/writeback operand |
 
 Read the mnemonics as load-LR and store-LR: `llr` loads `LR` *from* `Rs1`, `slr` stores
 `LR` *into* `Rs1`. `Rs1` is the source of the first and the destination of the second.
-`rlr`/`wlr` take the same `{Rs1, pre/post, imm18}` operand as the memory ops, and a
+`rlr`/`wlr` take the same `{Rs1, pre, writeback, imm17}` operand as the memory ops, and a
 double needs an 8-aligned address.
 
 These four exist for exactly one job: `LR` is a single slot, so a routine that calls
@@ -280,8 +291,8 @@ is what makes a real stack (§6).
 | --- | -------- | --------- |
 | F0  | `zero`   | `ACC = 0` |
 | F1  | `not`    | `ACC = !ACC` |
-| F4  | `lpc`    | `ACC = address of this lpc instruction` |
-| F5  | `rtl`    | jump to `LR`, then `LR = 0`; `LR == 0` traps `JumpLinkEmpty` |
+| F2  | `lpc`    | `ACC = address of this lpc instruction` |
+| F3  | `rtl`    | jump to `LR`, then `LR = 0`; `LR == 0` traps `JumpLinkEmpty` |
 | FE  | `nop`    | `PC += 4` and nothing else |
 | FF  | `hlt`    | stop; `PC` advances past it like any other instruction |
 
@@ -289,7 +300,7 @@ is what makes a real stack (§6).
 base the relative jumps count from, which is what makes position-independent code
 possible (§6). `rtl` is the return half of `jlw` and `jlr`: it jumps to the byte address
 in `LR` and then clears it, so one link buys exactly one return. 0x00 is unassigned, and
-`0xF2`, `0xF3` and `0xF6`–`0xF8` are unassigned now too — they belonged to a previous
+`0xF4`–`0xFD` are unassigned now too — they belonged to a previous
 control-flow layout, and a source that still says `JTA` or `RET` fails to assemble rather
 than building something else.
 
@@ -323,15 +334,16 @@ instruction but not its slot.
   `jtr`, `jlr` and `jlw` accept any target, and a bad one is caught by the next fetch,
   one instruction later. `jlr`/`jlw` also overwrite `LR` without looking at it, so a
   clobbered link is not a fault — it is a wrong jump on the next return.
-- **The pre/post adjustment happens before the access is attempted**, in both modes, and
+- **The register is written before the access is attempted**, in both spellings above, and
   wrapping. A faulting load or store therefore leaves the pointer already moved, which is
   what the state dump after the trap shows. With `pre` that move is the only thing that
-  happened; with `post` it is the access that failed and the pointer moved anyway.
+  happened; with `post` it is the access that failed and the pointer moved anyway. The
+  third code, offset, never writes `Rs1` at all, so nothing has moved when it faults.
 - **Immediate literals alias past the signed maximum.** `#`-immediates accept every bit
   pattern of their field, so `ldi #0xFFFFFF` is −1 and `ldi #0x800000` is −8,388,608. The
-  memory operand is worse: `#0x3FFFF` is −1 and `#0x20000` is −131,072. `artisa.inc`
-  asserts the memory window (−131,072 … 131,071) precisely because 18 bits is small enough
-  to overrun by accident; the `i24` window is not asserted and is documented instead.
+  memory operand is worse: `#0x1FFFF` is −1 and `#0x10000` is −65,536, and
+  `artisa.ruleset.asm` asserts the window (−65,536 … 65,535) precisely because 17 bits is
+  small enough to overrun by accident; the `i24` window is not asserted and is documented instead.
   Anything wider than a field has to be built at runtime (§7).
 - **An instruction fetch is a 4-byte read at `PC`**, so a jump target that is not a
   multiple of 4 is `MisalignedAccess` on the *next* step, with the jump already taken.
@@ -479,14 +491,14 @@ Cheap idioms worth remembering:
 ## 8. Writing assembly with customasm
 
 The toolchain is [customasm](https://github.com/hlorenzi/customasm) driven by
-`asm/artisa.inc`. It emits a flat binary with no header or metadata, and the VM copies
+`asm/artisa.ruleset.asm`. It emits a flat binary with no header or metadata, and the VM copies
 that whole file to ROM offset 0 — so a label is a byte offset into the image and doubles
 as an address.
 
 ```sh
-customasm asm/examples/collatz.asm              # writes collatz.bin next to the source
-customasm foo.asm -f binary -o out.bin          # explicit form, same result
-cargo run --release -- asm/examples/collatz.bin # run it
+customasm asm/examples/stdout.asm              # writes stdout.bin next to the source
+customasm foo.asm -f binary -o out.bin         # explicit form, same result
+cargo run --release -- asm/examples/stdout.bin # run it
 ```
 
 ### File skeleton
@@ -498,7 +510,7 @@ cargo run --release -- asm/examples/collatz.bin # run it
 ; What this program computes, and what a run should produce: the dump register by
 ; register, the exact stdout bytes, or the trap it dies on.
 
-#include "../artisa.inc"        ; path is relative to this file
+#include "../artisa.ruleset.asm"   ; path is relative to this file
 
 start:
     ldi #1
@@ -510,7 +522,7 @@ table:
     #d32 $le(0x11223344`32)
 ```
 
-### Directives and rules in `artisa.inc`
+### Directives and rules in `artisa.ruleset.asm`
 
 | Rule | Effect |
 | ---- | ------ |
@@ -522,7 +534,8 @@ table:
 
 `$` is the address of the instruction being assembled. Jumps are emitted as
 `(target - $) / 4`, which is exactly what the VM computes at runtime, and the memory
-operand is `(Rs1 << 19) | (pre << 18) | imm18`, which is exactly what `decode_ri` splits.
+operand is `(Rs1 << 19) | (pre << 18) | (wb << 17) | imm17`, which is exactly what
+`decode_ri` splits.
 
 ### Things the assembler will not do for you
 
@@ -540,8 +553,8 @@ operand is `(Rs1 << 19) | (pre << 18) | imm18`, which is exactly what `decode_ri
 - **Widen an immediate.** `ldi #0x01000000` is an error ("argument is out of range for type
   `i24`"), never a truncation; values between `0x800000` and `0xFFFFFF` assemble and turn
   negative, which §3 and §4 explain. The memory operand has the same trap one bit lower:
-  its window is −131,072 … 131,071, and `artisa.inc` asserts it, so `rmd [r5], #0x20000`
-  is an assembly error rather than a silent `−131072`.
+  its window is −65,536 … 65,535, and `artisa.ruleset.asm` asserts it, so
+  `rmd [r5], #0x10000` is an assembly error rather than a silent `−65,536`.
 - **Provide pseudo-instructions, a stack, or register allocation.** What you write is what
   the machine gets.
 
@@ -598,7 +611,7 @@ never has to distinguish an instruction from a macro and nobody reaches for Shif
 
 | Trap | Raised by |
 | ---- | --------- |
-| `IllegalInstruction` | an unassigned opcode (including `0x00`, and the retired `0xF2`/`0xF3`/`0xF6`–`0xF8`) |
+| `IllegalInstruction` | an unassigned opcode (including `0x00`, and the retired `0xF4`–`0xFD`) |
 | `IllegalOperand` | a shift count above 63 (also a malformed register index, unreachable via the assembler) |
 | `JumpRelativeToBeyondAddress` | never, on the current path: `jump_relative_if` uses `checked_add_signed`, and the 24-bit offset cannot reach past a 64-bit address space |
 | `JumpLinkEmpty` | `rtl` with `LR == 0`: no `jlw`/`jlr` has run, or the link was already spent |
@@ -626,7 +639,7 @@ compare.
 
 A trap ends the run, so a trap cannot be checked *inside* the program that dies of it: an
 example that is supposed to trap documents the state it dies in, and that state is the
-comparison (`misaligned.asm` does exactly this).
+comparison. It needs an image of its own, because nothing after a trap executes.
 
 ```sh
 customasm asm/examples/foo.asm

@@ -74,9 +74,8 @@
 ; jlr wrote it and nothing returns through it.
 ;
 ; Not covered, each needing its own image because a trap ends the run:
-; MisalignedAccess, BusFault, IllegalInstruction and JumpLinkEmpty
-; (misaligned.asm is the model for that shape), the -c instruction budget, and
-; MMIO/stdout, which needs a device and not a dump. Nothing here checks the it
+; MisalignedAccess, BusFault, IllegalInstruction and JumpLinkEmpty, the -c instruction
+; budget, and MMIO/stdout, which needs a device and not a dump. Nothing here checks the it
 ; counter either: no instruction can read it.
 ;
 ; Assemble and run:

@@ -118,7 +118,7 @@ working directory. `*.bin` is gitignored — assemble before the first run, or `
 
 Every example's header states what a run should produce: the bytes on stdout
 (`stdout.asm`, `fileprint.asm`), a marker in the state dump (`validation.asm`, whose `r30`
-reads `0x7FFF` only if all seven tests passed), or a line of check letters (`call.asm`,
+reads `0x7FFF` only if all twelve tests passed), or a line of check letters (`call.asm`,
 which checks itself and prints `123456789AB`). Diffing whichever of those a run prints is
 the only test the project has today.
 

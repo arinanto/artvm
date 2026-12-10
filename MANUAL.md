@@ -1021,8 +1021,9 @@ artvm run fileprint.artim -f hello.txt:rw
 it. Those `.bin` files are gitignored build artifacts, not tracked sources, so generate them
 first — and a stale copy, left over from an older ruleset, fails the test.
 
-The float block (`0x5E`–`0x68`) is newer than `validation.asm`'s last test, so none of those
-eleven opcodes is exercised by it yet.
+The float block (`0x5E`–`0x68`), offset addressing, self-modifying code and the random
+source are all exercised by `validation.asm`. Faults are not: each one needs its own image,
+because the first trap ends the run.
 
 ---
 

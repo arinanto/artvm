@@ -25,15 +25,17 @@ impl std::ops::Index<RegId> for RegFile {
 
     #[inline(always)]
     fn index(&self, reg: RegId) -> &Self::Output {
-        // Masking with 0x1F here lets LLVM elide the bounds check
-        &self.0[(reg.0) as usize]
+        // The mask is redundant -- `RegId::new` already applies it -- but it is
+        // what lets LLVM prove the index is in range and drop the bounds check.
+        // Without it, every operand pays `cmp reg, 0x20; jae` on the hot path.
+        &self.0[(reg.0 & 0x1F) as usize]
     }
 }
 
 impl std::ops::IndexMut<RegId> for RegFile {
     #[inline(always)]
     fn index_mut(&mut self, reg: RegId) -> &mut Self::Output {
-        &mut self.0[(reg.0) as usize]
+        &mut self.0[(reg.0 & 0x1F) as usize]
     }
 }
 

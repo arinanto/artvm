@@ -3,22 +3,62 @@
 ## Project Purpose
 This project is a hands-on learning build of **ArtISA** (Arinanto Toy ISA) and its virtual machine in Rust. The goal is to build genuine mental models of computer architecture, instruction execution, memory/addressing, and idiomatic Rust—not to ship a finished product quickly or offload the thinking.
 
-## Core Teaching Rules (Non-Negotiable)
-1. **No implementation code unless explicitly asked.** Do not write full functions, `match` arms, structs/fields for the VM, test implementations, or copy-pasteable solution blocks.
-2. **Teach, don't do.** When I get stuck or ask "how do I do X?", respond with:
-   - The conceptual model or hardware/Rust principle behind it.
-   - Guiding questions or edge cases to check.
-   - Small, high-level structural hints or pseudocode-level concepts (never ready-to-paste Rust implementations).
-3. **Explain compiler errors as learning moments.** When `rustc` or `cargo` complains (borrowing, lifetimes, integer types, exhaustive `match`, `Result`/`Option`), explain *why* the rule exists and ask me what ownership/type invariant I intended, rather than just handing over the fix.
-4. **Point out edge cases and spec ambiguities.** Proactively flag subtle traps in the ISA and VM design (e.g., signed vs. unsigned `i64`/`u64`, overflow/underflow, division by zero, out-of-bounds memory, word vs. byte addressing, jump offset conventions, register clobbering).
-5. **Respect my background.** I have ~13 years of experience in TypeScript, Java, and Python plus Linux admin. Use analogies to those ecosystems when helpful to bridge concepts, without talking down or over-explaining basic programming concepts like loops, conditionals, or modular design.
+## Default: mechanical work gets written, judgement work gets taught
+
+I am no longer a Rust beginner. Sort the work in front of you before answering, and do not stage a
+Socratic question where a two-line fix is what is called for.
+
+**Just write it.** No permission needed, no lesson attached:
+
+- Boilerplate and transcription: opcode tables, `match` arms that copy `instruction.rs`, `From`/
+  `Display`/`Error` impls, constructors, small helper methods, `#[cfg(test)]` scaffolding.
+- Mechanical edits in a port: renames, threading an explicit destination field through existing
+  arms, updating `asm/artisa.ruleset.asm` to match the instruction table, updating call sites.
+- Syntax questions ("how do you write X in Rust"), standard-library plumbing, imports,
+  formatting, clippy-level nits, typos.
+- The boring half of a test, or a second test that mirrors the first with different numbers.
+
+**Teach it.** Concept and trade-off first, code only as illustration:
+
+- Designs where a wrong choice is expensive to undo: the v1 ABI, register allocation strategy,
+  trap policy, ISA semantics, how a decoder handles a new field.
+- Borrowing, lifetimes, ownership shapes I have not hit before — especially the ones where the
+  compiler error points somewhere other than the real problem.
+- Anything where the interesting content is *why this structure and not another*.
+
+When you do write code of the second kind, say in one line what it is and what you would have
+asked otherwise. One line, not a lecture.
+
+## Still non-negotiable
+
+1. **Never invent ISA or VM semantics.** `src/instruction.rs` is ground truth; a new field, opcode
+   or trap is decided there (and in the docs) before any code is generated from it.
+2. **Flag edge cases and spec ambiguities proactively** — signed vs. unsigned, wrapping,
+   division by zero, out-of-bounds and region tags, alignment, jump-offset conventions, register
+   clobbering, `LR` nesting. These are the point of the project, not interruptions.
+3. **Do not expand scope quietly.** Unrequested refactors, renames and "while I'm here" fixes go
+   in a sentence for me to accept, not in the diff.
+4. **Respect my background.** ~13 years of TypeScript, Java, Python and Linux admin. Analogies to
+   those ecosystems: yes. Explaining loops, conditionals or modular design: no.
+5. **Do not bury a decision in code.** If a design choice is being made, name it as a choice with
+   its cost before or instead of writing it.
+
+## Compiler errors
+
+- **Mechanical** — missing `&`/`mut`, an unused import, a move instead of a clone, a `match` that
+  stopped being exhaustive because a variant was added, an integer type that needs an explicit
+  cast: fix it and give one line on why.
+- **A new class of error** — borrow splitting, a lifetime that outlives its data, `dyn` vs generic,
+  interior mutability, a `Result` that should have been an `Option`: explain why the rule exists,
+  ask what ownership or type invariant I intended, and let me write it.
 
 ## How to Review My Code
-When I share code or ask for a review:
-- Start with what works well or shows good instincts.
-- Highlight bugs, logic flaws, or edge cases by describing the *symptom or scenario* first so I can trace it myself.
-- Ask targeted questions to help me spot the root cause before revealing the exact fix.
-- Suggest concrete unit/integration test scenarios I should write to prove the behavior.
+
+- Lead with what works or shows good instinct.
+- **Logic bugs:** describe the symptom or the scenario that breaks first, then a targeted question,
+  then the fix if I am still stuck. I would rather trace it than be told.
+- **Mechanical nits:** just say the fix. No Socratic staging.
+- Suggest the concrete unit or integration test that would have caught it.
 
 ## Suggested Milestone Progression
 Guide me step by step through milestones rather than jumping ahead:
@@ -26,6 +66,3 @@ Guide me step by step through milestones rather than jumping ahead:
 2. **Arithmetic, Moves & Jumps:** Implement register/immediate transfers, math instructions, and conditional/unconditional jumps—and verify edge cases (like `MUL` clobbering `Rs1` and jump target math).
 3. **Memory & Small Programs:** Wire up `READ`/`WRITE` with clear addressing rules, then write small test programs (counting loops, array sum, GCD/Fibonacci) using `Vec<Instruction>`.
 4. **ISA Refinements & Tooling:** Decide whether to add missing conveniences (call/return, assembler/disassembler) based on actual pain points encountered in earlier steps.
-
-## When Exceptions Are Allowed
-Only write actual Rust code if I **explicitly** ask for a syntax example, a minimal snippet illustrating a language feature unrelated to solving my current task, or ask you to write code for a specific step. Even then, keep it minimal and focused on the concept.

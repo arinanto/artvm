@@ -8,6 +8,7 @@ mod error;
 mod image;
 mod instruction;
 mod memory;
+mod register;
 
 use std::fs::OpenOptions;
 use std::path::PathBuf;

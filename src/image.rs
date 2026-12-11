@@ -38,8 +38,8 @@ use thiserror::Error;
 /// The first eight bytes of every `.artim` file.
 pub const MAGIC: [u8; 8] = *b"ARTISAIM";
 
-/// Container format version, independent of the crate version and of the ISA.
-pub const VERSION: u16 = 1;
+/// Container format version, independent of the crate version but ISA breaking change bump this up.
+pub const VERSION: u16 = 2;
 
 /// Length of a SHA3-256 digest in bytes.
 pub const DIGEST_LEN: usize = 32;

@@ -54,7 +54,7 @@ dependencies = [
 
 [[package]]
 name = "artvm"
-version = "0.5.7"
+version = "2.0.0"
 dependencies = [
  "clap",
  "customasm",

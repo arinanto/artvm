@@ -9,8 +9,9 @@
 //! places write `PC` and both are in the loop, never inside an instruction arm:
 //!
 //!   * `NextStep::Continue` -> `PC += 4`, the fall-through every instruction but
-//!     a taken jump wants. `hlt` is one of them, which is why the dump ends one
-//!     word past the halt.
+//!     a taken jump wants.
+//!   * `NextStep::Halt` -> `PC += 4` and stop. `hlt` returns this, which is why
+//!     the dump ends one word past the halt.
 //!   * `NextStep::Jump(addr)` -> `PC = addr` verbatim. `addr` arrives as an
 //!     absolute byte address, already scaled from a word offset on the relative
 //!     paths. Whether it points at anything sensible is nobody's question here:
@@ -75,7 +76,8 @@ macro_rules! write_mem {
     ($vm:expr, $rpi:expr, $write_fn:ident, $ty:ty) => {{
         let inst = $rpi;
         let addr = $vm.indexed_addr(inst.rs(), inst.pre(), inst.wb(), inst.imm())?;
-        $vm.memory.$write_fn(addr, $vm.registers[inst.rd()] as $ty)?;
+        $vm.memory
+            .$write_fn(addr, $vm.registers[inst.rd()] as $ty)?;
 
         // Only invalidate if the write landed in executable RAM (0x01...)
         if (addr >> 56) == 0x01 {
@@ -114,6 +116,9 @@ enum NextStep {
     Continue,
     /// Continue at this absolute byte address: the loop assigns it to `PC`.
     Jump(u64),
+    /// Stop the run. The loop still adds 4 to `PC` first, so the dump ends one
+    /// word past the `hlt`.
+    Halt,
 }
 
 /// One cache line. `inst` is the packed scalar dispatch form, so a hit copies
@@ -267,15 +272,16 @@ impl<'a> Cpu<'a> {
     /// next. `PC` itself is not touched here: the caller decides, from the
     /// returned `NextStep`, whether to advance it or load a branch target.
     ///
-    /// Precondition: `!self.halted`. `run` checks that before every call, and any
-    /// other driver of `step` has to do the same.
+    /// Precondition: `!self.halted`. `run` guarantees it -- it returns early if
+    /// the flag is set and stops on `hlt` -- and any other driver of `step` has
+    /// to do the same.
     fn step(&mut self) -> Result<NextStep, Trap> {
-        if self.halted {
-            // Unreachable from `run`, which breaks out on the halted flag first.
-            // This catches a driver that steps a halted CPU anyway -- it would
-            // otherwise execute whatever follows the hlt.
-            debug_assert!(!self.halted);
-        }
+        // if self.halted {
+        //     // Unreachable from `run`, which breaks out on the halted flag first.
+        //     // This catches a driver that steps a halted CPU anyway -- it would
+        //     // otherwise execute whatever follows the hlt.
+        //     debug_assert!(!self.halted);
+        // }
 
         let idx = ((self.pc >> 2) as usize) & ICACHE_LEN - 1;
         let inst = if self.icache[idx].addr == self.pc {
@@ -295,15 +301,18 @@ impl<'a> Cpu<'a> {
                 Ok(NextStep::Continue)
             }
             0x02 => {
-                self.registers[inst.rd()] = self.registers[inst.rd()].wrapping_add(inst.imm() as u64);
+                self.registers[inst.rd()] =
+                    self.registers[inst.rd()].wrapping_add(inst.imm() as u64);
                 Ok(NextStep::Continue)
             }
             0x03 => {
-                self.registers[inst.rd()] = self.registers[inst.rd()].wrapping_sub(inst.imm() as u64);
+                self.registers[inst.rd()] =
+                    self.registers[inst.rd()].wrapping_sub(inst.imm() as u64);
                 Ok(NextStep::Continue)
             }
             0x04 => {
-                self.registers[inst.rd()] = self.registers[inst.rd()].wrapping_mul(inst.imm() as u64);
+                self.registers[inst.rd()] =
+                    self.registers[inst.rd()].wrapping_mul(inst.imm() as u64);
                 Ok(NextStep::Continue)
             }
             0x05 => {
@@ -333,7 +342,8 @@ impl<'a> Cpu<'a> {
                 let shift = u32::try_from(inst.imm()).map_err(|_| Trap::IllegalOperand)?;
                 self.registers[inst.rd()] = (self.registers[inst.rd()] as i64)
                     .checked_shr(shift)
-                    .ok_or(Trap::IllegalOperand)? as u64;
+                    .ok_or(Trap::IllegalOperand)?
+                    as u64;
                 Ok(NextStep::Continue)
             }
 
@@ -406,15 +416,18 @@ impl<'a> Cpu<'a> {
                     u32::try_from(self.registers[inst.rs()]).map_err(|_| Trap::IllegalOperand)?;
                 self.registers[inst.rd()] = (self.registers[inst.rd()] as i64)
                     .checked_shr(shift)
-                    .ok_or(Trap::IllegalOperand)? as u64;
+                    .ok_or(Trap::IllegalOperand)?
+                    as u64;
                 Ok(NextStep::Continue)
             }
             0x58 => {
-                self.registers[inst.rd()] = self.registers[inst.rd()].wrapping_add(self.registers[inst.rs()]);
+                self.registers[inst.rd()] =
+                    self.registers[inst.rd()].wrapping_add(self.registers[inst.rs()]);
                 Ok(NextStep::Continue)
             }
             0x59 => {
-                self.registers[inst.rd()] = self.registers[inst.rd()].wrapping_sub(self.registers[inst.rs()]);
+                self.registers[inst.rd()] =
+                    self.registers[inst.rd()].wrapping_sub(self.registers[inst.rs()]);
                 Ok(NextStep::Continue)
             }
             // The four two-result ops: Rs1 is only ever read, Rs2 only ever
@@ -580,7 +593,7 @@ impl<'a> Cpu<'a> {
             0xFE => Ok(NextStep::Continue),
             0xFF => {
                 self.halted = true;
-                Ok(NextStep::Continue)
+                Ok(NextStep::Halt)
             }
             _ => Err(Trap::IllegalInstruction),
         }
@@ -594,18 +607,24 @@ impl<'a> Cpu<'a> {
 
     /// Runs until `hlt` or a fault, executing at most `max_cycle` instructions.
     ///
-    /// `it` is re-armed from `max_cycle` on every call, so two calls get two full
-    /// budgets. The limit is enforced by `step`, which traps once the budget
-    /// reaches zero, so a run executes exactly `max_cycle` instructions and the
-    /// attempt after that fails.
+    /// `cycles` is the budget: it is re-armed to 0 on every call, so two calls
+    /// get two full budgets, and the loop refuses to begin another instruction
+    /// once it reaches `max_cycle`, so a run executes exactly `max_cycle`
+    /// instructions and the attempt after that fails.
     ///
-    /// `cycles` is re-armed alongside `it`, so the counter belongs to the last
-    /// run and not to the lifetime of the machine. It is advanced in the same
-    /// place as the budget, which is what keeps the two in step: a step that
-    /// traps never reaches either decrement, so a faulting instruction is
-    /// fetched but not counted. `Ok(())` still says nothing about consumption;
-    /// the count leaves through the dump.
+    /// The counter also belongs to the last run, not to the lifetime of the
+    /// machine, because it is re-armed here. It is advanced only for an
+    /// instruction that ran to completion, which is why the increment lives in
+    /// the `Ok` arm: a step that traps never reaches it, so a faulting
+    /// instruction is fetched but not counted. `hlt` is counted and then stops
+    /// the loop, so a program that halts exactly on the budget returns `Ok`.
+    /// `Ok(())` still says nothing about consumption; the count leaves through
+    /// the dump.
     pub fn run(&mut self, max_cycle: u64) -> Result<(), VmError> {
+        if self.halted {
+            return Ok(());
+        }
+
         self.cycles = 0;
 
         loop {
@@ -613,32 +632,37 @@ impl<'a> Cpu<'a> {
                 return Err(VmError::MaxAllowedCycleExceeded(self.cycles));
             }
 
-            if self.halted {
-                // hlt wins. Placeholder for the eventual interrupt loop, which
-                // will keep ticking the timer and servicing handlers while the
-                // CPU is halted rather than leaving here.
-                break;
-            }
+            // if self.halted {
+            //     // hlt wins. Placeholder for the eventual interrupt loop, which
+            //     // will keep ticking the timer and servicing handlers while the
+            //     // CPU is halted rather than leaving here.
+            //     break;
+            // }
 
-            if !self.halted {
-                match self.step() {
-                    Ok(next) => match next {
+            match self.step() {
+                Ok(next) => {
+                    // Counted here, not before `step`, so a faulting instruction
+                    // retires nothing; `hlt` is counted, then advances and stops.
+                    self.cycles += 1;
+                    match next {
                         NextStep::Continue => {
                             self.pc += 4; // fall through to the next word
                         }
                         NextStep::Jump(addr) => {
                             self.pc = addr; // absolute byte address, already scaled
                         }
-                    },
-                    Err(trap) => match trap {
-                        // No handler table and no return-to-trap state exist yet,
-                        // so every fault ends the run. When they do, this arm
-                        // becomes a dispatcher instead of a one-way exit.
-                        _ => return Err(VmError::UnrecoverableExecutionError(trap)),
-                    },
+                        NextStep::Halt => {
+                            self.pc += 4; // the dump ends one word past the halt
+                            break;
+                        }
+                    }
                 }
-
-                self.cycles += 1; // kept in step with `it`; a trap retires nothing
+                Err(trap) => match trap {
+                    // No handler table and no return-to-trap state exist yet,
+                    // so every fault ends the run. When they do, this arm
+                    // becomes a dispatcher instead of a one-way exit.
+                    _ => return Err(VmError::UnrecoverableExecutionError(trap)),
+                },
             }
         }
 

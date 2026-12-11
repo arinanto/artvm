@@ -35,7 +35,7 @@ pub trait MmioDevice {
 /// RAM `0x01`, MMIO `0x02`, random source `0xFF`) and the low 56 bits are the
 /// offset inside it. Reads and writes dispatch on the region, so a load and an
 /// instruction fetch take the same path. Only ROM and RAM can be executed from,
-/// though, and that gate is not here: `Cpu::fetch_and_decode` rejects a `PC` at or
+/// though, and that gate is not here: `Cpu::fetch_word` rejects a `PC` at or
 /// above `0x0200_0000_0000_0000` with `Trap::NoExecuteAddress` before this type
 /// is consulted, so MMIO, the random port and every unassigned tag are data-only.
 /// The comparison works because ROM and RAM are the two lowest region tags —

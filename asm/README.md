@@ -29,8 +29,6 @@ decodes to a different instruction, because `decode` is what the VM actually con
 | `r0`–`r31` | 64  | general purpose, all ordinary, all named explicitly by every instruction  |
 | `PC`     | 64    | address of the instruction *being executed*, not the next one             |
 | `LR`     | 64    | link register: 0 when empty, `jlw`/`jlr` write `PC + 4`, `rtl` clears it  |
-| `it`     | 64    | instruction budget for the run; no instruction can read or write it       |
-| halted   | 1     | set by `hlt`, cleared by the driver before a run                          |
 
 All of it is plain `u64`. There is **no accumulator, no flags register, no status word, no
 exception mode and no stack pointer**: signedness is a property of individual instructions

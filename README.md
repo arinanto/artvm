@@ -29,8 +29,8 @@ class, reporting through `r30` in the state dump; and `fileprint.asm` streams a 
 stdout through the `FileMapDevice` and `StdoutDevice` windows, stopping at the first byte
 that is not basic ASCII.
 
-- `Cpu`: `r0`–`r31` (all `u64`, `r31` seeded with the top of RAM), `PC`, `LR`, an interval
-  timer `it` and a halted flag. `step` reads the word at `PC` — bounds-checked,
+- `Cpu`: `r0`–`r31` (all `u64`, `r31` seeded with the top of RAM), `PC`, `LR`, and a
+  `cycles` counter for the run. `step` reads the word at `PC` — bounds-checked,
   little-endian — executes it, and returns `Result<NextStep, Trap>`. `run` commits that
   result: `NextStep::Continue` adds 4 to `PC`, `NextStep::Jump(addr)` loads `addr`
   verbatim. `PC` therefore holds the address of the instruction being executed, never the
@@ -47,7 +47,7 @@ that is not basic ASCII.
   (the `StdoutDevice` in slot 0, a `FileMapDevice` per `-f` after it), and a random source
   at `0xFF` (one 64-bit port at offset 0: every read draws host entropy, a store traps
   `BusFault`). ROM rejects stores with `BusFault`; only the two lowest tags execute —
-  `Cpu::fetch_and_decode` refuses a `PC` at or above `0x0200_0000_0000_0000` with
+  `Cpu::fetch_word` refuses a `PC` at or above `0x0200_0000_0000_0000` with
   `Trap::NoExecuteAddress` *before* it reads, so nothing is fetched, no device is called and
   no entropy is drawn, and MMIO and `0xFF` are data-only. Otherwise a fetch takes the same
   path as a load, and that path also checks alignment: an access must sit on a multiple of
@@ -64,7 +64,7 @@ that is not basic ASCII.
   2), a 4-byte image length and a SHA3-256 of the image, all big-endian, then the flat ROM
   image. The loader validates all four before returning a byte.
 - `main` is two subcommands. `artvm run IMAGE [-f PATH[:rw]] [-c N]` loads a packed image,
-  attaches devices, unpauses, runs under the budget, then prints `Cpu`. `artvm asm SOURCE
+  attaches devices, runs under the budget, then prints `Cpu`. `artvm asm SOURCE
   [-o PATH] [--run]` assembles and either writes the image or runs it immediately. A
   completed run prints the dump and exits 0; a trap prints the dump, then the `VmError`'s
   `Display` on stderr behind a `VM Error -> ` prefix, and exits 1; a usage error exits 2,
@@ -81,7 +81,7 @@ Starting ArtVM on /tmp/call.artim (340 byte image)...
 
 
 ----- Final CPU State -----
-CPU State | PC: 0x00000084 (132) | LR: 0x0000000000000000 | Cycles: 81 | Halted: true
+CPU State | PC: 0x00000084 (132) | LR: 0x0000000000000000 | Cycles: 81
  R0 : 0x0200000000000000 | R1 : 0x0000000000000000 | R2 : 0x00000000000000ac | R3 : 0x0000000000000000
  R4 : 0x0000000000000000 | R5 : 0x0000000000000000 | R6 : 0x0000000000000000 | R7 : 0x0000000000000018
  R8 : 0x0000000000000000 | R9 : 0x000000000000000a | R10: 0x0000000000000000 | R11: 0x0000000000000000
@@ -92,8 +92,8 @@ CPU State | PC: 0x00000084 (132) | LR: 0x0000000000000000 | Cycles: 81 | Halted:
  R28: 0x0000000000000000 | R29: 0x0000000000000000 | R30: 0x0000000000000000 | R31: 0x0100000010000000
 ```
 
-`PC` is one word past the `hlt` because `hlt` is an ordinary `Continue` and the loop
-advances `PC` after it. `LR` is 0 because `rtl` spent the last link and cleared it. The
+`PC` is one word past the `hlt` because `hlt` returns `NextStep::Halt` and the loop
+adds 4 to `PC` before stopping. `LR` is 0 because `rtl` spent the last link and cleared it. The
 frame arithmetic is visible in the registers: `r20` is the empty-stack mark exactly as
 `Cpu::new` seeded `r31` (`top_of_ram`), `r21` is the frame slot one 8-byte word below it,
 and `r31` is back on the mark after the epilogue's `rlr [r31], #8`. `r9` is the last check
@@ -304,24 +304,25 @@ Semantics that are decided now, and easy to get wrong:
   read through the same region-tagged path as a load, so the PC may point into region `0x01`
   and self-modifying code works — a store into RAM invalidates the instruction cache for the
   bytes it covers, which is what makes a rewritten word re-decode. Everything else is
-  data-only: `Cpu::fetch_and_decode` rejects a `PC` at or above `0x0200_0000_0000_0000` with
+  data-only: `Cpu::fetch_word` rejects a `PC` at or above `0x0200_0000_0000_0000` with
   `Trap::NoExecuteAddress` before the word is read.
 - **Region `0xFF` is a source, not storage.** Offset 0 is the only address it answers, at
   any width, and every read draws fresh bytes from the host's OS entropy source. Reads do
   not address: two reads of the same address never agree, and a `rmb` there is unrelated to
   the `rmd` before it. There is no seed, so no program that reads `0xFF` is reproducible.
-- **A step either advances or branches, never both.** `NextStep::Continue` adds 4 to `PC`,
-  `NextStep::Jump(addr)` assigns it, and nothing else writes `PC` — no `-4` compensation
+- **A step advances, branches, or stops, never more than one.** `NextStep::Continue`
+  adds 4 to `PC`, `NextStep::Jump(addr)` assigns it, `NextStep::Halt` adds 4 and ends the
+  run, and nothing else writes `PC` — no `-4` compensation
   anywhere. A branch is not a state-free step, though: `jlw`/`jlr` write `LR` before
   returning their branch, `rtl` clears it, and every memory instruction writes its address
   register. A taken jump is `Ok`, not a `Trap`, with the `rtl`/`JumpLinkEmpty` exception.
-- **`it` is the budget, and it is spent per instruction.** `run(max_cycle)` arms it, `step`
-  refuses to begin a cycle once it reaches 0 (`Trap::MaxAllowedCycleExceeded`), and `run`
-  spends one tick per instruction — branches included, so an infinite loop is caught rather
-  than escaped. No instruction can read or write it, and each `run` call re-arms it. What a
-  run spent is counted alongside it and printed as `Cycles` in the dump; a trapping
-  instruction is fetched but never counted, because both counters advance in the same place
-  and only after a successful step.
+- **The budget is the retired-instruction count.** `run(max_cycle)` re-arms `cycles = 0`,
+  refuses to begin another instruction once it reaches `max_cycle`
+  (`Trap::MaxAllowedCycleExceeded`), and counts one tick per instruction that ran, branches
+  and `hlt` included — so an infinite loop is caught rather than escaped. No instruction can
+  read or write the counter, and each `run` call re-arms it. A trapping instruction is
+  fetched but never counted, because the increment sits in the success arm, and the same
+  count is printed as `Cycles` in the dump.
 
 ## Open work
 

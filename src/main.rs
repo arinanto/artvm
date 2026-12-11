@@ -262,10 +262,6 @@ fn execute(rom: &[u8], max_cycles: u64, files: &[FileArg]) -> ExitCode {
     };
     let mut cpu = Cpu::new(&mut memory);
 
-    // The budget is re-armed by `run` on every call, so this is a per-run limit
-    // rather than a lifetime one; the caller picks it.
-    cpu.unpause();
-
     match cpu.run(max_cycles) {
         Ok(()) => {
             println!("{cpu}\n");

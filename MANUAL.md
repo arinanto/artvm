@@ -92,7 +92,7 @@ Hello, ArtISA!
 
 
 ----- Final CPU State -----
-CPU State | PC: 0x00000020 (32) | LR: 0x0000000000000000 | Cycles: 66 | Halted: true
+CPU State | PC: 0x00000020 (32) | LR: 0x0000000000000000 | Cycles: 66
  R0 : 0x0200000000000000 | R1 : 0x0000000000000000 | R2 : 0x0000000000000030 | R3 : 0x0000000000000000
  ...
  R31: 0x0100000010000000
@@ -164,8 +164,8 @@ Options:
 - `-c/--max-cycles` is a **per-run** budget of instructions, not a time limit. It is
   re-armed on every run, so two runs get two budgets. Exactly `max_cycle` instructions may
   execute; the next attempt traps `MaxAllowedCycleExceeded`. `-c 0` is legal: nothing
-  executes, the dump shows the state an image loads into (`PC: 0x00000000`, `Cycles: 0`,
-  `Halted: false`), and the run exits 1 with that trap. `hlt` still ends a run early.
+  executes, the dump shows the state an image loads into (`PC: 0x00000000`, `Cycles: 0`),
+  and the run exits 1 with that trap. `hlt` still ends a run early.
 - `-f/--file` attaches a host file as a device. Slot 0 is always stdout, so the first `-f`
   becomes slot 1, the second slot 2, and so on **in command-line order** — reordering `-f`
   changes what the program sees.
@@ -249,7 +249,6 @@ label in the source is a byte offset into the image and also a valid address (§
 | `r0`–`r31` | 64    | general-purpose registers; the only operands instructions can name  |
 | `PC`       | 64    | address of the instruction **being executed**, not the next one     |
 | `LR`       | 64    | one link slot: 0 means empty, linking jumps write `PC + 4`          |
-| halted     | 1     | set by `hlt`                                                        |
 | budget     | 64    | instructions left in this run; no instruction can read or write it  |
 
 There is no accumulator either: every instruction names its destination, so nothing is
@@ -953,7 +952,7 @@ that case never has to distinguish an instruction from a macro.
 ### 10.1 Reading the dump
 
 ```
-CPU State | PC: 0x00000020 (32) | LR: 0x0000000000000000 | Cycles: 66 | Halted: true
+CPU State | PC: 0x00000020 (32) | LR: 0x0000000000000000 | Cycles: 66
  R0 : 0x0200000000000000 | R1 : 0x0000000000000038 | ...
 ```
 
@@ -967,7 +966,8 @@ CPU State | PC: 0x00000020 (32) | LR: 0x0000000000000000 | Cycles: 66 | Halted: 
 - Every register is 64-bit hex. Negative values wear their two's-complement form, so `-1`
   reads `0xffffffffffffffff`. There is no accumulator column, because there is no
   accumulator.
-- `Halted: false` means the run ended on something other than `hlt` — a trap or the budget.
+- A run that ends on something other than `hlt` — a trap or the budget — exits non-zero and
+  prints a `VM Error ->` line on stderr; the dump still shows how far it got.
 - There is no `SP` column, because there is no `SP`. `r31` is only a convention.
 
 A trap prints the dump on stdout, then one line on stderr:
@@ -1034,7 +1034,7 @@ no longer necessary.
 ### 10.5 Debug recipes
 
 - **Inspect the loaded state:** `artvm run prog.artim -c 0` executes nothing and dumps
-  `PC: 0`, `Cycles: 0`, `Halted: false`. Useful when you suspect the image itself.
+  `PC: 0`, `Cycles: 0`. Useful when you suspect the image itself.
 - **Cut a run short:** `-c N` with a small `N`, then read the dump. This is the only
   breakpoint the toolchain has.
 - **Report through registers:** `validation.asm` writes a code to `r30` and halts; the dump
@@ -1075,9 +1075,10 @@ tracked sources, so generate them first with `artvm asm <source>` — and a stal
 over from an older ruleset, fails the test.
 
 `tests/cli.rs` covers the other half of an example's contract: it runs `validation.asm`
-through `artvm asm --run` and asserts the pass marker in the dump, `r30 = 0x7FFF` after a
-`Halted: true`. Exit code alone would not do, because a failed test also ends in `hlt` and
-also exits 0.
+through `artvm asm --run` and asserts the pass marker in the dump, `r30 = 0x7FFF`, on a
+successful exit. The exit status already proves the run reached `hlt` (a trap or the budget
+exits non-zero), but a failed test also ends in `hlt` and exits 0, so the marker is the
+signal.
 
 The float block (`0x5E`–`0x68`), offset addressing, self-modifying code and the random
 source are all exercised by `validation.asm`. Faults are not: each one needs its own image,

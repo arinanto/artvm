@@ -136,7 +136,6 @@ pub struct Cpu<'a> {
     pc: u64,                // Program Counter: address of the instruction being executed
     lr: u64,                // Link register: 0 when empty, jlw/jlr write PC+4, rtl erases it
     cycles: u64,            // Instructions retired by the last run(), for the dump
-    halted: bool,           // Set by hlt, cleared only by unpause()
 }
 
 impl<'a> Cpu<'a> {
@@ -149,7 +148,6 @@ impl<'a> Cpu<'a> {
             pc: 0,  // Program Counter: address of the instruction being executed
             lr: 0,  // no pending link; 0 is unreachable as a real jlw/jlr link
             cycles: 0, // counted by run(); also unreachable from bytecode
-            halted: true, // init stays halted until the caller unpauses it
         }
     }
 
@@ -272,9 +270,8 @@ impl<'a> Cpu<'a> {
     /// next. `PC` itself is not touched here: the caller decides, from the
     /// returned `NextStep`, whether to advance it or load a branch target.
     ///
-    /// Precondition: `!self.halted`. `run` guarantees it -- it returns early if
-    /// the flag is set and stops on `hlt` -- and any other driver of `step` has
-    /// to do the same.
+    /// `run` stops on `NextStep::Halt`, so it never calls `step` again after
+    /// `hlt`; any other driver owns the same rule.
     fn step(&mut self) -> Result<NextStep, Trap> {
         let idx = ((self.pc >> 2) as usize) & ICACHE_LEN - 1;
         let inst = if self.icache[idx].addr == self.pc {
@@ -657,19 +654,10 @@ impl<'a> Cpu<'a> {
             // nop
             0xFE => Ok(NextStep::Continue),
             // hlt
-            0xFF => {
-                self.halted = true;
-                Ok(NextStep::Halt)
-            }
+            0xFF => Ok(NextStep::Halt),
             // unassigned opcode
             _ => Err(Trap::IllegalInstruction),
         }
-    }
-
-    /// Clears the halted flag. `init` leaves the CPU halted so the caller can
-    /// inspect or re-image state before the first instruction runs.
-    pub fn unpause(&mut self) {
-        self.halted = false;
     }
 
     /// Runs until `hlt` or a fault, executing at most `max_cycle` instructions.
@@ -688,10 +676,6 @@ impl<'a> Cpu<'a> {
     /// `Ok(())` still says nothing about consumption; the count leaves through
     /// the dump.
     pub fn run(&mut self, max_cycle: u64) -> Result<(), VmError> {
-        if self.halted {
-            return Ok(());
-        }
-
         self.cycles = 0;
 
         loop {
@@ -731,7 +715,7 @@ impl<'a> Cpu<'a> {
 }
 
 impl<'a> fmt::Display for Cpu<'a> {
-    /// The dump order is PC, LR, cycles, halted, then the register file. `LR`
+    /// The dump order is PC, LR, cycles, then the register file. `LR`
     /// sits next to `PC` because it is the other pointer the machine owns, and
     /// reading the two together is what makes a control-flow fault legible: `LR`
     /// of 0 on a return names the missing link without decoding a single
@@ -743,8 +727,8 @@ impl<'a> fmt::Display for Cpu<'a> {
         println!("\n\n----- Final CPU State -----");
         writeln!(
             f,
-            "CPU State | PC: {:#010x} ({}) | LR: {:#018x} | Cycles: {} | Halted: {}",
-            self.pc, self.pc, self.lr, self.cycles, self.halted
+            "CPU State | PC: {:#010x} ({}) | LR: {:#018x} | Cycles: {}",
+            self.pc, self.pc, self.lr, self.cycles
         )?;
 
         for (i, chunk) in self.registers.chunks(4).enumerate() {
@@ -794,7 +778,6 @@ start:
 
         let mut memory = Memory::new(&rom, 4096, Vec::new()).unwrap();
         let mut cpu = Cpu::new(&mut memory);
-        cpu.unpause();
         let result = cpu.run(max_cycle);
         (result, cpu.cycles, cpu.to_string())
     }

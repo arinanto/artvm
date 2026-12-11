@@ -36,10 +36,9 @@ fn validation_example_passes_through_asm_run() {
         "artvm asm --run failed ({}):\nstdout:\n{stdout}\nstderr:\n{stderr}",
         output.status
     );
-    assert!(
-        stdout.contains("Halted: true"),
-        "validation.asm stopped before `hlt`; dump says:\n{stdout}\nstderr:\n{stderr}"
-    );
+    // `run` returns `Ok` only on `NextStep::Halt` (a trap or the budget exits
+    // non-zero), so a successful status already means `hlt` was reached; `r30`
+    // then says whether every test passed.
     assert!(
         stdout.contains("R30: 0x0000000000007fff"),
         "validation.asm did not reach the pass marker; dump says:\n{stdout}\nstderr:\n{stderr}"

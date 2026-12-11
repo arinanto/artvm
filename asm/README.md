@@ -1,5 +1,12 @@
 # ArtISA — developer documentation
 
+> **Stale during the v2 port.** The encoding below describes ArtISA **v0**, which is what
+> `main` runs. The v2 port gives every instruction an explicit destination, collapses
+> `lda`/`sta` into `mov rd, rs`, and narrows the immediate fields to pay for it — 24 to 19
+> bits for immediates, 17 to 12 for memory offsets. `FUTURE.md` at the repository root is the
+> design record for that work. On this branch `src/instruction.rs` is the ground truth and
+> `artisa.ruleset.asm` is transcribed from it afterwards, never ahead of it.
+
 The ISA itself: encoding, instruction semantics, memory model, control flow, and how
 to write and assemble it. For the VM's Rust internals, the CLI and the project's
 history, see the [root README](../README.md).

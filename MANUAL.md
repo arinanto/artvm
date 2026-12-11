@@ -1,5 +1,13 @@
 # ArtISA & ArtVM — User Manual
 
+> **Stale: the v2 port is in progress.** This document describes ArtISA **v0**, which is what
+> `main` still runs. The v2 port is removing the implicit accumulator — every instruction gains
+> an explicit destination, `lda` and `sta` collapse into one `mov rd, rs`, and the immediate
+> widths shrink to pay for it. [`FUTURE.md`](FUTURE.md) is the design record and the truth for
+> v2; on this branch `src/instruction.rs` is the truth for encoding. The prose below is updated
+> only after the port reaches parity, so treat every encoding table, opcode map and code sample
+> here as v0 until this notice is gone.
+
 For people who **write ArtISA programs** and run them on the `artvm` binary. It covers the
 toolchain you drive, the machine you program, the memory map, the two MMIO devices, the
 assembler's rules, and how to read a failure. It does not explain how the VM is built: that

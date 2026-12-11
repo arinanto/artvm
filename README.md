@@ -1,5 +1,12 @@
 # ArtISA & ArtVM
 
+> **Stale where it describes the ISA: the v2 port is in progress.** `main` still runs ArtISA
+> **v0**, which is what the tables and the "ISA at a glance" section below describe. The v2
+> port removes the implicit accumulator: explicit destinations everywhere, `lda` and `sta`
+> collapsed into one `mov rd, rs`, and narrower immediates. [`FUTURE.md`](FUTURE.md) is the
+> design record for that work. The VM, the memory model and the device layer are not changing
+> in the port; the instruction encoding is.
+
 A toy ISA and its virtual machine, written in Rust as a hands-on study of instruction
 encoding, machine state, and the execution loop. Learning project, not a product.
 

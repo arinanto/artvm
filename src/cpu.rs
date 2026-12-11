@@ -276,13 +276,6 @@ impl<'a> Cpu<'a> {
     /// the flag is set and stops on `hlt` -- and any other driver of `step` has
     /// to do the same.
     fn step(&mut self) -> Result<NextStep, Trap> {
-        // if self.halted {
-        //     // Unreachable from `run`, which breaks out on the halted flag first.
-        //     // This catches a driver that steps a halted CPU anyway -- it would
-        //     // otherwise execute whatever follows the hlt.
-        //     debug_assert!(!self.halted);
-        // }
-
         let idx = ((self.pc >> 2) as usize) & ICACHE_LEN - 1;
         let inst = if self.icache[idx].addr == self.pc {
             self.icache[idx].inst
@@ -296,25 +289,31 @@ impl<'a> Cpu<'a> {
         };
 
         match inst.op() {
+            // --- Immediate ALU: rd, imm19 ---
+            // ldi rd, #imm                     rd = sign-extended immediate
             0x01 => {
                 self.registers[inst.rd()] = inst.imm() as u64;
                 Ok(NextStep::Continue)
             }
+            // addi rd, #imm                    rd wrapping_add imm
             0x02 => {
                 self.registers[inst.rd()] =
                     self.registers[inst.rd()].wrapping_add(inst.imm() as u64);
                 Ok(NextStep::Continue)
             }
+            // subi rd, #imm                    rd wrapping_sub imm
             0x03 => {
                 self.registers[inst.rd()] =
                     self.registers[inst.rd()].wrapping_sub(inst.imm() as u64);
                 Ok(NextStep::Continue)
             }
+            // muli rd, #imm                    rd wrapping_mul imm
             0x04 => {
                 self.registers[inst.rd()] =
                     self.registers[inst.rd()].wrapping_mul(inst.imm() as u64);
                 Ok(NextStep::Continue)
             }
+            // divi rd, #imm                    signed; 0 divisor -> 0
             0x05 => {
                 if inst.imm() == 0 {
                     self.registers[inst.rd()] = 0 // AArch64 style zero on div by zero
@@ -324,6 +323,7 @@ impl<'a> Cpu<'a> {
                 }
                 Ok(NextStep::Continue)
             }
+            // shli rd, #imm                    rd <<= imm
             0x06 => {
                 let shift = u32::try_from(inst.imm()).map_err(|_| Trap::IllegalOperand)?;
                 self.registers[inst.rd()] = self.registers[inst.rd()]
@@ -331,6 +331,7 @@ impl<'a> Cpu<'a> {
                     .ok_or(Trap::IllegalOperand)?;
                 Ok(NextStep::Continue)
             }
+            // shri rd, #imm                    rd >>= imm, logical
             0x07 => {
                 let shift = u32::try_from(inst.imm()).map_err(|_| Trap::IllegalOperand)?;
                 self.registers[inst.rd()] = self.registers[inst.rd()]
@@ -338,6 +339,7 @@ impl<'a> Cpu<'a> {
                     .ok_or(Trap::IllegalOperand)?;
                 Ok(NextStep::Continue)
             }
+            // shrsi rd, #imm                   rd >>= imm, arithmetic
             0x08 => {
                 let shift = u32::try_from(inst.imm()).map_err(|_| Trap::IllegalOperand)?;
                 self.registers[inst.rd()] = (self.registers[inst.rd()] as i64)
@@ -347,54 +349,84 @@ impl<'a> Cpu<'a> {
                 Ok(NextStep::Continue)
             }
 
+            // --- Conditional jumps: rs, imm19 word offset ---
+            // jez rs, target                   if rs == 0
             0x20 => self.jump_relative_if(self.registers[inst.rd()] == 0, inst.imm()),
+            // jnz rs, target                   if rs != 0
             0x21 => self.jump_relative_if(self.registers[inst.rd()] != 0, inst.imm()),
+            // jgz rs, target                   if rs > 0, signed
             0x22 => self.jump_relative_if(self.register_i64(inst.rd()) > 0, inst.imm()),
+            // jlz rs, target                   if rs < 0, signed
             0x23 => self.jump_relative_if(self.register_i64(inst.rd()) < 0, inst.imm()),
+
+            // --- Unconditional jumps: imm24 word offset ---
+            // jmp target                       imm24 word offset
             0x24 => self.jump_relative_if(true, inst.imm()),
+            // jlw target                       LR = PC + 4, then jump
             0x25 => {
                 self.lr = self.pc + 4; // Next instruction address before the jump
                 self.jump_relative_if(true, inst.imm())
             }
 
+            // --- Memory: rd/src, rs, pre, wb, imm12 ---
+            // rmb  rd, [rs, ...]               byte, zero-extended
             0x30 => read_mem!(self, inst, read_byte, u64::from),
+            // rmbs rd, [rs, ...]               byte, sign-extended
             0x31 => read_mem!(self, inst, read_byte, |d| i64::from(d as i8) as u64),
+            // rmh  rd, [rs, ...]               half, zero-extended
             0x32 => read_mem!(self, inst, read_half, u64::from),
+            // rmhs rd, [rs, ...]               half, sign-extended
             0x33 => read_mem!(self, inst, read_half, |d| i64::from(d as i16) as u64),
+            // rmw  rd, [rs, ...]               word, zero-extended
             0x34 => read_mem!(self, inst, read_word, u64::from),
+            // rmws rd, [rs, ...]               word, sign-extended
             0x35 => read_mem!(self, inst, read_word, |d| i64::from(d as i32) as u64),
+            // rmd  rd, [rs, ...]               double
             0x36 => read_mem!(self, inst, read_double, u64::from),
+            // wmb  [rs, ...], src              low 8 bits
             0x37 => write_mem!(self, inst, write_byte, u8),
+            // wmh  [rs, ...], src              low 16 bits
             0x38 => write_mem!(self, inst, write_half, u16),
+            // wmw  [rs, ...], src              low 32 bits
             0x39 => write_mem!(self, inst, write_word, u32),
+            // wmd  [rs, ...], src              double
             0x3A => write_mem!(self, inst, write_double, u64),
 
+            // --- Register jumps: rs ---
+            // jtr rs                           jump to byte address in rs
             0x40 => {
                 let target = self.registers[inst.rd()];
                 Ok(NextStep::Jump(target))
             }
+            // jlr rs                           LR = PC + 4, jump to rs
             0x41 => {
                 let target = self.registers[inst.rd()];
                 self.lr = self.pc + 4; // Next instruction address before the jump
                 Ok(NextStep::Jump(target))
             }
 
+            // --- Register ALU: rd, rs; the two-result ops add rs2 ---
+            // mov rd, rs
             0x51 => {
                 self.registers[inst.rd()] = self.registers[inst.rs()];
                 Ok(NextStep::Continue)
             }
+            // and rd, rs
             0x52 => {
                 self.registers[inst.rd()] &= self.registers[inst.rs()];
                 Ok(NextStep::Continue)
             }
+            // or  rd, rs
             0x53 => {
                 self.registers[inst.rd()] |= self.registers[inst.rs()];
                 Ok(NextStep::Continue)
             }
+            // xor rd, rs
             0x54 => {
                 self.registers[inst.rd()] ^= self.registers[inst.rs()];
                 Ok(NextStep::Continue)
             }
+            // shl rd, rs                       rs is the count, 0..=63
             0x55 => {
                 let shift =
                     u32::try_from(self.registers[inst.rs()]).map_err(|_| Trap::IllegalOperand)?;
@@ -403,6 +435,7 @@ impl<'a> Cpu<'a> {
                     .ok_or(Trap::IllegalOperand)?;
                 Ok(NextStep::Continue)
             }
+            // shr rd, rs                       logical
             0x56 => {
                 let shift =
                     u32::try_from(self.registers[inst.rs()]).map_err(|_| Trap::IllegalOperand)?;
@@ -411,6 +444,7 @@ impl<'a> Cpu<'a> {
                     .ok_or(Trap::IllegalOperand)?;
                 Ok(NextStep::Continue)
             }
+            // shrs rd, rs                      arithmetic
             0x57 => {
                 let shift =
                     u32::try_from(self.registers[inst.rs()]).map_err(|_| Trap::IllegalOperand)?;
@@ -420,11 +454,13 @@ impl<'a> Cpu<'a> {
                     as u64;
                 Ok(NextStep::Continue)
             }
+            // add rd, rs
             0x58 => {
                 self.registers[inst.rd()] =
                     self.registers[inst.rd()].wrapping_add(self.registers[inst.rs()]);
                 Ok(NextStep::Continue)
             }
+            // sub rd, rs
             0x59 => {
                 self.registers[inst.rd()] =
                     self.registers[inst.rd()].wrapping_sub(self.registers[inst.rs()]);
@@ -433,6 +469,7 @@ impl<'a> Cpu<'a> {
             // The four two-result ops: Rs1 is only ever read, Rs2 only ever
             // written. The operand is hoisted into a local before anything is
             // stored, which is what makes `rs1 == rs2` legal and well defined.
+            // mul rd, rs1, rs2                 rd = low half, rs2 = high half
             0x5A => {
                 let rs2 = inst.rs2();
                 let rhs = self.registers[inst.rs()] as u128;
@@ -441,6 +478,7 @@ impl<'a> Cpu<'a> {
                 self.registers[rs2] = (prod >> 64) as u64;
                 Ok(NextStep::Continue)
             }
+            // muls rd, rs1, rs2                signed, two results
             0x5B => {
                 let rs2 = inst.rs2();
                 let lhs = (self.registers[inst.rd()] as i64) as i128;
@@ -450,6 +488,7 @@ impl<'a> Cpu<'a> {
                 self.registers[rs2] = (bits >> 64) as u64;
                 Ok(NextStep::Continue)
             }
+            // div rd, rs1, rs2                 rd = quotient, rs2 = remainder
             0x5C => {
                 let rs2 = inst.rs2();
                 let divisor = self.registers[inst.rs()];
@@ -463,6 +502,7 @@ impl<'a> Cpu<'a> {
                 }
                 Ok(NextStep::Continue)
             }
+            // divs rd, rs1, rs2                signed, two results
             0x5D => {
                 let rs2 = inst.rs2();
                 let divisor = self.registers[inst.rs()] as i64;
@@ -476,45 +516,55 @@ impl<'a> Cpu<'a> {
                 }
                 Ok(NextStep::Continue)
             }
+
+            // --- Float: rd, rs (the compares take rs2) ---
+            // fcld  rd, rs                     int -> float bits
             0x5E => {
                 let float_val = self.registers[inst.rs()] as f64;
                 self.registers[inst.rd()] = float_val.to_bits();
                 Ok(NextStep::Continue)
             }
+            // fclsd rd, rs                     signed int -> float bits
             0x5F => {
                 let int_val = self.registers[inst.rs()] as i64;
                 let float_val = int_val as f64;
                 self.registers[inst.rd()] = Self::f64_to_canon_bits(float_val);
                 Ok(NextStep::Continue)
             }
+            // fcdl  rd, rs                     float bits -> int
             0x60 => {
                 let float_val = f64::from_bits(self.registers[inst.rs()]);
                 self.registers[inst.rd()] = float_val as u64;
                 Ok(NextStep::Continue)
             }
+            // fcdls rd, rs                     float bits -> signed int
             0x61 => {
                 let float_val = f64::from_bits(self.registers[inst.rs()]);
                 self.registers[inst.rd()] = (float_val as i64) as u64;
                 Ok(NextStep::Continue)
             }
+            // feq rd, rs1, rs2
             0x62 => {
                 let lhs = f64::from_bits(self.registers[inst.rs()]);
                 let rhs = f64::from_bits(self.registers[inst.rs2()]);
                 self.registers[inst.rd()] = u64::from(lhs == rhs);
                 Ok(NextStep::Continue)
             }
+            // flt rd, rs1, rs2
             0x63 => {
                 let lhs = f64::from_bits(self.registers[inst.rs()]);
                 let rhs = f64::from_bits(self.registers[inst.rs2()]);
                 self.registers[inst.rd()] = u64::from(lhs < rhs);
                 Ok(NextStep::Continue)
             }
+            // fle rd, rs1, rs2
             0x64 => {
                 let lhs = f64::from_bits(self.registers[inst.rs()]);
                 let rhs = f64::from_bits(self.registers[inst.rs2()]);
                 self.registers[inst.rd()] = u64::from(lhs <= rhs);
                 Ok(NextStep::Continue)
             }
+            // fadd rd, rs
             0x65 => {
                 let lhs = f64::from_bits(self.registers[inst.rd()]);
                 let rhs = f64::from_bits(self.registers[inst.rs()]);
@@ -522,6 +572,7 @@ impl<'a> Cpu<'a> {
                 self.registers[inst.rd()] = Self::f64_to_canon_bits(res);
                 Ok(NextStep::Continue)
             }
+            // fsub rd, rs
             0x66 => {
                 let lhs = f64::from_bits(self.registers[inst.rd()]);
                 let rhs = f64::from_bits(self.registers[inst.rs()]);
@@ -529,6 +580,7 @@ impl<'a> Cpu<'a> {
                 self.registers[inst.rd()] = Self::f64_to_canon_bits(res);
                 Ok(NextStep::Continue)
             }
+            // fmul rd, rs
             0x67 => {
                 let lhs = f64::from_bits(self.registers[inst.rd()]);
                 let rhs = f64::from_bits(self.registers[inst.rs()]);
@@ -536,6 +588,7 @@ impl<'a> Cpu<'a> {
                 self.registers[inst.rd()] = Self::f64_to_canon_bits(res);
                 Ok(NextStep::Continue)
             }
+            // fdiv rd, rs
             0x68 => {
                 let lhs = f64::from_bits(self.registers[inst.rd()]);
                 let rhs = f64::from_bits(self.registers[inst.rs()]);
@@ -544,19 +597,24 @@ impl<'a> Cpu<'a> {
                 Ok(NextStep::Continue)
             }
 
+            // --- LR ops ---
+            // llr rs                           LR = rs
             0xE0 => {
                 self.lr = self.registers[inst.rd()];
                 Ok(NextStep::Continue)
             }
+            // slr rd                           rd = LR
             0xE1 => {
                 self.registers[inst.rd()] = self.lr;
                 Ok(NextStep::Continue)
             }
+            // rlr rd, [rs, ...]                LR = mem double
             0xE2 => {
                 let addr = self.indexed_addr(inst.rd(), inst.pre(), inst.wb(), inst.imm())?;
                 self.lr = self.memory.read_double(addr)?;
                 Ok(NextStep::Continue)
             }
+            // wlr [rs, ...], LR                mem double = LR
             0xE3 => {
                 let addr = self.indexed_addr(inst.rd(), inst.pre(), inst.wb(), inst.imm())?;
                 self.memory.write_double(addr, self.lr)?;
@@ -568,19 +626,25 @@ impl<'a> Cpu<'a> {
                 Ok(NextStep::Continue)
             }
 
+            // --- Single register ---
+            // zero rd
             0xF0 => {
                 self.registers[inst.rd()] = 0;
                 Ok(NextStep::Continue)
             }
+            // not rd
             0xF1 => {
                 self.registers[inst.rd()] = !self.registers[inst.rd()];
                 Ok(NextStep::Continue)
             }
+            // lpc rd                           rd = PC of this lpc
             0xF2 => {
                 self.registers[inst.rd()] = self.pc;
                 Ok(NextStep::Continue)
             }
 
+            // --- Zero-operand ---
+            // rtl                              jump to LR and clear it
             0xF3 => {
                 if self.lr > 0 {
                     let target = self.lr;
@@ -590,11 +654,14 @@ impl<'a> Cpu<'a> {
                     Err(Trap::JumpLinkEmpty)
                 }
             }
+            // nop
             0xFE => Ok(NextStep::Continue),
+            // hlt
             0xFF => {
                 self.halted = true;
                 Ok(NextStep::Halt)
             }
+            // unassigned opcode
             _ => Err(Trap::IllegalInstruction),
         }
     }
@@ -631,13 +698,6 @@ impl<'a> Cpu<'a> {
             if self.cycles >= max_cycle {
                 return Err(VmError::MaxAllowedCycleExceeded(self.cycles));
             }
-
-            // if self.halted {
-            //     // hlt wins. Placeholder for the eventual interrupt loop, which
-            //     // will keep ticking the timer and servicing handlers while the
-            //     // CPU is halted rather than leaving here.
-            //     break;
-            // }
 
             match self.step() {
                 Ok(next) => {

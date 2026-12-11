@@ -1,11 +1,17 @@
-# FUTURE.md — ArtISA v1 and the compiler
+# FUTURE.md — ArtISA v2 and the compiler
 
 Decision record and design notes for what comes after `artvm 0.5.x`. Written 11-12-2026,
 after two weeks of building the ISA, the VM and three working assembly harnesses.
 
 **Status: nothing in this document is implemented.** The v0 design described in `README.md`,
-`MANUAL.md` and `asm/README.md` is frozen and remains the truth for `main` until v1 reaches
+`MANUAL.md` and `asm/README.md` is frozen and remains the truth for `main` until v2 reaches
 parity.
+
+**Numbering.** `main` runs ArtISA **v0**, the accumulator machine, and the `.artim` container
+format is version 1. The fork is called **v2** and not v1 because 1 is already spoken for by
+that container version, and one number doing two jobs is how a reader ends up debugging the
+wrong layer. Whether a v2 image bumps the container version to 2 or carries a separate
+`isa_version` field is still open — see §11.
 
 ---
 
@@ -13,13 +19,13 @@ parity.
 
 | # | Decision | Status |
 | - | -------- | ------ |
-| D1 | ArtISA v1 removes the implicit accumulator. Every instruction names its destination. | decided |
+| D1 | ArtISA v2 removes the implicit accumulator. Every instruction names its destination. | decided |
 | D2 | 32 general registers `r0`–`r31` and nothing else; `r31` is the stack pointer **by convention**, exactly as today. No register is hardwired. The `rN` spelling stands — no `xN` rename. | decided |
-| D3 | The v1 encoding is a 1-to-1 port of v0 semantics. **No new instructions, no new features, no new semantics** in the port. | decided |
+| D3 | The v2 encoding is a 1-to-1 port of v0 semantics. **No new instructions, no new features, no new semantics** in the port. | decided |
 | D4 | `lda` and `sta` are both replaced by `mov rd, rs`. `0x51` is retired; 59 assigned opcodes become 58. `ldi` keeps its name and its meaning: load an immediate into a named register. | decided |
-| D5 | Work happens on a branch; `main` stays frozen until v1 reaches parity against the three harnesses and the example programs. | decided |
+| D5 | Work happens on a branch; `main` stays frozen until v2 reaches parity against the three harnesses and the example programs. | decided |
 | D6 | Parity means **identical program output**, not identical instruction counts. Instruction counts are expected to differ, and the difference is the fork's measurement. | decided |
-| D7 | A v0 decoder is retained after the merge, and the `.artim` container gains an ISA-version field so v0 images keep running. | decided |
+| D7 | A v0 decoder is retained after the merge, and the `.artim` container records the ISA version — either by bumping `VERSION` or by adding a field — so v0 images keep running. | decided |
 | D8 | The first Rust backend is a `rustc_codegen_*` dylib emitting **customasm text**, not an LLVM target and not a linker-based toolchain. | recommendation, not yet decided |
 
 The reason D3 exists: the fork's only job is to change operand shape. Every new feature
@@ -50,7 +56,7 @@ second register field on the result `ACC` cannot hold.
 **The honest accounting.** With an allocator, explicit-destination two-address is never worse
 and usually better:
 
-| Case | v0 (ACC) | v1 (explicit `rd`) |
+| Case | v0 (ACC) | v2 (explicit `rd`) |
 | ---- | -------- | ------------------ |
 | `c = a + b`, `c == a` (the common case) | 2 (`lda`, `add`) | **1** (`add c, b`) |
 | `c = a + b`, `c != a` | 2 (`lda`, `add`)… `sta` = 3 | 2 (`mov c, a`; `add c, b`) |
@@ -68,7 +74,7 @@ learned, and keeping the design past that point costs more than it teaches.
 
 ---
 
-## 3. The v1 encoding
+## 3. The v2 encoding
 
 32-bit words, 8-bit opcode, so 24 operand bits. Every form below fills the word exactly.
 
@@ -136,7 +142,7 @@ imm_bits = 32 − opcode − 5 × (number of register fields) − flag bits
 ```
 
 MIPS32 is the clearest case: 6 + 5 + 5 + **16** = 32 exactly. There was no decision to give
-`addi` 16 bits. Two-address is why v1 beats it.
+`addi` 16 bits. Two-address is why v2 beats it.
 
 | ISA | Opcode | Register fields | Immediate | Effective reach |
 | --- | ------ | --------------- | --------- | --------------- |
@@ -158,31 +164,31 @@ MIPS32 is the clearest case: 6 + 5 + 5 + **16** = 32 exactly. There was no decis
 | x86-64 | — | — | 8/32 (variable length) | full width |
 | MSP430 | — | 2×4 | 16 as a second word | full width |
 | AVR `LDI` | 4 | 1×4 | 8 | 0–255 |
-| **v1 ALU immediate** | 8 | 1×5 | **19** | **±262,144** |
-| **v1 memory** | 8 | 2×5 + 2 | **12** | **±2048** |
-| **v1 conditional jump** | 8 | 1×5 | **19 words** | **±2 MiB** |
+| **v2 ALU immediate** | 8 | 1×5 | **19** | **±262,144** |
+| **v2 memory** | 8 | 2×5 + 2 | **12** | **±2048** |
+| **v2 conditional jump** | 8 | 1×5 | **19 words** | **±2 MiB** |
 
-The five techniques every ISA uses to live with narrow fields, and what v1 should take:
+The five techniques every ISA uses to live with narrow fields, and what v2 should take:
 
 1. **Split by family.** Branches get more bits than loads because a jump needs no destination
-   (RISC-V `jal` is 21 bits with one register field). v1 already does this.
+   (RISC-V `jal` is 21 bits with one register field). v2 already does this.
 2. **Scale by alignment** — free compression, since misalignments cannot be represented:
    AArch64 `LDR` ×8, RISC-V branches ×2, ARM's rotate-encode, AArch64 logical immediates.
-   **v1 keeps its offsets unscaled on purpose**: a byte count is a byte count, `rmd [r5], #1`
+   **v2 keeps its offsets unscaled on purpose**: a byte count is a byte count, `rmd [r5], #1`
    walking overlapping doubles and trapping on the second is a lesson worth keeping. Scaling
    is the escape hatch if ±2 KiB ever pinches, and it would make the misalignment trap
    impossible instead of merely reached.
 3. **Build constants, don't encode them.** MIPS `lui`+`ori`; AArch64 `movz`/`movk` ×4;
-   RISC-V `lui`+`addi` chains. v1's idiom is `ldi rd, #imm19` + `shli rd, #k` + `ori rd, #imm19`.
+   RISC-V `lui`+`addi` chains. v2's idiom is `ldi rd, #imm19` + `shli rd, #k` + `ori rd, #imm19`.
 4. **Steal bits where the family needs no registers.** MIPS `jal`, the 6502's 16-bit absolute
-   address. v1's `jmp` already keeps all 24 bits. The 8-bit opcode is the cheapest place to
+   address. v2's `jmp` already keeps all 24 bits. The 8-bit opcode is the cheapest place to
    buy back one bit everywhere — 197 opcodes are free — but it costs a non-byte-aligned
    decode and a full ruleset rewrite, and 19 bits is enough.
 5. **Put constants in memory, or address relative to PC.** ARM's literal pool, AArch64
    `ADRP`, RISC-V `auipc`. This is the technique that matters most, and it is not about
    immediates at all: see §7.
 
-**Conclusion: do not widen anything.** v1's fields are at or above industry norms, and the only
+**Conclusion: do not widen anything.** v2's fields are at or above industry norms, and the only
 constant a compiler emits that never fits is an *address* — which is a PC-relative problem, not
 an immediate-width problem.
 
@@ -197,7 +203,7 @@ nothing else moves.
 
 `src/instruction.rs` is the ground truth for the port. The ruleset is derived from it
 **after** the instruction table changes, never ahead of it — `asm/artisa.ruleset.asm` is a
-second copy of that table, not a specification of its own. Do not draft a v1 ruleset to
+second copy of that table, not a specification of its own. Do not draft a v2 ruleset to
 decide the encoding; decide it in `instruction.rs`, then transcribe.
 
 This is a discipline, not a compromise. Anything below in §7 that lands during the port
@@ -207,7 +213,7 @@ doubles the number of hypotheses when a harness changes its output. One axis per
 
 ## 6. Parity: what "done" means
 
-v1 is merged when, on the same inputs, it produces the same output as v0 for:
+v2 is merged when, on the same inputs, it produces the same output as v0 for:
 
 | Program | Oracle |
 | ------- | ------ |
@@ -238,9 +244,9 @@ still pass" into "the port is provably the same program":
 
 ### Branch workflow
 
-`main` stays frozen at v0 (critical fixes only). Work lands on a v1 branch, merges when §6's
-parity table is green. The v0 manual remains available at its tag; `MANUAL.md` on the branch
-documents v1. `src/instruction.rs` carries both decoders after the merge.
+`main` stays frozen at v0 (critical fixes only). Work lands on the fork branch, merges when
+§6's parity table is green. The v0 manual remains available at its tag; `MANUAL.md` on the
+branch documents v2. `src/instruction.rs` carries both decoders after the merge.
 
 ---
 
@@ -280,7 +286,7 @@ downstream of instruction selection.
 The LLVM route is rejected on one specific ground, beyond size: the fixed-destination form is
 the one shape LLVM handles badly. `llvm-mos` needed a 2 GB fork and a "zero page as imaginary
 register bank" trick for the 6502, which has the same fixed-accumulator shape. A hand-written
-codegen does better here and is two orders of magnitude smaller. **The v1 fork removes this
+codegen does better here and is two orders of magnitude smaller. **The v2 fork removes this
 argument entirely** — which is one more reason it is worth doing before the backend.
 
 ### Emission strategy
@@ -337,7 +343,7 @@ of one.
 | Stage | Deliverable | Gate | Rough size |
 | ----- | ----------- | ---- | ---------- |
 | 0 | §6 prerequisites: cycle reporting, seeded RNG, `isa_version` + dual decoder | existing programs still pass on v0 | small |
-| 1 | v1 encoding: ruleset, decoder, `step`, examples | parity table (§6) green on v0's own programs | medium |
+| 1 | v2 encoding: ruleset, decoder, `step`, examples | parity table (§6) green on v0's own programs | medium |
 | 2 | Port the three crypto harnesses | identical output on the same vectors | medium |
 | 3 | A1–A5 additions | parity still green | small |
 | 4 | ABI written down; a hand-written `.asm` 3-function call chain as its test | the asm proves the ABI before a compiler exists | ~0 |
@@ -358,7 +364,7 @@ ChaCha20 → RSA. Each step gated on the previous, so a failure has one candidat
 
 - **Three-address register-register.** Does not fit: `op | rd | ra | rb` leaves 9 bits of
   immediate, and a MIPS-style `addi rt, rs, imm16` needs 26 operand bits. Two-address with an
-  explicit destination is the ceiling of a 24-bit operand field, and it is what v1 is.
+  explicit destination is the ceiling of a 24-bit operand field, and it is what v2 is.
 - **An LLVM target.** §8.
 - **Variable-length instructions or multi-word immediates** (MSP430/x86 style). They solve the
   immediate problem by giving up fixed width, which is one of v0's genuinely good properties.
@@ -372,6 +378,10 @@ ChaCha20 → RSA. Each step gated on the previous, so a failure has one candidat
 
 ## 11. Open decisions
 
+- **Where the ISA number lives.** Either the `.artim` container `VERSION` goes to 2 (one number,
+  easy, but a byte-layout change and an ISA change now share a version), or the container keeps
+  version 1 and gains an `isa_version` field (independent, but two versions to keep straight).
+  The numbers were chosen as v0/v2 for the ISA exactly so this stays a separate question.
 - **Division by zero and `i64::MIN / -1`.** Currently accidental consequences of host
   `wrapping_div`. A compiler cannot match "silently 0"; decide trap versus 0 and write it
   down. (Pre-existing open item in `README.md`.)
@@ -386,7 +396,7 @@ ChaCha20 → RSA. Each step gated on the previous, so a failure has one candidat
 ## 12. Summary of the argument
 
 The ISA is not the obstacle to a compiler; the missing toolchain is, and the fix is a
-`rustc_codegen_*` dylib that emits assembly text. v1's job is to make that backend *small* —
+`rustc_codegen_*` dylib that emits assembly text. v2's job is to make that backend *small* —
 by removing the fixed destination that makes LLVM miserable and hand-written codegen pleasant.
 The encoding pays for it with 5 immediate bits per instruction, which puts ArtISA above MIPS
 and ARM on ALU immediates, above AArch64 `LDUR` on memory offsets, and 500× past RISC-V on

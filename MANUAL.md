@@ -1074,6 +1074,11 @@ before any bytes are compared. Those `.artim` files are gitignored build artifac
 tracked sources, so generate them first with `artvm asm <source>` — and a stale copy, left
 over from an older ruleset, fails the test.
 
+`tests/cli.rs` covers the other half of an example's contract: it runs `validation.asm`
+through `artvm asm --run` and asserts the pass marker in the dump, `r30 = 0x7FFF` after a
+`Halted: true`. Exit code alone would not do, because a failed test also ends in `hlt` and
+also exits 0.
+
 The float block (`0x5E`–`0x68`), offset addressing, self-modifying code and the random
 source are all exercised by `validation.asm`. Faults are not: each one needs its own image,
 because the first trap ends the run.

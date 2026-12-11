@@ -141,7 +141,8 @@ Every example's header states what a run should produce: the bytes on stdout
 reads `0x7FFF` only if all twelve tests passed), or a line of check letters (`call.asm`,
 which checks itself and prints `123456789AB`). Diffing whichever of those a run prints is
 the only test the project has for the examples; `cargo test` covers the image container, the
-CLI's argument parsing and the examples' assembly.
+CLI's argument parsing and the examples' assembly, and runs `validation.asm` end to end
+through `asm --run`.
 
 ## Command line
 
@@ -312,16 +313,19 @@ listed and ranked in [`FUTURE.md`](FUTURE.md) §10. This section is the VM-side 
   or a golden-output diff can read the count, but `run` still returns `()` and `Cpu::cycles`
   is private: a harness cannot assert an instruction count without parsing stdout. Return
   the spent count (or the remaining budget) from `run` for the v0-vs-v2 comparison.
-- [ ] **Tests for decode and step.** `cargo test` runs 20 cases, almost all of them
-  image-container, CLI-parsing or example-assembly checks. Two cover `run`'s cycle count;
-  nothing asserts that a word decodes to the instruction it should across all 61 opcodes, and
-  nothing pins `step`'s behaviour directly:
+- [ ] **Tests for decode and step.** `cargo test` runs 20 unit cases plus one CLI
+  integration case (`tests/cli.rs`, `validation.asm` through `asm --run`); almost all of the
+  unit cases are image-container, CLI-parsing or example-assembly checks. Two cover `run`'s
+  cycle count; nothing asserts that a word decodes to the instruction it should across all
+  61 opcodes, and nothing pins `step`'s behaviour directly:
   a taken jump landing on its label, a not-taken one on `PC + 4`, `hlt` leaving `PC` one word
   past itself, `jlw`/`jlr` leaving `LR = PC + 4`, `rtl` clearing it and trapping
   `JumpLinkEmpty` on a second return, and `indexed_addr` in all three modes including the
   move-on-fault rule. `NextStep` is private, so those belong in a `#[cfg(test)] mod tests`
   inside `cpu.rs`; decode cases can live beside `Instruction::decode`. The crate is
-  binary-only, so integration tests would need a `lib.rs`.
+  binary-only, so a test outside `src/` can only drive the CLI — decode and step cases need
+  `#[cfg(test)]` modules in the relevant source file, or a `lib.rs` to reach them from
+  `tests/`.
 - [ ] **The example artifacts are gitignored.** `committed_examples_assemble_to_their_artim`
   reads the `.artim` next to each source, and those are ignored build output — so the test
   passes only after `artvm asm` has run, and a fresh clone fails it. Either track the four

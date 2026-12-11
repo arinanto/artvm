@@ -6,7 +6,7 @@
 //! ```text
 //! offset  size  field
 //!      0     8  magic, the ASCII bytes "ARTISAIM"
-//!      8     2  format version, 1 for now          (big-endian)
+//!      8     2  format version, 2 for now          (big-endian)
 //!     10     4  image length in bytes              (big-endian)
 //!     14    32  SHA3-256 of the image bytes
 //!     46     N  the image itself, exactly as `customasm` emitted it
@@ -20,7 +20,7 @@
 //!
 //! The numeric fields are **big-endian**, unlike everything ArtISA executes. This
 //! is a container format read by a loader, not an instruction stream, and it is
-//! what makes a hexdump readable: version 1 shows up as `00 01` and a 0x1234-byte
+//! what makes a hexdump readable: version 2 shows up as `00 02` and a 0x1234-byte
 //! image as `00 00 12 34`. Flipping it later is a two-line change in `pack` and in
 //! the loader, but every `.artim` file written before the flip becomes invalid, so
 //! flip it now or not at all.
@@ -184,7 +184,7 @@ mod tests {
 
         assert_eq!(packed.len(), HEADER_LEN + IMAGE.len());
         assert_eq!(&packed[0..8], b"ARTISAIM");
-        assert_eq!(&packed[8..10], &[0x00, 0x01]);
+        assert_eq!(&packed[8..10], &[0x00, 0x02]);
         assert_eq!(&packed[10..14], &[0x00, 0x00, 0x00, 0x08]);
         assert_eq!(&packed[HEADER_LEN..], IMAGE);
     }
@@ -207,8 +207,8 @@ mod tests {
     }
 
     #[test]
-    fn version_is_one() {
-        assert_eq!(VERSION, 1);
+    fn version_is_two() {
+        assert_eq!(VERSION, 2);
         assert_eq!(HEADER_LEN, 46);
     }
 
@@ -242,12 +242,15 @@ mod tests {
 
     #[test]
     fn unpack_rejects_an_unknown_version() {
+        // Any version this build does not read. 3 rather than 2, which is what
+        // VERSION currently is -- writing the accepted version here would make
+        // the test assert that a good image is rejected.
         let mut packed = pack(IMAGE).unwrap();
-        packed[8..10].copy_from_slice(&2u16.to_be_bytes());
+        packed[8..10].copy_from_slice(&3u16.to_be_bytes());
 
         assert_eq!(
             unpack(&packed),
-            Err(LoadError::UnsupportedVersion { found: 2 })
+            Err(LoadError::UnsupportedVersion { found: 3 })
         );
     }
 

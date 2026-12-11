@@ -64,18 +64,18 @@
 
 macro_rules! read_mem {
     ($vm:expr, $rpi:expr, $read_fn:ident, $extend:expr) => {{
-        let (r1, r2, pre, wb, imm) = $rpi;
-        let addr = $vm.indexed_addr(r2, pre, wb, imm as i32)?;
+        let inst = $rpi;
+        let addr = $vm.indexed_addr(inst.rs(), inst.pre(), inst.wb(), inst.imm())?;
         let data = $vm.memory.$read_fn(addr)?;
-        $vm.registers[r1] = $extend(data);
+        $vm.registers[inst.rd()] = $extend(data);
         Ok(NextStep::Continue)
     }};
 }
 macro_rules! write_mem {
     ($vm:expr, $rpi:expr, $write_fn:ident, $ty:ty) => {{
-        let (r1, r2, pre, wb, imm) = $rpi;
-        let addr = $vm.indexed_addr(r2, pre, wb, imm as i32)?;
-        $vm.memory.$write_fn(addr, $vm.registers[r1] as $ty)?;
+        let inst = $rpi;
+        let addr = $vm.indexed_addr(inst.rs(), inst.pre(), inst.wb(), inst.imm())?;
+        $vm.memory.$write_fn(addr, $vm.registers[inst.rd()] as $ty)?;
 
         // Only invalidate if the write landed in executable RAM (0x01...)
         if (addr >> 56) == 0x01 {
@@ -89,14 +89,14 @@ macro_rules! write_mem {
 use std::fmt;
 
 use crate::error::{Trap, VmError};
-use crate::instruction::Instruction;
+use crate::instruction::{Inst, Instruction};
 use crate::memory::Memory;
 use crate::register::{RegFile, RegId};
 
 const ICACHE_LEN: usize = 512;
 const EMPTY_ICACHE_ENTRY: ICacheEntry = ICacheEntry {
     addr: u64::MAX,
-    inst: Instruction::nop,
+    inst: Inst::NOP,
 };
 
 /// What the loop should do after an instruction ran. Nothing in `step` writes
@@ -108,9 +108,11 @@ enum NextStep {
     Jump(u64),
 }
 
+/// One cache line. `inst` is the packed scalar dispatch form, so a hit copies
+/// it with a single register load.
 struct ICacheEntry {
     addr: u64,
-    inst: Instruction,
+    inst: Inst,
 }
 
 // Everything is plain unsigned on the CPU, only instructions have signess.
@@ -158,15 +160,14 @@ impl<'a> Cpu<'a> {
     /// Only reached on an instruction-cache miss, so no cache entry can ever name
     /// a non-executable address — true because this is the only writer of one.
     #[inline]
-    fn fetch_and_decode(&self) -> Result<Instruction, Trap> {
+    fn fetch_word(&self) -> Result<u32, Trap> {
         let addr = self.pc;
         if addr < 0x0200_0000_0000_0000 {
-            let word = if addr < 0x0000_0000_03FF_FFFF {
-                self.memory.rom_fast_fetch(addr)?
+            if addr < 0x0000_0000_03FF_FFFF {
+                self.memory.rom_fast_fetch(addr)
             } else {
-                self.memory.read_word(addr)?
-            };
-            Instruction::decode(word)
+                self.memory.read_word(addr)
+            }
         } else {
             Err(Trap::NoExecuteAddress)
         }
@@ -269,11 +270,10 @@ impl<'a> Cpu<'a> {
         }
 
         let idx = ((self.pc >> 2) as usize) & ICACHE_LEN - 1;
-        let entry = &self.icache[idx]; // Copy the 12-ish byte entry out
-        let instruction = if entry.addr == self.pc {
-            entry.inst
+        let inst = if self.icache[idx].addr == self.pc {
+            self.icache[idx].inst
         } else {
-            let decoded = self.fetch_and_decode()?;
+            let decoded = Inst::from(Instruction::decode(self.fetch_word()?)?);
             self.icache[idx] = ICacheEntry {
                 addr: self.pc,
                 inst: decoded,
@@ -281,269 +281,263 @@ impl<'a> Cpu<'a> {
             decoded
         };
 
-        match instruction {
-            // I-Type
-            Instruction::ldi((r1, imm)) => {
-                self.registers[r1] = imm as u64;
+        match inst.op() {
+            0x01 => {
+                self.registers[inst.rd()] = inst.imm() as u64;
                 Ok(NextStep::Continue)
             }
-            Instruction::addi((r1, imm)) => {
-                self.registers[r1] = self.registers[r1].wrapping_add(imm as u64);
+            0x02 => {
+                self.registers[inst.rd()] = self.registers[inst.rd()].wrapping_add(inst.imm() as u64);
                 Ok(NextStep::Continue)
             }
-            Instruction::subi((r1, imm)) => {
-                self.registers[r1] = self.registers[r1].wrapping_sub(imm as u64);
+            0x03 => {
+                self.registers[inst.rd()] = self.registers[inst.rd()].wrapping_sub(inst.imm() as u64);
                 Ok(NextStep::Continue)
             }
-            Instruction::muli((r1, imm)) => {
-                self.registers[r1] = self.registers[r1].wrapping_mul(imm as u64);
+            0x04 => {
+                self.registers[inst.rd()] = self.registers[inst.rd()].wrapping_mul(inst.imm() as u64);
                 Ok(NextStep::Continue)
             }
-            Instruction::divi((r1, imm)) => {
-                if imm == 0 {
-                    self.registers[r1] = 0 // AArch64 style zero on div by zero
+            0x05 => {
+                if inst.imm() == 0 {
+                    self.registers[inst.rd()] = 0 // AArch64 style zero on div by zero
                 } else {
-                    self.registers[r1] = self.register_i64(r1).wrapping_div(imm as i64) as u64;
+                    self.registers[inst.rd()] =
+                        self.register_i64(inst.rd()).wrapping_div(inst.imm() as i64) as u64;
                 }
                 Ok(NextStep::Continue)
             }
-            Instruction::shli((r1, imm)) => {
-                let shift = u32::try_from(imm).map_err(|_| Trap::IllegalOperand)?;
-                self.registers[r1] = self.registers[r1]
+            0x06 => {
+                let shift = u32::try_from(inst.imm()).map_err(|_| Trap::IllegalOperand)?;
+                self.registers[inst.rd()] = self.registers[inst.rd()]
                     .checked_shl(shift)
                     .ok_or(Trap::IllegalOperand)?;
                 Ok(NextStep::Continue)
             }
-            Instruction::shri((r1, imm)) => {
-                let shift = u32::try_from(imm).map_err(|_| Trap::IllegalOperand)?;
-                self.registers[r1] = self.registers[r1]
+            0x07 => {
+                let shift = u32::try_from(inst.imm()).map_err(|_| Trap::IllegalOperand)?;
+                self.registers[inst.rd()] = self.registers[inst.rd()]
                     .checked_shr(shift)
                     .ok_or(Trap::IllegalOperand)?;
                 Ok(NextStep::Continue)
             }
-            Instruction::shrsi((r1, imm)) => {
-                let shift = u32::try_from(imm).map_err(|_| Trap::IllegalOperand)?;
-                self.registers[r1] = (self.registers[r1] as i64)
+            0x08 => {
+                let shift = u32::try_from(inst.imm()).map_err(|_| Trap::IllegalOperand)?;
+                self.registers[inst.rd()] = (self.registers[inst.rd()] as i64)
                     .checked_shr(shift)
                     .ok_or(Trap::IllegalOperand)? as u64;
                 Ok(NextStep::Continue)
             }
 
-            // Jump
-            Instruction::jez((r1, imm)) => self.jump_relative_if(self.registers[r1] == 0, imm),
-            Instruction::jnz((r1, imm)) => self.jump_relative_if(self.registers[r1] != 0, imm),
-            Instruction::jgz((r1, imm)) => self.jump_relative_if(self.register_i64(r1) > 0, imm),
-            Instruction::jlz((r1, imm)) => self.jump_relative_if(self.register_i64(r1) < 0, imm),
-            Instruction::jmp(imm) => self.jump_relative_if(true, imm),
-            Instruction::jlw(imm) => {
+            0x20 => self.jump_relative_if(self.registers[inst.rd()] == 0, inst.imm()),
+            0x21 => self.jump_relative_if(self.registers[inst.rd()] != 0, inst.imm()),
+            0x22 => self.jump_relative_if(self.register_i64(inst.rd()) > 0, inst.imm()),
+            0x23 => self.jump_relative_if(self.register_i64(inst.rd()) < 0, inst.imm()),
+            0x24 => self.jump_relative_if(true, inst.imm()),
+            0x25 => {
                 self.lr = self.pc + 4; // Next instruction address before the jump
-                self.jump_relative_if(true, imm)
+                self.jump_relative_if(true, inst.imm())
             }
 
-            // Memory
-            Instruction::rmb(rpi) => read_mem!(self, rpi, read_byte, u64::from),
-            Instruction::rmbs(rpi) => {
-                read_mem!(self, rpi, read_byte, |d| i64::from(d as i8) as u64)
-            }
-            Instruction::rmh(rpi) => read_mem!(self, rpi, read_half, u64::from),
-            Instruction::rmhs(rpi) => {
-                read_mem!(self, rpi, read_half, |d| i64::from(d as i16) as u64)
-            }
-            Instruction::rmw(rpi) => read_mem!(self, rpi, read_word, u64::from),
-            Instruction::rmws(rpi) => {
-                read_mem!(self, rpi, read_word, |d| i64::from(d as i32) as u64)
-            }
-            Instruction::rmd(rpi) => read_mem!(self, rpi, read_double, u64::from),
-            Instruction::wmb(rpi) => write_mem!(self, rpi, write_byte, u8),
-            Instruction::wmh(rpi) => write_mem!(self, rpi, write_half, u16),
-            Instruction::wmw(rpi) => write_mem!(self, rpi, write_word, u32),
-            Instruction::wmd(rpi) => write_mem!(self, rpi, write_double, u64),
+            0x30 => read_mem!(self, inst, read_byte, u64::from),
+            0x31 => read_mem!(self, inst, read_byte, |d| i64::from(d as i8) as u64),
+            0x32 => read_mem!(self, inst, read_half, u64::from),
+            0x33 => read_mem!(self, inst, read_half, |d| i64::from(d as i16) as u64),
+            0x34 => read_mem!(self, inst, read_word, u64::from),
+            0x35 => read_mem!(self, inst, read_word, |d| i64::from(d as i32) as u64),
+            0x36 => read_mem!(self, inst, read_double, u64::from),
+            0x37 => write_mem!(self, inst, write_byte, u8),
+            0x38 => write_mem!(self, inst, write_half, u16),
+            0x39 => write_mem!(self, inst, write_word, u32),
+            0x3A => write_mem!(self, inst, write_double, u64),
 
-            // Register-based control flow (writes LR, never a general register)
-            Instruction::jtr(r1) => {
-                let target = self.registers[r1];
+            0x40 => {
+                let target = self.registers[inst.rd()];
                 Ok(NextStep::Jump(target))
             }
-            Instruction::jlr(r1) => {
-                let target = self.registers[r1];
+            0x41 => {
+                let target = self.registers[inst.rd()];
                 self.lr = self.pc + 4; // Next instruction address before the jump
                 Ok(NextStep::Jump(target))
             }
 
-            // R-Type
-            Instruction::mov((r1, r2)) => {
-                self.registers[r1] = self.registers[r2];
+            0x51 => {
+                self.registers[inst.rd()] = self.registers[inst.rs()];
                 Ok(NextStep::Continue)
             }
-            Instruction::and((r1, r2)) => {
-                self.registers[r1] &= self.registers[r2];
+            0x52 => {
+                self.registers[inst.rd()] &= self.registers[inst.rs()];
                 Ok(NextStep::Continue)
             }
-            Instruction::or((r1, r2)) => {
-                self.registers[r1] |= self.registers[r2];
+            0x53 => {
+                self.registers[inst.rd()] |= self.registers[inst.rs()];
                 Ok(NextStep::Continue)
             }
-            Instruction::xor((r1, r2)) => {
-                self.registers[r1] ^= self.registers[r2];
+            0x54 => {
+                self.registers[inst.rd()] ^= self.registers[inst.rs()];
                 Ok(NextStep::Continue)
             }
-            Instruction::shl((r1, r2)) => {
-                let shift = u32::try_from(self.registers[r2]).map_err(|_| Trap::IllegalOperand)?;
-                self.registers[r1] = self.registers[r1]
+            0x55 => {
+                let shift =
+                    u32::try_from(self.registers[inst.rs()]).map_err(|_| Trap::IllegalOperand)?;
+                self.registers[inst.rd()] = self.registers[inst.rd()]
                     .checked_shl(shift)
                     .ok_or(Trap::IllegalOperand)?;
                 Ok(NextStep::Continue)
             }
-            Instruction::shr((r1, r2)) => {
-                let shift = u32::try_from(self.registers[r2]).map_err(|_| Trap::IllegalOperand)?;
-                self.registers[r1] = self.registers[r1]
+            0x56 => {
+                let shift =
+                    u32::try_from(self.registers[inst.rs()]).map_err(|_| Trap::IllegalOperand)?;
+                self.registers[inst.rd()] = self.registers[inst.rd()]
                     .checked_shr(shift)
                     .ok_or(Trap::IllegalOperand)?;
                 Ok(NextStep::Continue)
             }
-            Instruction::shrs((r1, r2)) => {
-                let shift = u32::try_from(self.registers[r2]).map_err(|_| Trap::IllegalOperand)?;
-                self.registers[r1] = (self.registers[r1] as i64)
+            0x57 => {
+                let shift =
+                    u32::try_from(self.registers[inst.rs()]).map_err(|_| Trap::IllegalOperand)?;
+                self.registers[inst.rd()] = (self.registers[inst.rd()] as i64)
                     .checked_shr(shift)
                     .ok_or(Trap::IllegalOperand)? as u64;
                 Ok(NextStep::Continue)
             }
-            Instruction::add((r1, r2)) => {
-                self.registers[r1] = self.registers[r1].wrapping_add(self.registers[r2]);
+            0x58 => {
+                self.registers[inst.rd()] = self.registers[inst.rd()].wrapping_add(self.registers[inst.rs()]);
                 Ok(NextStep::Continue)
             }
-            Instruction::sub((r1, r2)) => {
-                self.registers[r1] = self.registers[r1].wrapping_sub(self.registers[r2]);
+            0x59 => {
+                self.registers[inst.rd()] = self.registers[inst.rd()].wrapping_sub(self.registers[inst.rs()]);
                 Ok(NextStep::Continue)
             }
             // The four two-result ops: Rs1 is only ever read, Rs2 only ever
-            // written. The operand is hoisted into a local (`rhs`/`divisor`)
-            // before anything is stored, which is what makes `rs1 == rs2` legal
-            // and well defined -- the register ends up holding the second
-            // result, the same thing the old one-register encoding did.
-            Instruction::mul((r1, r2, r3)) => {
-                let rhs = self.registers[r2] as u128;
-                let prod: u128 = (self.registers[r1] as u128) * rhs;
-                self.registers[r1] = prod as u64;
-                self.registers[r3] = (prod >> 64) as u64;
+            // written. The operand is hoisted into a local before anything is
+            // stored, which is what makes `rs1 == rs2` legal and well defined.
+            0x5A => {
+                let rs2 = inst.rs2();
+                let rhs = self.registers[inst.rs()] as u128;
+                let prod: u128 = (self.registers[inst.rd()] as u128) * rhs;
+                self.registers[inst.rd()] = prod as u64;
+                self.registers[rs2] = (prod >> 64) as u64;
                 Ok(NextStep::Continue)
             }
-            Instruction::muls((r1, r2, r3)) => {
-                let lhs = (self.registers[r1] as i64) as i128;
-                let rhs = (self.registers[r2] as i64) as i128;
+            0x5B => {
+                let rs2 = inst.rs2();
+                let lhs = (self.registers[inst.rd()] as i64) as i128;
+                let rhs = (self.registers[inst.rs()] as i64) as i128;
                 let bits = (lhs * rhs) as u128;
-                self.registers[r1] = bits as u64;
-                self.registers[r3] = (bits >> 64) as u64;
+                self.registers[inst.rd()] = bits as u64;
+                self.registers[rs2] = (bits >> 64) as u64;
                 Ok(NextStep::Continue)
             }
-            Instruction::div((r1, r2, r3)) => {
-                let divisor = self.registers[r2];
+            0x5C => {
+                let rs2 = inst.rs2();
+                let divisor = self.registers[inst.rs()];
                 if divisor == 0 {
-                    self.registers[r1] = 0;
-                    self.registers[r3] = 0;
+                    self.registers[inst.rd()] = 0;
+                    self.registers[rs2] = 0;
                 } else {
-                    let dividend = self.registers[r1];
-                    self.registers[r1] = dividend / divisor;
-                    self.registers[r3] = dividend % divisor;
+                    let dividend = self.registers[inst.rd()];
+                    self.registers[inst.rd()] = dividend / divisor;
+                    self.registers[rs2] = dividend % divisor;
                 }
                 Ok(NextStep::Continue)
             }
-            Instruction::divs((r1, r2, r3)) => {
-                let divisor = self.registers[r2] as i64;
+            0x5D => {
+                let rs2 = inst.rs2();
+                let divisor = self.registers[inst.rs()] as i64;
                 if divisor == 0 {
-                    self.registers[r1] = 0;
-                    self.registers[r3] = 0;
+                    self.registers[inst.rd()] = 0;
+                    self.registers[rs2] = 0;
                 } else {
-                    let dividend = self.registers[r1] as i64;
-                    self.registers[r1] = dividend.wrapping_div(divisor) as u64;
-                    self.registers[r3] = dividend.wrapping_rem(divisor) as u64;
+                    let dividend = self.registers[inst.rd()] as i64;
+                    self.registers[inst.rd()] = dividend.wrapping_div(divisor) as u64;
+                    self.registers[rs2] = dividend.wrapping_rem(divisor) as u64;
                 }
                 Ok(NextStep::Continue)
             }
-            Instruction::fcld((r1, r2)) => {
-                let float_val = self.registers[r2] as f64;
-                self.registers[r1] = float_val.to_bits();
+            0x5E => {
+                let float_val = self.registers[inst.rs()] as f64;
+                self.registers[inst.rd()] = float_val.to_bits();
                 Ok(NextStep::Continue)
             }
-            Instruction::fclsd((r1, r2)) => {
-                let int_val = self.registers[r2] as i64;
+            0x5F => {
+                let int_val = self.registers[inst.rs()] as i64;
                 let float_val = int_val as f64;
-                self.registers[r1] = Self::f64_to_canon_bits(float_val);
+                self.registers[inst.rd()] = Self::f64_to_canon_bits(float_val);
                 Ok(NextStep::Continue)
             }
-            Instruction::fcdl((r1, r2)) => {
-                let float_val = f64::from_bits(self.registers[r2]);
-                self.registers[r1] = float_val as u64;
+            0x60 => {
+                let float_val = f64::from_bits(self.registers[inst.rs()]);
+                self.registers[inst.rd()] = float_val as u64;
                 Ok(NextStep::Continue)
             }
-            Instruction::fcdls((r1, r2)) => {
-                let float_val = f64::from_bits(self.registers[r2]);
-                self.registers[r1] = (float_val as i64) as u64;
+            0x61 => {
+                let float_val = f64::from_bits(self.registers[inst.rs()]);
+                self.registers[inst.rd()] = (float_val as i64) as u64;
                 Ok(NextStep::Continue)
             }
-            Instruction::feq((r1, r2, r3)) => {
-                let lhs = f64::from_bits(self.registers[r2]);
-                let rhs = f64::from_bits(self.registers[r3]);
-                self.registers[r1] = u64::from(lhs == rhs);
+            0x62 => {
+                let lhs = f64::from_bits(self.registers[inst.rs()]);
+                let rhs = f64::from_bits(self.registers[inst.rs2()]);
+                self.registers[inst.rd()] = u64::from(lhs == rhs);
                 Ok(NextStep::Continue)
             }
-            Instruction::flt((r1, r2, r3)) => {
-                let lhs = f64::from_bits(self.registers[r2]);
-                let rhs = f64::from_bits(self.registers[r3]);
-                self.registers[r1] = u64::from(lhs < rhs);
+            0x63 => {
+                let lhs = f64::from_bits(self.registers[inst.rs()]);
+                let rhs = f64::from_bits(self.registers[inst.rs2()]);
+                self.registers[inst.rd()] = u64::from(lhs < rhs);
                 Ok(NextStep::Continue)
             }
-            Instruction::fle((r1, r2, r3)) => {
-                let lhs = f64::from_bits(self.registers[r2]);
-                let rhs = f64::from_bits(self.registers[r3]);
-                self.registers[r1] = u64::from(lhs <= rhs);
+            0x64 => {
+                let lhs = f64::from_bits(self.registers[inst.rs()]);
+                let rhs = f64::from_bits(self.registers[inst.rs2()]);
+                self.registers[inst.rd()] = u64::from(lhs <= rhs);
                 Ok(NextStep::Continue)
             }
-            Instruction::fadd((r1, r2)) => {
-                let lhs = f64::from_bits(self.registers[r1]);
-                let rhs = f64::from_bits(self.registers[r2]);
+            0x65 => {
+                let lhs = f64::from_bits(self.registers[inst.rd()]);
+                let rhs = f64::from_bits(self.registers[inst.rs()]);
                 let res = lhs + rhs;
-                self.registers[r1] = Self::f64_to_canon_bits(res);
+                self.registers[inst.rd()] = Self::f64_to_canon_bits(res);
                 Ok(NextStep::Continue)
             }
-            Instruction::fsub((r1, r2)) => {
-                let lhs = f64::from_bits(self.registers[r1]);
-                let rhs = f64::from_bits(self.registers[r2]);
+            0x66 => {
+                let lhs = f64::from_bits(self.registers[inst.rd()]);
+                let rhs = f64::from_bits(self.registers[inst.rs()]);
                 let res = lhs - rhs;
-                self.registers[r1] = Self::f64_to_canon_bits(res);
+                self.registers[inst.rd()] = Self::f64_to_canon_bits(res);
                 Ok(NextStep::Continue)
             }
-            Instruction::fmul((r1, r2)) => {
-                let lhs = f64::from_bits(self.registers[r1]);
-                let rhs = f64::from_bits(self.registers[r2]);
+            0x67 => {
+                let lhs = f64::from_bits(self.registers[inst.rd()]);
+                let rhs = f64::from_bits(self.registers[inst.rs()]);
                 let res = lhs * rhs;
-                self.registers[r1] = Self::f64_to_canon_bits(res);
+                self.registers[inst.rd()] = Self::f64_to_canon_bits(res);
                 Ok(NextStep::Continue)
             }
-            Instruction::fdiv((r1, r2)) => {
-                let lhs = f64::from_bits(self.registers[r1]);
-                let rhs = f64::from_bits(self.registers[r2]);
+            0x68 => {
+                let lhs = f64::from_bits(self.registers[inst.rd()]);
+                let rhs = f64::from_bits(self.registers[inst.rs()]);
                 let res = lhs / rhs;
-                self.registers[r1] = Self::f64_to_canon_bits(res);
+                self.registers[inst.rd()] = Self::f64_to_canon_bits(res);
                 Ok(NextStep::Continue)
             }
 
-            // LR specific ops
-            Instruction::llr(r1) => {
-                self.lr = self.registers[r1];
+            0xE0 => {
+                self.lr = self.registers[inst.rd()];
                 Ok(NextStep::Continue)
             }
-            Instruction::slr(r1) => {
-                self.registers[r1] = self.lr;
+            0xE1 => {
+                self.registers[inst.rd()] = self.lr;
                 Ok(NextStep::Continue)
             }
-            Instruction::rlr((r1, pre, wb, imm)) => {
-                let addr = self.indexed_addr(r1, pre, wb, imm)?;
+            0xE2 => {
+                let addr = self.indexed_addr(inst.rd(), inst.pre(), inst.wb(), inst.imm())?;
                 self.lr = self.memory.read_double(addr)?;
                 Ok(NextStep::Continue)
             }
-            Instruction::wlr((r1, pre, wb, imm)) => {
-                let addr = self.indexed_addr(r1, pre, wb, imm)?;
+            0xE3 => {
+                let addr = self.indexed_addr(inst.rd(), inst.pre(), inst.wb(), inst.imm())?;
                 self.memory.write_double(addr, self.lr)?;
 
                 if (addr >> 56) == 0x01 {
@@ -553,22 +547,20 @@ impl<'a> Cpu<'a> {
                 Ok(NextStep::Continue)
             }
 
-            // Single register
-            Instruction::zero(r1) => {
-                self.registers[r1] = 0;
+            0xF0 => {
+                self.registers[inst.rd()] = 0;
                 Ok(NextStep::Continue)
             }
-            Instruction::not(r1) => {
-                self.registers[r1] = !self.registers[r1];
+            0xF1 => {
+                self.registers[inst.rd()] = !self.registers[inst.rd()];
                 Ok(NextStep::Continue)
             }
-            Instruction::lpc(r1) => {
-                self.registers[r1] = self.pc;
+            0xF2 => {
+                self.registers[inst.rd()] = self.pc;
                 Ok(NextStep::Continue)
             }
 
-            // Zero-Operand
-            Instruction::rtl => {
+            0xF3 => {
                 if self.lr > 0 {
                     let target = self.lr;
                     self.lr = 0;
@@ -577,11 +569,12 @@ impl<'a> Cpu<'a> {
                     Err(Trap::JumpLinkEmpty)
                 }
             }
-            Instruction::nop => Ok(NextStep::Continue),
-            Instruction::hlt => {
+            0xFE => Ok(NextStep::Continue),
+            0xFF => {
                 self.halted = true;
                 Ok(NextStep::Continue)
             }
+            _ => Err(Trap::IllegalInstruction),
         }
     }
 

@@ -478,3 +478,224 @@ impl Instruction {
         }
     }
 }
+
+// --- Dispatch form -----------------------------------------------------------
+//
+// `Instruction` is organised for *representing* an instruction: 60 variants,
+// each with its own payload shape. That is the right type for decoding and for
+// tests, but the wrong type for dispatch. A 12-byte enum has to be
+// reconstructed field by field before the `match`, because the variant -- and
+// so the layout -- is not known until after the jump table; that costs 11 host
+// instructions on every cache hit.
+//
+// `Inst` is the dispatch form, packed into one `u64`. It is deliberately a
+// *scalar* and not a struct: LLVM eagerly decomposes a struct (or an enum) into
+// its fields before the jump table, which is the very cost this is meant to
+// avoid. A `u64` stays in one register, the opcode is a shift, and each arm
+// shifts out only the field it needs. Fields are pre-positioned at fill time,
+// so the arm's extraction is a shift/and with no masking of widths.
+//
+// Layout (bit positions):
+//
+//     imm   0..32    sign-extended i32
+//     rd   32..37
+//     rs   37..42
+//     rs2  42..47    (three-register ops)
+//     pre  47        (memory / LR ops)
+//     wb   48        (memory / LR ops)
+//     op   56..64
+
+const RD_SHIFT: u32 = 32;
+const RS_SHIFT: u32 = 37;
+const RS2_SHIFT: u32 = 42;
+const PRE_BIT: u32 = 47;
+const WB_BIT: u32 = 48;
+const OP_SHIFT: u32 = 56;
+
+const R0: RegId = RegId::new(0);
+
+#[repr(transparent)]
+#[derive(Clone, Copy)]
+pub(crate) struct Inst(u64);
+
+impl Inst {
+    pub const NOP: Inst = Inst(0xFEu64 << OP_SHIFT);
+
+    // --- constructors, used once per icache fill ---
+
+    #[inline]
+    fn i(op: u8, rd: RegId, imm: i32) -> Inst {
+        Inst(
+            ((op as u64) << OP_SHIFT)
+                | (((rd.raw() & 0x1F) as u64) << RD_SHIFT)
+                | (imm as u32 as u64),
+        )
+    }
+
+    #[inline]
+    fn rr(op: u8, rd: RegId, rs: RegId) -> Inst {
+        Inst(
+            ((op as u64) << OP_SHIFT)
+                | (((rd.raw() & 0x1F) as u64) << RD_SHIFT)
+                | (((rs.raw() & 0x1F) as u64) << RS_SHIFT),
+        )
+    }
+
+    #[inline]
+    fn rrr(op: u8, rd: RegId, rs: RegId, rs2: RegId) -> Inst {
+        Inst(
+            ((op as u64) << OP_SHIFT)
+                | (((rd.raw() & 0x1F) as u64) << RD_SHIFT)
+                | (((rs.raw() & 0x1F) as u64) << RS_SHIFT)
+                | (((rs2.raw() & 0x1F) as u64) << RS2_SHIFT),
+        )
+    }
+
+    #[inline]
+    fn mem(op: u8, rd: RegId, rs: RegId, pre: bool, wb: bool, imm: i32) -> Inst {
+        Inst(
+            ((op as u64) << OP_SHIFT)
+                | (((rd.raw() & 0x1F) as u64) << RD_SHIFT)
+                | (((rs.raw() & 0x1F) as u64) << RS_SHIFT)
+                | ((pre as u64) << PRE_BIT)
+                | ((wb as u64) << WB_BIT)
+                | (imm as u32 as u64),
+        )
+    }
+
+    /// One register, no second operand (single-register ops, jtr/jlr, llr/slr).
+    #[inline]
+    fn r(op: u8, rd: RegId) -> Inst {
+        Inst::rr(op, rd, R0)
+    }
+
+    /// Opcode only (rtl, nop, hlt).
+    #[inline]
+    fn bare(op: u8) -> Inst {
+        Inst((op as u64) << OP_SHIFT)
+    }
+
+    // --- accessors, used on every hit ---
+
+    #[inline]
+    pub fn op(self) -> u8 {
+        (self.0 >> OP_SHIFT) as u8
+    }
+
+    #[inline]
+    pub fn rd(self) -> RegId {
+        RegId::new(((self.0 >> RD_SHIFT) & 0x1F) as u32)
+    }
+
+    #[inline]
+    pub fn rs(self) -> RegId {
+        RegId::new(((self.0 >> RS_SHIFT) & 0x1F) as u32)
+    }
+
+    #[inline]
+    pub fn rs2(self) -> RegId {
+        RegId::new(((self.0 >> RS2_SHIFT) & 0x1F) as u32)
+    }
+
+    #[inline]
+    pub fn pre(self) -> bool {
+        (self.0 >> PRE_BIT) & 1 != 0
+    }
+
+    #[inline]
+    pub fn wb(self) -> bool {
+        (self.0 >> WB_BIT) & 1 != 0
+    }
+
+    #[inline]
+    pub fn imm(self) -> i32 {
+        self.0 as u32 as i32
+    }
+}
+
+/// Conversion from the semantic type. Runs once per icache fill; the opcode is
+/// recovered from the variant, which is the one place the two types meet.
+impl From<Instruction> for Inst {
+    fn from(i: Instruction) -> Self {
+        use Instruction::*;
+        match i {
+            // Immediate ALU: rd, imm19
+            ldi((rd, imm)) => Inst::i(0x01, rd, imm),
+            addi((rd, imm)) => Inst::i(0x02, rd, imm),
+            subi((rd, imm)) => Inst::i(0x03, rd, imm),
+            muli((rd, imm)) => Inst::i(0x04, rd, imm),
+            divi((rd, imm)) => Inst::i(0x05, rd, imm),
+            shli((rd, imm)) => Inst::i(0x06, rd, imm),
+            shri((rd, imm)) => Inst::i(0x07, rd, imm),
+            shrsi((rd, imm)) => Inst::i(0x08, rd, imm),
+
+            // Conditional jumps: register in the r1 field, imm19 word offset
+            jez((rd, imm)) => Inst::i(0x20, rd, imm),
+            jnz((rd, imm)) => Inst::i(0x21, rd, imm),
+            jgz((rd, imm)) => Inst::i(0x22, rd, imm),
+            jlz((rd, imm)) => Inst::i(0x23, rd, imm),
+            jmp(imm) => Inst::i(0x24, R0, imm),
+            jlw(imm) => Inst::i(0x25, R0, imm),
+
+            // Memory: rd/src, rs, pre, wb, imm12
+            rmb((rd, rs, pre, wb, imm)) => Inst::mem(0x30, rd, rs, pre, wb, imm as i32),
+            rmbs((rd, rs, pre, wb, imm)) => Inst::mem(0x31, rd, rs, pre, wb, imm as i32),
+            rmh((rd, rs, pre, wb, imm)) => Inst::mem(0x32, rd, rs, pre, wb, imm as i32),
+            rmhs((rd, rs, pre, wb, imm)) => Inst::mem(0x33, rd, rs, pre, wb, imm as i32),
+            rmw((rd, rs, pre, wb, imm)) => Inst::mem(0x34, rd, rs, pre, wb, imm as i32),
+            rmws((rd, rs, pre, wb, imm)) => Inst::mem(0x35, rd, rs, pre, wb, imm as i32),
+            rmd((rd, rs, pre, wb, imm)) => Inst::mem(0x36, rd, rs, pre, wb, imm as i32),
+            wmb((rd, rs, pre, wb, imm)) => Inst::mem(0x37, rd, rs, pre, wb, imm as i32),
+            wmh((rd, rs, pre, wb, imm)) => Inst::mem(0x38, rd, rs, pre, wb, imm as i32),
+            wmw((rd, rs, pre, wb, imm)) => Inst::mem(0x39, rd, rs, pre, wb, imm as i32),
+            wmd((rd, rs, pre, wb, imm)) => Inst::mem(0x3A, rd, rs, pre, wb, imm as i32),
+
+            // Register-based control flow
+            jtr(rd) => Inst::r(0x40, rd),
+            jlr(rd) => Inst::r(0x41, rd),
+
+            // Register ALU: rd, rs
+            mov((rd, rs)) => Inst::rr(0x51, rd, rs),
+            and((rd, rs)) => Inst::rr(0x52, rd, rs),
+            or((rd, rs)) => Inst::rr(0x53, rd, rs),
+            xor((rd, rs)) => Inst::rr(0x54, rd, rs),
+            shl((rd, rs)) => Inst::rr(0x55, rd, rs),
+            shr((rd, rs)) => Inst::rr(0x56, rd, rs),
+            shrs((rd, rs)) => Inst::rr(0x57, rd, rs),
+            add((rd, rs)) => Inst::rr(0x58, rd, rs),
+            sub((rd, rs)) => Inst::rr(0x59, rd, rs),
+            // two-result ops: rd, rs, rs2
+            mul((rd, rs, rs2)) => Inst::rrr(0x5A, rd, rs, rs2),
+            muls((rd, rs, rs2)) => Inst::rrr(0x5B, rd, rs, rs2),
+            div((rd, rs, rs2)) => Inst::rrr(0x5C, rd, rs, rs2),
+            divs((rd, rs, rs2)) => Inst::rrr(0x5D, rd, rs, rs2),
+            fcld((rd, rs)) => Inst::rr(0x5E, rd, rs),
+            fclsd((rd, rs)) => Inst::rr(0x5F, rd, rs),
+            fcdl((rd, rs)) => Inst::rr(0x60, rd, rs),
+            fcdls((rd, rs)) => Inst::rr(0x61, rd, rs),
+            feq((rd, rs, rs2)) => Inst::rrr(0x62, rd, rs, rs2),
+            flt((rd, rs, rs2)) => Inst::rrr(0x63, rd, rs, rs2),
+            fle((rd, rs, rs2)) => Inst::rrr(0x64, rd, rs, rs2),
+            fadd((rd, rs)) => Inst::rr(0x65, rd, rs),
+            fsub((rd, rs)) => Inst::rr(0x66, rd, rs),
+            fmul((rd, rs)) => Inst::rr(0x67, rd, rs),
+            fdiv((rd, rs)) => Inst::rr(0x68, rd, rs),
+
+            // LR ops
+            llr(rd) => Inst::r(0xE0, rd),
+            slr(rd) => Inst::r(0xE1, rd),
+            rlr((rd, pre, wb, imm)) => Inst::mem(0xE2, rd, R0, pre, wb, imm),
+            wlr((rd, pre, wb, imm)) => Inst::mem(0xE3, rd, R0, pre, wb, imm),
+
+            // Single register
+            zero(rd) => Inst::r(0xF0, rd),
+            not(rd) => Inst::r(0xF1, rd),
+            lpc(rd) => Inst::r(0xF2, rd),
+
+            // Zero-operand
+            rtl => Inst::bare(0xF3),
+            nop => Inst::bare(0xFE),
+            hlt => Inst::bare(0xFF),
+        }
+    }
+}

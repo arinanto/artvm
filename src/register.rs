@@ -7,6 +7,11 @@ impl RegId {
     pub const fn new(raw: u32) -> Self {
         Self((raw & 0x1F) as u8)
     }
+
+    #[inline(always)]
+    pub const fn raw(self) -> u8 {
+        self.0
+    }
 }
 
 // Wrap your 32-register array so you can index it directly with RegId

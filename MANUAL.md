@@ -1,19 +1,16 @@
 # ArtISA & ArtVM — User Manual
 
-> **Stale: the v2 port is in progress.** This document describes ArtISA **v0**, which is what
-> `main` still runs. The v2 port is removing the implicit accumulator — every instruction gains
-> an explicit destination, `lda` and `sta` collapse into one `mov rd, rs`, and the immediate
-> widths shrink to pay for it. [`FUTURE.md`](FUTURE.md) is the design record and the truth for
-> v2; on this branch `src/instruction.rs` is the truth for encoding. The prose below is updated
-> only after the port reaches parity, so treat every encoding table, opcode map and code sample
-> here as v0 until this notice is gone.
+> **This documents ArtISA v2.** `main` still runs v0, the accumulator version; its manual is
+> available at that branch. On this branch every instruction names its destination,
+> `lda`/`sta` are one `mov rd, rs`, and the immediate fields are narrower to pay for it.
+> [`FUTURE.md`](FUTURE.md) records what is still missing from the design.
 
 For people who **write ArtISA programs** and run them on the `artvm` binary. It covers the
 toolchain you drive, the machine you program, the memory map, the two MMIO devices, the
 assembler's rules, and how to read a failure. It does not explain how the VM is built: that
 is `README.md` (project internals) and `asm/README.md` (instruction encoding).
 
-Verified against `artvm 0.5.0` on 10-12-2026. Where this manual and the sources disagree,
+Verified against `artvm 2.0.0` on 11-12-2026. Where this manual and the sources disagree,
 the sources win:
 
 | File                     | Settles                                                        |
@@ -47,7 +44,7 @@ on. (That filename is therefore reserved — see §9.1.)
 ```sh
 cargo build --release          # target/release/artvm
 ./target/release/artvm --version
-artvm 0.5.0
+artvm 2.0.0
 ```
 
 `.cargo/config.toml` carries static musl linker settings for `x86_64`/`aarch64`, so a
@@ -64,19 +61,15 @@ Save this as `hello.asm`:
 #include "artisa.ruleset.asm"
 
 start:
-    ldi #56          ; shift count
-    sta r1
-    ldi #2           ; MMIO region tag, bits 63..56
-    shl r1           ; ACC = 2 << 56 = 0x0200_0000_0000_0000
-    sta r0           ; r0 = stdout character register
+    ldi r0, #2
+    shli r0, #56        ; r0 = 2 << 56 = 0x0200_0000_0000_0000, the stdout port
 
-    ldi #msg         ; ACC = byte address of the string
-    sta r2
+    ldi r2, #msg        ; r2 = cursor into the string
 
 loop:
-    rmb [r2], #1     ; ACC = *r2, then r2 += 1
-    jez done         ; ACC == 0: the NUL terminator
-    wmb [r0]         ; print ACC's low byte
+    rmb r1, [r2], #1    ; r1 = *cursor, then cursor += 1
+    jez r1, done        ; r1 == 0: the NUL terminator
+    wmb r1, [r0]        ; print r1's low byte
     jmp loop
 
 done:
@@ -94,13 +87,13 @@ artvm asm hello.asm --run
 ```
 
 ```
-Starting ArtVM on hello.asm (assembled, 64 bytes)...
+Starting ArtVM on hello.asm (assembled, 48 bytes)...
 Hello, ArtISA!
 
 
 ----- Final CPU State -----
-CPU State | PC: 0x00000030 (48) | LR: 0x0000000000000000 | ACC: 0x0000000000000000 | Halted: true
- R0 : 0x0200000000000000 | R1 : 0x0000000000000038 | R2 : 0x0000000000000040 | R3 : 0x0000000000000000
+CPU State | PC: 0x00000020 (32) | LR: 0x0000000000000000 | Halted: true
+ R0 : 0x0200000000000000 | R1 : 0x0000000000000000 | R2 : 0x0000000000000030 | R3 : 0x0000000000000000
  ...
  R31: 0x0100000010000000
 ```
@@ -109,11 +102,17 @@ Three things in that transcript are worth noticing immediately:
 
 - **`#include "artisa.ruleset.asm"` is mandatory.** Without it every mnemonic is unknown and
   the assembler prints `no match found for instruction` for each line, plus a note saying
-  which include is missing. No file by that name needs to exist.
-- **`PC` is 48, not 44.** `hlt` sits at 44, and `hlt` is an ordinary instruction that lets
+  which include is missing. No file by that name needs to exist — it resolves to the copy
+  inside the binary (§9.1).
+- **`PC` is 32, not 28.** `hlt` sits at 28, and `hlt` is an ordinary instruction that lets
   `PC` fall through one word. The dump always shows the address *after* the halt.
-- **`r2` is 64, not 48.** `rmb [r2], #1` moved the cursor past the 16-byte string before the
-  NUL stopped the loop.
+- **`r2` is 48, not 32.** `rmb r1, [r2], #1` moved the cursor past the 14-byte string and
+  its newline before the NUL stopped the loop; `r1` is 0 because that NUL is the last thing
+  read.
+
+Three things the source shows about the v2 shape: `ldi` names a register, `shli` takes the
+shift count from the instruction word so no count register is needed, and the loop's cursor
+bump is folded into the load rather than being a separate `addi`.
 
 The two-step form is the normal workflow, because it produces a file you can run repeatedly
 and attach devices to:
@@ -126,7 +125,7 @@ artvm run hello.artim               # banner, program output, state dump
 `artvm asm hello.asm` prints:
 
 ```
-Assembled hello.asm -> hello.artim (46 byte header, 64 byte image)
+Assembled hello.asm -> hello.artim (46 byte header, 48 byte image)
 ```
 
 ---
@@ -150,7 +149,7 @@ Arguments:
   <IMAGE>                Assembled image, as emitted by `artvm asm`
 
 Options:
-  -c, --max-cycles <N>   Instruction budget for this run [default: 1048576]
+  -c, --max-cycles <N>   Instruction budget for this run [default: 1073741824]
   -f, --file <PATH[:rw]> Attach a host file as an MMIO slot (repeatable)
 ```
 
@@ -181,7 +180,7 @@ Options:
       --emit             Emit a packed `.artim` image (the default)
       --run              Assemble and run immediately, writing nothing
   -o, --output <PATH>    Where to write the image [default: SOURCE with .artim]
-  -c, --max-cycles <N>   Budget, used only by `--run` [default: 1048576]
+  -c, --max-cycles <N>   Budget, used only by `--run` [default: 1073741824]
 ```
 
 - `--run` conflicts with `--emit` and `--output`. Nothing is written to disk.
@@ -215,7 +214,7 @@ flat image exactly as the assembler emitted it:
 | Offset | Size | Field                                          |
 | ------ | ---- | ---------------------------------------------- |
 | 0      | 8    | magic, the ASCII bytes `ARTISAIM`              |
-| 8      | 2    | format version, currently `1` (big-endian)     |
+| 8      | 2    | format version, currently `2` (big-endian)     |
 | 10     | 4    | image length in bytes (big-endian)             |
 | 14     | 32   | SHA3-256 of the image bytes                    |
 | 46     | N    | the image itself                               |
@@ -227,7 +226,7 @@ The loader checks in this order, and stops at the first failure:
 
 1. length ≥ 46, else `Truncated`
 2. magic, else `BadMagic` (a raw `.bin` lands here)
-3. version == 1, else `UnsupportedVersion`
+3. version == 2, else `UnsupportedVersion`
 4. declared length == bytes actually present, else `LengthMismatch`
 5. SHA3-256 digest, else `DigestMismatch`
 
@@ -242,15 +241,15 @@ label in the source is a byte offset into the image and also a valid address (§
 
 | State      | Width | Notes                                                              |
 | ---------- | ----- | ------------------------------------------------------------------ |
-| `ACC`      | 64    | the accumulator; the implicit destination and left operand          |
 | `r0`–`r31` | 64    | general-purpose registers; the only operands instructions can name  |
 | `PC`       | 64    | address of the instruction **being executed**, not the next one     |
 | `LR`       | 64    | one link slot: 0 means empty, linking jumps write `PC + 4`          |
 | halted     | 1     | set by `hlt`                                                        |
 | budget     | 64    | instructions left in this run; no instruction can read or write it  |
 
-There are no flags, no status register, no privilege levels, no interrupts, and no stack
-pointer. Signedness is a property of individual instructions, not of a register. Arithmetic
+There is no accumulator either: every instruction names its destination, so nothing is
+implicit. There are no flags, no status register, no privilege levels, no interrupts, and no
+stack pointer. Signedness is a property of individual instructions, not of a register. Arithmetic
 is 64-bit only and wraps silently.
 
 ### 5.2 `PC` is the current instruction
@@ -260,26 +259,38 @@ is 64-bit only and wraps silently.
 - A relative jump adds its word offset to **its own address**, not to the following one.
   `asm/artisa.ruleset.asm` computes `(target - $) / 4` from the same base, so a label needs
   no bias on either side.
-- `lpc` loads that same address into `ACC`. It is the only way to learn an address without
-  being handed a label.
+- `lpc rd` loads that same address into a register. It is the only way to learn an address
+  without being handed a label.
 - `jlw`/`jlr` write `PC + 4` — the word after the call — into `LR`.
 - `hlt` is an ordinary instruction, so the dump ends one word past the halt.
 
-### 5.3 The ACC-centric style
+### 5.3 Two-address in the register file
 
-Most instructions are two-address with `ACC` fixed as destination and left operand:
+Every ALU instruction names a destination, and the destination is also the left operand:
 
 ```asm
-lda r3      ; ACC = r3
-add r5      ; ACC = ACC + r5
-sta r3      ; r3 = ACC
+mov r7, r3          ; r7 = r3
+add r7, r5          ; r7 = r3 + r5
 ```
 
-`lda`/`sta` are the general-purpose transfers; every ALU result lands in `ACC`. The four
-two-result ops (`mul`, `muls`, `div`, `divs`) also write one register directly, and the
-link-register ops move `LR`. Floats follow the same shape (§6.5), with one exception:
-`feq`/`flt`/`fle` take both operands from registers and use `ACC` only as the 1/0
-destination.
+That is one instruction more than a three-address machine when the destination is fresh, and
+one instruction better than the accumulator machine v0 was in every other case, because
+there is no `lda`/`sta` pair around the operation. A copy is needed only when the
+destination is not one of the sources:
+
+```asm
+add r3, r5          ; r3 += r5          -- when the destination is a source
+mov r7, r3
+add r7, r5          ; r7 = r3 + r5      -- when it is not
+```
+
+`mul`/`muls`/`div`/`divs` take a third register because they produce two results: `rd` gets
+the low half or the quotient, `rs2` the high half or the remainder, and `rs1` — the factor
+or the divisor — is read and left alone. The float compares are the only other
+three-register form. Everything else is `rd, rs`.
+
+Naming one register in both slots is legal and means what it reads as: `add r5, r5` doubles
+`r5`, `mov r5, r5` does nothing.
 
 ### 5.4 `r31` and the stack convention
 
@@ -289,7 +300,7 @@ the machine's opinion about stacks. That value is an address no access can touch
 makes it a usable *empty* mark: a descending stack starts there and the first push moves
 before it stores.
 
-A frame is two instructions, neither of which touches `ACC`:
+A frame is two instructions, and neither writes a general register:
 
 ```asm
 routine:
@@ -312,8 +323,9 @@ so the store traps `BusFault`.
 | `jlr rN`    | `LR = PC + 4`, then jump to the byte address in `rN`      |
 | `rtl`       | jump to `LR` and clear it; `LR == 0` traps `JumpLinkEmpty` |
 
-None of the three reads or writes `ACC`, so an argument can ride in and a result can ride
-out. `LR` is a **single slot**: every linking jump overwrites it unconditionally, so a
+None of the three writes a general register, so arguments can ride in whatever registers the
+caller and callee agree on and come back untouched — there is no accumulator to preserve and
+no reserved argument register to save. `LR` is a **single slot**: every linking jump overwrites it unconditionally, so a
 routine that calls anything must save its own incoming link first — through memory with
 `wlr`/`rlr` (above), or through a register with `slr`/`llr` for shallow nesting:
 
@@ -325,23 +337,25 @@ outer:
     rtl
 ```
 
-There is no calling convention the machine enforces. The examples use `ACC` for arguments
-and results, `r0`-`r3` as scratch, and `r31` as the stack pointer; a callee may clobber any
-register, so save what you need.
+There is no calling convention the machine enforces. The bundled examples agreed on one by
+convention, and a future ABI would plausibly keep it: **r0** is the status/result register,
+**r10** carries arguments and returns across calls, **r15** holds a comparison difference,
+**r31** is the stack pointer. A callee may clobber anything else, so save what you need.
 
 ---
 
 ## 6. Instruction reference
 
-32-bit instructions, 8-bit opcode. `imm24` is a signed 24-bit immediate
-(−8,388,608 … 8,388,607), sign-extended to 64 bits. `imm17` is a signed 17-bit byte count
-(−65,536 … 65,535).
+32-bit instructions, 8-bit opcode. Fields: `rd` at bits 23..19, `rs` at 18..14, `rs2` at
+13..9. `imm19` is a signed 19-bit immediate (−262,144 … 262,143); `imm12` is a signed 12-bit
+byte count (−2,048 … 2,047); `imm17` is the 17-bit form the LR memory ops use (−65,536 …
+65,535). Immediates are sign-extended to 64 bits.
 
 Operand syntax:
 
 | Written              | Means                                                        |
 | -------------------- | ------------------------------------------------------------ |
-| `#expr`              | immediate; `#-1`, `#0x40`, `#label` all work                 |
+| `#expr`              | immediate; `#-1`, `#0x40`, `#label`, `#(label - $)` all work |
 | `rN`                 | register, `r0`–`r31`; `r32` is an assembly error              |
 | `rN` / `[rN]`        | memory operand, post-index, byte count 0                     |
 | `[rN], #imm`         | post-index: access at `rN`, then `rN += imm`                 |
@@ -353,29 +367,46 @@ distinguishes pre-index from offset: with it the adjustment is committed to `rN`
 it `rN` is read and never written. `[rN], #imm` and `[rN, #imm]!` move the register before
 the access is attempted; offset never moves it at all.
 
-### 6.1 Immediate and accumulator ops
+### 6.1 Immediate ALU — `rd, #imm19`
 
-| Opcode | Mnemonic  | Effect                                                    |
-| ------ | --------- | --------------------------------------------------------- |
-| `0x01` | `ldi #imm`  | `ACC = imm` (sign-extended)                             |
-| `0x02` | `addi #imm` | `ACC = ACC wrapping_add imm`                            |
-| `0x03` | `subi #imm` | `ACC = ACC wrapping_sub imm`                            |
-| `0x04` | `muli #imm` | `ACC = ACC wrapping_mul imm`                            |
-| `0x05` | `divi #imm` | `ACC = ACC / imm` (signed); divisor 0 yields 0; remainder discarded |
+| Opcode | Mnemonic        | Effect                                                    |
+| ------ | --------------- | --------------------------------------------------------- |
+| `0x01` | `ldi rd, #imm`  | `rd = imm` (sign-extended)                                |
+| `0x02` | `addi rd, #imm` | `rd = rd wrapping_add imm`                                |
+| `0x03` | `subi rd, #imm` | `rd = rd wrapping_sub imm`                                |
+| `0x04` | `muli rd, #imm` | `rd = rd wrapping_mul imm`                                |
+| `0x05` | `divi rd, #imm` | `rd = rd / imm` (signed); divisor 0 yields 0; remainder discarded |
+| `0x06` | `shli rd, #imm` | `rd <<= imm`, logical                                     |
+| `0x07` | `shri rd, #imm` | `rd >>= imm`, logical                                     |
+| `0x08` | `shrsi rd, #imm`| `rd = (i64)rd >> imm`, arithmetic                         |
 
-### 6.2 Relative jumps
+The shift immediates are the only v2 instructions that are not a re-encoding of v0: they
+take the count from the instruction word instead of a register. A count outside 0..=63 traps
+`IllegalOperand` at run time, so the assembler will happily encode a shift that cannot run.
+
+### 6.2 Conditional relative jumps — `rs, target`
 
 The target is a **word** offset relative to the jump's own address. The assembler divides
-by 4, so you write a label or a byte address and the encoding counts words.
+by 4, so you write a label or a byte address and the encoding counts words. Reach is
+−262,144 … 262,143 words, about ±1 MiB.
 
-| Opcode | Mnemonic    | Taken when                                  |
-| ------ | ----------- | ------------------------------------------- |
-| `0x20` | `jez target` | `ACC == 0` (bit pattern)                   |
-| `0x21` | `jnz target` | `ACC != 0`                                 |
-| `0x22` | `jgz target` | `ACC` as `i64` > 0                         |
-| `0x23` | `jlz target` | `ACC` as `i64` < 0                         |
-| `0x24` | `jmp target` | always                                     |
-| `0x25` | `jlw target` | always, and `LR = PC + 4` before jumping   |
+| Opcode | Mnemonic          | Taken when                              |
+| ------ | ----------------- | --------------------------------------- |
+| `0x20` | `jez rs, target`  | `rs == 0` (bit pattern)                 |
+| `0x21` | `jnz rs, target`  | `rs != 0`                               |
+| `0x22` | `jgz rs, target`  | `rs` as `i64` > 0                       |
+| `0x23` | `jlz rs, target`  | `rs` as `i64` < 0                       |
+
+The value tested is the one named, and it is read and left alone.
+
+### 6.3 Unconditional relative jumps — `target`
+
+| Opcode | Mnemonic       | Effect                                          |
+| ------ | -------------- | ----------------------------------------------- |
+| `0x24` | `jmp target`   | always                                          |
+| `0x25` | `jlw target`   | always, and `LR = PC + 4` before jumping        |
+
+The full 24-bit offset: −8,388,608 … 8,388,607 words, about ±32 MiB.
 
 A taken jump is not a fault: it arrives as an ordinary step that loads `PC` with the target.
 An untaken jump falls through to `PC + 4`. The jump itself never validates its target: a bad
@@ -383,141 +414,151 @@ one is reported by the fetch that follows, as `NoExecuteAddress` (target at or a
 `0x0200_0000_0000_0000`), `MisalignedAccess` (target not a multiple of 4), or
 `IllegalInstruction` (a word that does not decode).
 
-### 6.3 Memory operations
+### 6.4 Memory operations — `rd, memop` / `src, memop`
 
-`rN` holds the **address**, not the data. The immediate is a **byte** count applied to that
-register, so the stride matching the width is yours to state: `rmd [r5], #1` walks
+`rs` holds the **address**, not the data. The immediate is a **byte** count applied to that
+register, so the stride matching the width is yours to state: `rmd r1, [r5], #1` walks
 overlapping doubles and traps `MisalignedAccess` on the second one.
 
 | Opcode | Mnemonic | Effect                                                     |
 | ------ | -------- | ---------------------------------------------------------- |
-| `0x30` | `rmb`    | `ACC = u8` zero-extended                                   |
-| `0x31` | `rmbs`   | `ACC = i8` sign-extended                                   |
-| `0x32` | `rmh`    | `ACC = u16` zero-extended                                  |
-| `0x33` | `rmhs`   | `ACC = i16` sign-extended                                  |
-| `0x34` | `rmw`    | `ACC = u32` zero-extended                                  |
-| `0x35` | `rmws`   | `ACC = i32` sign-extended                                  |
-| `0x36` | `rmd`    | `ACC = u64`                                                |
-| `0x37` | `wmb`    | store low 8 bits of `ACC`                                  |
-| `0x38` | `wmh`    | store low 16 bits                                          |
-| `0x39` | `wmw`    | store low 32 bits                                          |
-| `0x3A` | `wmd`    | store all 64 bits                                          |
+| `0x30` | `rmb rd, memop`  | `rd = u8` zero-extended                            |
+| `0x31` | `rmbs rd, memop` | `rd = i8` sign-extended                            |
+| `0x32` | `rmh rd, memop`  | `rd = u16` zero-extended                           |
+| `0x33` | `rmhs rd, memop` | `rd = i16` sign-extended                           |
+| `0x34` | `rmw rd, memop`  | `rd = u32` zero-extended                           |
+| `0x35` | `rmws rd, memop` | `rd = i32` sign-extended                           |
+| `0x36` | `rmd rd, memop`  | `rd = u64`                                         |
+| `0x37` | `wmb src, memop` | store low 8 bits of `src`                          |
+| `0x38` | `wmh src, memop` | store low 16 bits                                  |
+| `0x39` | `wmw src, memop` | store low 32 bits                                  |
+| `0x3A` | `wmd src, memop` | store all 64 bits                                  |
 
-Every one of them moves its address register *before* the access is attempted in post and
-pre mode, and does so wrapping. A faulting load or store therefore leaves the pointer
-already moved — visible in the dump after the trap. The move happens even when the immediate
-is 0.
+A load writes its first operand; a store only reads it, which is why the manual spells that
+one `src`. Every one of them moves its address register *before* the access is attempted in
+post and pre mode, and does so wrapping. A faulting load or store therefore leaves the
+pointer already moved — visible in the dump after the trap. The move happens even when the
+immediate is 0.
 
-### 6.4 Register ALU and transfers
+Two idioms come straight out of this: `rmb r1, [r2], #1` is a one-instruction string walk,
+and `wmd r1, [r31, #-8]!` is a one-instruction push.
 
-| Opcode | Mnemonic   | Effect                                                        |
-| ------ | ---------- | ------------------------------------------------------------- |
-| `0x50` | `lda rN`   | `ACC = rN`                                                    |
-| `0x51` | `sta rN`   | `rN = ACC`                                                    |
-| `0x52` | `and rN`   | `ACC &= rN`                                                   |
-| `0x53` | `or rN`    | `ACC = ACC OR rN`                                             |
-| `0x54` | `xor rN`   | `ACC ^= rN`                                                   |
-| `0x55` | `shl rN`   | `ACC <<= rN`; count > 63 traps `IllegalOperand`               |
-| `0x56` | `shr rN`   | logical shift right                                           |
-| `0x57` | `shrs rN`  | arithmetic shift right (sign fill)                            |
-| `0x58` | `add rN`   | `ACC = ACC wrapping_add rN`                                   |
-| `0x59` | `sub rN`   | `ACC = ACC wrapping_sub rN`                                   |
+### 6.5 Register ALU and transfers — `rd, rs`
 
-The four two-result ops take a second register:
+| Opcode | Mnemonic       | Effect                                                        |
+| ------ | -------------- | ------------------------------------------------------------- |
+| `0x51` | `mov rd, rs`   | `rd = rs`                                                     |
+| `0x52` | `and rd, rs`   | `rd &= rs`                                                    |
+| `0x53` | `or rd, rs`    | `rd = rd OR rs`                                               |
+| `0x54` | `xor rd, rs`   | `rd ^= rs`                                                    |
+| `0x55` | `shl rd, rs`   | `rd <<= rs`; count > 63 traps `IllegalOperand`                |
+| `0x56` | `shr rd, rs`   | logical shift right                                           |
+| `0x57` | `shrs rd, rs`  | arithmetic shift right (sign fill)                            |
+| `0x58` | `add rd, rs`   | `rd = rd wrapping_add rs`                                     |
+| `0x59` | `sub rd, rs`   | `rd = rd wrapping_sub rs`                                     |
 
-| Opcode | Mnemonic        | Effect                                                          |
-| ------ | --------------- | --------------------------------------------------------------- |
-| `0x5A` | `mul rS1, rS2`  | `ACC` = low 64 bits of the unsigned product, `rS2` = high 64    |
-| `0x5B` | `muls rS1, rS2` | same for the signed 128-bit product                             |
-| `0x5C` | `div rS1, rS2`  | `ACC` = quotient, `rS2` = remainder; divisor 0 gives 0 in both  |
-| `0x5D` | `divs rS1, rS2` | signed quotient/remainder                                       |
+`mov` replaces v0's `lda`/`sta` pair: with an explicit destination, loading into the
+accumulator and storing it back *is* one register-to-register move. It lives at `0x51` (the
+old `sta` slot); `0x50` is free.
 
-`rS1` is read and left alone; `rS2` is where the second result goes and is destroyed.
-Naming the same register twice — `mul r11, r11` — is legal and puts the second result there,
-which is what the one-register spelling `mul r11` assembles to. Division by zero is not a
-trap: `div`/`divs` zero both destinations, `divi` zeroes `ACC` only.
+The four two-result ops take a third register:
 
-### 6.5 Floating point (`f64`)
+| Opcode | Mnemonic         | Effect                                                          |
+| ------ | ---------------- | --------------------------------------------------------------- |
+| `0x5A` | `mul rd, rs1, rs2`  | `rd` = low 64 bits of the unsigned product, `rs2` = high 64    |
+| `0x5B` | `muls rd, rs1, rs2` | same for the signed 128-bit product                            |
+| `0x5C` | `div rd, rs1, rs2`  | `rd` = quotient, `rs2` = remainder; divisor 0 gives 0 in both  |
+| `0x5D` | `divs rd, rs1, rs2` | signed quotient/remainder                                      |
+
+`rd` is also the multiplicand or dividend, so these stay two-address in their first operand.
+`rs1` is the factor or divisor and is read and left alone; `rs2` is where the second result
+goes and is destroyed. Naming one register in all three fields is legal — `mul r11, r11, r11`
+leaves the high half in `r11`, because `rs2` is written last. Division by zero is not a trap:
+`div`/`divs` zero both destinations, `divi` zeroes `rd` only.
+
+### 6.6 Floating point (`f64`)
 
 Floats are not a separate register class: a value is a raw `f64` bit pattern in one of the
-same 64-bit slots. `fcld`/`fclsd` convert an integer register to a float, `fcdl`/`fcdls`
-convert a float register back, and the four arithmetic ops take the left operand from `ACC`
-and the right from a register. Everything writes `ACC`.
+same 64-bit registers. Conversions take one source register and write another; the four
+arithmetic ops are two-address in `rd`; the compares read two registers and write a third.
 
-| Opcode | Mnemonic       | Effect                                                       |
-| ------ | -------------- | ------------------------------------------------------------ |
-| `0x5E` | `fcld rN`      | `ACC = (rN as u64 as f64)`                                   |
-| `0x5F` | `fclsd rN`     | `ACC = (rN as i64 as f64)`                                   |
-| `0x60` | `fcdl rN`      | `ACC = (f64 bits in rN) as u64` — truncating, saturating     |
-| `0x61` | `fcdls rN`     | same, as `i64`                                               |
-| `0x62` | `feq rS1, rS2` | `ACC = (f64(rS1) == f64(rS2))` as 1/0                        |
-| `0x63` | `flt rS1, rS2` | `ACC = (f64(rS1) <  f64(rS2))` as 1/0                        |
-| `0x64` | `fle rS1, rS2` | `ACC = (f64(rS1) <= f64(rS2))` as 1/0                        |
-| `0x65` | `fadd rN`      | `ACC = f64(ACC) + f64(rN)`                                   |
-| `0x66` | `fsub rN`      | `ACC = f64(ACC) − f64(rN)`                                   |
-| `0x67` | `fmul rN`      | `ACC = f64(ACC) × f64(rN)`                                   |
-| `0x68` | `fdiv rN`      | `ACC = f64(ACC) ÷ f64(rN)`; divisor `0` gives ±∞, or NaN for `0/0` |
+| Opcode | Mnemonic          | Effect                                                       |
+| ------ | ----------------- | ------------------------------------------------------------ |
+| `0x5E` | `fcld rd, rs`     | `rd = (rs as u64 as f64)`                                    |
+| `0x5F` | `fclsd rd, rs`    | `rd = (rs as i64 as f64)`                                    |
+| `0x60` | `fcdl rd, rs`     | `rd = (f64 bits in rs) as u64` — truncating, saturating      |
+| `0x61` | `fcdls rd, rs`    | same, as `i64`                                               |
+| `0x62` | `feq rd, rs1, rs2`| `rd = (f64(rs1) == f64(rs2))` as 1/0                         |
+| `0x63` | `flt rd, rs1, rs2`| `rd = (f64(rs1) <  f64(rs2))` as 1/0                         |
+| `0x64` | `fle rd, rs1, rs2`| `rd = (f64(rs1) <= f64(rs2))` as 1/0                         |
+| `0x65` | `fadd rd, rs`     | `rd = f64(rd) + f64(rs)`                                     |
+| `0x66` | `fsub rd, rs`     | `rd = f64(rd) − f64(rs)`                                     |
+| `0x67` | `fmul rd, rs`     | `rd = f64(rd) × f64(rs)`                                     |
+| `0x68` | `fdiv rd, rs`     | `rd = f64(rd) ÷ f64(rs)`; divisor `0` gives ±∞, or NaN for `0/0` |
 
-Four asymmetries are worth memorizing:
+Three asymmetries are worth memorizing:
 
-- **The comparisons do not read `ACC`.** `feq`/`flt`/`fle` read two registers and overwrite
-  `ACC` with `1` or `0`, unlike `fadd`, which uses `ACC` as its left operand. To compare the
-  value already in `ACC`, `sta` it to a register first.
-- **Conversions source from a register, not `ACC`.** `fcdl`/`fcdls` read the bits in `rN`, so
-  converting `ACC` is `sta rN` then `fcdl rN`, with the result landing back in `ACC`. `fcld`
-  reads its bits as *unsigned*, so `0xFFFF_FFFF_FFFF_FFFF` converts to 1.8e19 rather than
-  −1; `fclsd` is the signed form.
-- **Truncation, not rounding.** `fcdl`/`fcdls` round toward zero. Out-of-range and NaN
-  saturate rather than trap: NaN → 0, negatives → 0 for `fcdl`, ±∞ and overflow → the end of
-  the type.
-- **NaN is canonical.** Every arithmetic result that is NaN is stored as
-  `0x7FF8_0000_0000_0000`, so a hand-written NaN payload does not survive an operation.
-  IEEE comparison rules apply: a NaN compares false to everything, itself included, so
-  `feq`, `flt` and `fle` all answer 0 for it. There is no unordered result to test, so a
-  hand-rolled `>=` built as `flt; not` answers 1 for a NaN — IEEE says false — and `feq; not`
-  is exactly `!=`, which is true for a NaN and cannot be told apart from a real difference.
+- **Arithmetic reads `rd` as the left operand.** `fadd rd, rs` is `rd = rd + rs`, with the
+  bits on both sides reinterpreted as `f64`. Integer bits there are a bit pattern, not a
+  number — the ISA never converts implicitly, so `mov rd, ra` first.
+- **The comparisons do not read `rd`.** `feq rd, rs1, rs2` compares two registers and
+  overwrites `rd` with `1` or `0`.
+- **Conversions source from `rs`, not `rd`.** `fcdl rd, rs` reads the bits in `rs`, so
+  converting a value in a register needs no staging. `fcld` reads its bits as *unsigned*, so
+  `0xFFFF_FFFF_FFFF_FFFF` converts to 1.8e19 rather than −1; `fclsd` is the signed form.
+
+Truncation, not rounding: `fcdl`/`fcdls` round toward zero. Out-of-range and NaN saturate
+rather than trap: NaN → 0, negatives → 0 for `fcdl`, ±∞ and overflow → the end of the type.
+
+NaN is canonical: every arithmetic result that is NaN is stored as
+`0x7FF8_0000_0000_0000`, so a hand-written NaN payload does not survive an operation. IEEE
+comparison rules apply: a NaN compares false to everything, itself included, so `feq`, `flt`
+and `fle` all answer 0 for it. There is no unordered result to test, so a hand-rolled `>=`
+built as `flt; not` answers 1 for a NaN — IEEE says false — and `feq; not` is exactly `!=`,
+which is true for a NaN and cannot be told apart from a real difference.
 
 Arithmetic rounds to nearest, ties to even, with no way to change it. There is no float
 immediate and no pseudo-instruction for one: load a `#d64` constant with `rmd` (§9.3), or
 build the bits in a register.
 
-### 6.6 Link register operations
+### 6.7 Link register operations
 
-| Opcode | Mnemonic   | Effect                                                |
-| ------ | ---------- | ----------------------------------------------------- |
-| `0xE0` | `llr rN`   | `LR = rN` (load LR **from** a register)               |
-| `0xE1` | `slr rN`   | `rN = LR` (store LR **into** a register)              |
-| `0xE2` | `rlr memop`| `LR = mem64`                                          |
-| `0xE3` | `wlr memop`| `mem64 = LR`                                          |
+| Opcode | Mnemonic      | Effect                                                |
+| ------ | ------------- | ----------------------------------------------------- |
+| `0xE0` | `llr rs`      | `LR = rs` (load LR **from** a register)               |
+| `0xE1` | `slr rd`      | `rd = LR` (store LR **into** a register)              |
+| `0xE2` | `rlr memop17` | `LR = mem64`                                          |
+| `0xE3` | `wlr memop17` | `mem64 = LR`                                          |
 
-`rlr`/`wlr` take the same `{register, pre, writeback, imm17}` operand as the memory ops and
-adjust the register the same way. These four are the only instructions that move `LR` other
-than the linking jumps and `rtl`.
+`rlr`/`wlr` take the same brackets, flags and spellings as the memory ops but with a 17-bit
+byte count, because they have no destination register to spend — `LR` is the destination.
+These four are the only instructions that move `LR` other than the linking jumps and `rtl`.
 
-### 6.7 Register jumps and zero-operand ops
+### 6.8 Register jumps, single-register and zero-operand ops
 
-| Opcode | Mnemonic | Effect                                                          |
-| ------ | -------- | --------------------------------------------------------------- |
-| `0x40` | `jtr rN` | `PC = rN`; no link, `ACC` untouched                             |
-| `0x41` | `jlr rN` | `LR = PC + 4`, then `PC = rN`                                   |
-| `0xF0` | `zero`   | `ACC = 0`                                                       |
-| `0xF1` | `not`    | `ACC = !ACC`                                                    |
-| `0xF2` | `lpc`    | `ACC =` address of this `lpc`                                   |
-| `0xF3` | `rtl`    | `PC = LR`, `LR = 0`; traps `JumpLinkEmpty` when `LR == 0`       |
-| `0xFE` | `nop`    | `PC += 4`, nothing else                                         |
-| `0xFF` | `hlt`    | stop the run                                                    |
+| Opcode | Mnemonic   | Effect                                                          |
+| ------ | ---------- | --------------------------------------------------------------- |
+| `0x40` | `jtr rs`   | `PC = rs`; no link, no register written                          |
+| `0x41` | `jlr rs`   | `LR = PC + 4`, then `PC = rs`                                    |
+| `0xF0` | `zero rd`  | `rd = 0`                                                        |
+| `0xF1` | `not rd`   | `rd = !rd`                                                      |
+| `0xF2` | `lpc rd`   | `rd =` address of this `lpc`                                    |
+| `0xF3` | `rtl`      | `PC = LR`, `LR = 0`; traps `JumpLinkEmpty` when `LR == 0`        |
+| `0xFE` | `nop`      | `PC += 4`, nothing else                                         |
+| `0xFF` | `hlt`      | stop the run                                                    |
 
-### 6.8 Opcode map
+### 6.9 Opcode map
 
-Assigned: 59 of 256.
+Assigned: 61 of 256.
 
 ```
 0x01 ldi   0x02 addi  0x03 subi  0x04 muli  0x05 divi
+0x06 shli  0x07 shri  0x08 shrsi
 0x20 jez   0x21 jnz   0x22 jgz   0x23 jlz   0x24 jmp   0x25 jlw
 0x30 rmb   0x31 rmbs  0x32 rmh   0x33 rmhs  0x34 rmw   0x35 rmws
 0x36 rmd   0x37 wmb   0x38 wmh   0x39 wmw   0x3A wmd
 0x40 jtr   0x41 jlr
-0x50 lda   0x51 sta   0x52 and   0x53 or    0x54 xor
+0x51 mov   0x52 and   0x53 or    0x54 xor
 0x55 shl   0x56 shr   0x57 shrs  0x58 add   0x59 sub
 0x5A mul   0x5B muls  0x5C div   0x5D divs
 0x5E fcld  0x5F fclsd 0x60 fcdl  0x61 fcdls 0x62 feq
@@ -528,23 +569,26 @@ Assigned: 59 of 256.
 
 Everything else is unassigned and traps `IllegalInstruction`. `0x00` is deliberately
 unassigned — a zero word is a bug, not a no-op, which is why `nop` sits next to `hlt` at
-`0xFE`. `0xF4`–`0xFD` belonged to a retired control-flow layout and also trap, so a stale
-image fails instead of executing as something else.
+`0xFE`. `0x50` is free (it was `lda`; `mov` took `0x51`), and `0xF4`–`0xFD` belonged to a
+retired control-flow layout, so a stale image fails instead of executing as something else.
 
-### 6.9 Semantics that bite
+### 6.10 Semantics that bite
 
-- **Signedness is per instruction.** `jgz`, `jlz`, `shrs`, `muls`, `divs` and `divi` read
-  the same bits as `i64`; everything else is unsigned or wrapping. `ldi #-1` then `sub`
-  leaves bits that `jgz` calls negative.
+- **Signedness is per instruction.** `jgz`, `jlz`, `shrs`, `shrsi`, `muls`, `divs` and
+  `divi` read the same bits as `i64`; everything else is unsigned or wrapping. `ldi r1, #-1`
+  then `sub r1, r2` leaves bits that `jgz` calls negative.
+- **There is no compare instruction.** Equality is a subtraction and a zero test, which is
+  exact under wrapping. Ordering is not: `mov t, a; sub t, b; jlz t` answers wrongly when the
+  difference crosses the sign bit — unsigned `0 < 0x8000_0000_0000_0001` and signed
+  `i64::MIN < 1` both compute a positive difference.
 - **Arithmetic wraps, silently.** No flags, no overflow trap. Detect overflow by comparing
   before and after, or widen with `mul` before truncating.
-- **Immediates alias past their signed maximum.** `ldi #0xFFFFFF` is −1, and `#0x800000` is
-  −8,388,608. Only above `0xFFFFFF` is a literal an assembly error. The memory operand is
-  the same one bit lower: `#0x1FFFF` is −1 and `#0x10000` is −65,536. The ruleset's `$assert`
-  guarding that 17-bit window is currently commented out, so an out-of-window byte count
-  **silently wraps** instead of failing.
+- **Immediates alias past their signed maximum.** `ldi r1, #0x40000` is −262,144. Only above
+  `0x7FFFF` is a literal an assembly error. The memory operand is the same one field lower:
+  `#0x800` is −2,048, and the ruleset's window assertion is **disabled**, so an
+  out-of-window byte count silently wraps instead of failing.
 - **Shift counts above 63 trap**, they are not masked. Counts are `u64`, so a negative count
-  is unrepresentable.
+  is unrepresentable — but a large immediate is encodable and traps at run time.
 - **`PC` is the current instruction.** Relative jumps and `lpc` count from it; `LR` is
   `PC + 4`. Nothing compensates with −4.
 - **Only `rtl` can fail as a branch.** `jtr`, `jlr` and `jlw` accept any target; a
@@ -556,17 +600,13 @@ image fails instead of executing as something else.
 - **`LR` is one slot.** Nothing checks nesting depth; only emptiness is detectable, and only
   by `rtl`.
 - **Floating point is `f64` on raw bits, and the register shapes are not uniform.**
-  `fadd`/`fsub`/`fmul`/`fdiv` read `ACC` as the left operand, but `feq`/`flt`/`fle` read two
-  registers and ignore `ACC` as an input; conversions read `rN` and never `ACC`. A value is
-  only a float by convention — put integer bits where a float op expects them and you get
-  a reinterpretation, not a conversion.
+  `fadd`/`fsub`/`fmul`/`fdiv` are two-address in `rd`, the compares read two registers and
+  write a third, and conversions read one register and write another. A value is only a
+  float by convention — put integer bits where a float op expects them and you get a
+  reinterpretation, not a conversion.
 - **No float trap ever fires, and NaN is canonical.** `fdiv` by zero gives ±∞ (NaN for
   `0/0`) where `divi` gives 0, float→int saturates (NaN → 0) instead of trapping, and every
-  arithmetic NaN is rewritten to `0x7FF8_0000_0000_0000`. IEEE comparisons make a NaN false
-  against itself, so every compare answers 0 for a NaN — but a hand-built `>=` from
-  `flt; not` answers 1, where IEEE says false.
-
----
+  arithmetic NaN is rewritten to `0x7FF8_0000_0000_0000`.
 
 ## 7. Memory map
 
@@ -599,10 +639,12 @@ RNG  port   0xFF00_0000_0000_0000     offset 0 only: reads are entropy, stores t
   This gate is the one check that runs ahead of the alignment rule of §7.2: a `PC` that is
   both out of region and misaligned reports `NoExecuteAddress`.
 - **A label is a ROM offset**, i.e. an address with tag 0, so `ldi #msg` produces a value the
-  memory ops accept directly. That only works while the address fits 24 signed bits, so a
-  label must sit below 8 MiB — room no image in this tree comes close to using.
+  memory ops accept directly. That only works while the address fits 19 signed bits, so a
+  label must sit below **256 KiB** — still far more than any image in this tree uses, but a
+  hard ceiling that a large image would hit before anything else does.
 - **RAM addresses are not loadable by `ldi`** — the tag byte is above the immediate window.
-  Build them: `ldi #2; shl (56)` for MMIO, or read a `#d64` constant out of ROM (§9.3).
+  Build them: `ldi r0, #2; shli r0, #56` for MMIO, or read a `#d64` constant out of ROM
+  (§9.3).
 - **ROM is immutable, RAM is not.** Store to ROM traps `BusFault`; staging instructions into
   RAM and `jtr`-ing to them is how self-modifying code works. Region `0xFF` refuses stores
   the same way, but nothing executes from it (§7.3).
@@ -648,7 +690,7 @@ decides how many bytes come back:
 
 | Access at offset 0          | Result                                               |
 | --------------------------- | ---------------------------------------------------- |
-| `rmb`                       | 1 fresh byte, zero-extended into `ACC`               |
+| `rmb rN, [r24]`             | 1 fresh byte, zero-extended into the register         |
 | `rmh`, `rmhs`               | 2 fresh bytes                                        |
 | `rmw`, `rmws`               | 4 fresh bytes                                        |
 | `rmd`                       | 8 fresh bytes                                        |
@@ -666,10 +708,8 @@ Building the address is the usual two steps, since the tag byte is above `ldi`'s
 (§9.3):
 
 ```asm
-    ldi #56                     ; shift count
-    sta r1
-    ldi #-1                     ; 0xFFFF_FFFF_FFFF_FFFF
-    shl r1                      ; ACC = 0xFF00_0000_0000_0000
+    ldi r24, #-1                ; 0xFFFF_FFFF_FFFF_FFFF
+    shli r24, #56               ; r24 = 0xFF00_0000_0000_0000
 ```
 
 When the host call fails — a sandbox that filters `getrandom`, a kernel before the pool is
@@ -733,26 +773,21 @@ other than these three is `BusFault`.
 **Opening a file to read** (mode 1), given the control base in `r3`:
 
 ```asm
-    lda r3
-    sta r4
-    ldi #1
-    wmb [r4, #1]!       ; r4 += 1, then write 1 to the mode register
+    ldi r9, #1
+    wmb r9, [r3, #1]    ; write 1 to the mode register; r3 is left alone
 ```
 
 **Reading the length** (8-byte LE) and computing the one-past-the-end address:
 
 ```asm
-    lda r3
-    sta r4
-    rmd [r4, #8]!       ; ACC = file length; r4 += 8
-    add r2              ; ACC = data base + length
-    sta r7              ; r7 = end
+    rmd r7, [r3, #8]    ; r7 = file length; r3 is left alone
+    add r7, r2          ; r7 = data base + length
 ```
 
 **Walking bytes**, one instruction per byte:
 
 ```asm
-    rmb [r8], #1        ; ACC = *cursor, then cursor += 1
+    rmb r6, [r8], #1    ; r6 = *cursor, then cursor += 1
 ```
 
 Pitfalls worth knowing before they cost you a run:
@@ -829,14 +864,12 @@ Strings (`#d "…"`) need no wrapper.
 
 ### 9.3 Constants, labels, and addresses
 
-`ldi` reaches only 24 signed bits. For anything wider, build it at runtime or read it from a
-`#d64` table:
+`ldi` reaches only 19 signed bits. For anything wider, build it with the immediate shifts or
+read it from a `#d64` table:
 
 ```asm
-    ldi #56                     ; shift count
-    sta r1
-    ldi #2                      ; region tag 0x02
-    shl r1                      ; ACC = 0x0200_0000_0000_0000
+    ldi r5, #2                  ; region tag 0x02
+    shli r5, #56                ; r5 = 0x0200_0000_0000_0000
 ```
 
 ```asm
@@ -847,20 +880,20 @@ addrs:
 ```
 
 ```asm
-    ldi #addrs                  ; ROM offset, fits in 24 bits
-    sta r14
-    rmd [r14], #8               ; ACC = first constant, r14 += 8
-    rmd [r14]                   ; ACC = second constant
+    ldi r14, #addrs             ; ROM offset, fits in 19 bits
+    rmd r5, [r14], #8           ; r5 = first constant, r14 += 8
+    rmd r6, [r14]               ; r6 = second constant
 ```
 
 Useful idioms:
 
 | Want              | Do                                                        |
 | ----------------- | --------------------------------------------------------- |
-| all ones          | `ldi #-1`                                                 |
-| `0xFFFF_FFFF`     | `ldi #-1` then `shr` by a register holding 32             |
-| any small negative| `ldi #-n`; immediates sign-extend, so `addi #-1` decrements |
-| RAM base + offset | build the base once, `addi #offset`                        |
+| all ones          | `ldi r1, #-1`                                             |
+| `0xFFFF_FFFF`     | `ldi r1, #-1` then `shri r1, #32`                         |
+| any small negative| `ldi rN, #-n`; immediates sign-extend, so `addi rN, #-1` decrements |
+| a region base     | `ldi rN, #tag` then `shli rN, #56`                        |
+| RAM base + offset | build the base once, then `addi rN, #offset` or `[rN, #offset]` |
 
 A float literal comes in the same way, because there is no float immediate: write the
 `f64` bit pattern as a `#d64` (`1.0` is `0x3FF0_0000_0000_0000`, `−2.5` is
@@ -879,13 +912,13 @@ no-op. Unaligned data is not an assembly error; it is a `MisalignedAccess` at ru
 
 ```asm
 #ruledef {
-    load32 {r: reg}, {v: u32} => asm {
-        ldi #{v}
-        sta {r}
+    basedef {r: reg}, {hi: u32} => asm {
+        ldi {r}, #{hi}
+        shli {r}, #48
     }
 }
 
-    load32 r3, 0x1000       ; ldi #0x1000 / sta r3
+    basedef r2, 0x201       ; ldi r2, #0x201 / shli r2, #48
 ```
 
 `#{…}` is a substitution, not an expression: `#{v + 4}` does not parse, so compute at the
@@ -900,10 +933,11 @@ that case never has to distinguish an instruction from a macro.
 - **Check that a jump target is word-aligned.** `(target - $) / 4` truncates, so an
   unaligned label silently assembles a jump into the middle of a word, which the next fetch
   then traps on.
-- **Widen an immediate.** `ldi #0x1000000` is `argument is out of range for type i24`, never
-  a truncation. Values from `0x800000` to `0xFFFFFF` assemble and become negative.
-- **Enforce the 17-bit memory window.** The `$assert` is currently disabled, so
-  `[r5], #0x10000` assembles and means −65,536.
+- **Widen an immediate.** `ldi r1, #0x80000` is `argument is out of range for type i19`,
+  never a truncation. Values from `0x40000` to `0x7FFFF` assemble and become negative.
+- **Enforce the memory windows.** The `$assert` was removed during v0 testing, so
+  `[r5], #0x800` assembles and means −2,048, and the 17-bit LR forms wrap at ±65,536 with no
+  diagnostic at all.
 - **Provide pseudo-instructions, a stack, register allocation, or a 64-bit load.** What you
   write is what the machine gets.
 
@@ -914,15 +948,16 @@ that case never has to distinguish an instruction from a macro.
 ### 10.1 Reading the dump
 
 ```
-CPU State | PC: 0x00000030 (48) | LR: 0x0000000000000000 | ACC: 0x0000000000000000 | Halted: true
+CPU State | PC: 0x00000020 (32) | LR: 0x0000000000000000 | Halted: true
  R0 : 0x0200000000000000 | R1 : 0x0000000000000038 | ...
 ```
 
 - `PC` is decimal and hex, because it is the number you compare against labels and dumps.
 - `LR` sits next to `PC`: `LR: 0` on a return names the missing link without decoding an
   instruction.
-- `ACC` and every register are 64-bit hex. Negative values wear their two's-complement form,
-  so `-1` reads `0xffffffffffffffff`.
+- Every register is 64-bit hex. Negative values wear their two's-complement form, so `-1`
+  reads `0xffffffffffffffff`. There is no accumulator column, because there is no
+  accumulator.
 - `Halted: false` means the run ended on something other than `hlt` — a trap or the budget.
 - There is no `SP` column, because there is no `SP`. `r31` is only a convention.
 
@@ -959,7 +994,7 @@ and no way to inspect state mid-run except by halting earlier.
 | Symptom                                                     | Likely cause                                                        |
 | ----------------------------------------------------------- | ------------------------------------------------------------------- |
 | `no match found for instruction` for every line              | missing `#include "artisa.ruleset.asm"`                             |
-| `argument is out of range for type i24`                      | literal wider than 24 signed bits; build it at run time              |
+| `argument is out of range for type i19`                      | literal wider than 19 signed bits; build it at run time              |
 | `[rN, #imm]` leaves `rN` unmoved                            | that is offset by design; add `!` for pre-index                     |
 | `BadMagic` / `truncated` on `run`                            | running a raw `.bin`; pack it with `artvm asm`                       |
 | `IllegalInstruction` with `PC: 0x0`                          | the entry word is zero — empty/wrong image, or code not at offset 0  |
@@ -996,7 +1031,7 @@ halts at instruction `N` never attempts `N + 1`.
 - **Cut a run short:** `-c N` with a small `N`, then read the dump. This is the only
   breakpoint the toolchain has.
 - **Report through registers:** `validation.asm` writes a code to `r30` and halts; the dump
-  is the assertion. Copy that convention: `ldi #code; sta r30; hlt`.
+  is the assertion. Copy that convention: `ldi r30, #code; hlt`.
 - **Check yourself from inside the program:** `call.asm` prints one letter per passing check
   and `!` plus the failing letter otherwise, so a run produces `123456789AB` or names the
   break point.
@@ -1006,8 +1041,8 @@ halts at instruction `N` never attempts `N + 1`.
 
 ## 11. Bundled examples
 
-All four live in `asm/examples/`. Their header comments were written for the older
-`customasm` + `.bin` workflow; the commands below are the current ones.
+All four live in `asm/examples/`, ported to v2 and with headers that state what a run must
+produce.
 
 | Source           | Demonstrates                                          | Run and expect                                  |
 | ---------------- | ----------------------------------------------------- | ----------------------------------------------- |
@@ -1049,6 +1084,9 @@ Things that are not there, so you do not go looking:
   arithmetic beyond the two-word products of `mul`/`muls`. A float constant is a `#d64`
   in ROM read with `rmd`.
 - **No 64-bit immediate and no pseudo-instructions.** Build wide constants by hand.
+- **No compare instruction.** Equality is a subtraction, which is exact; ordering is not,
+  because a wrapping subtraction can cross the sign bit (§6.10). `<` on unsigned values
+  needs a case analysis until `cmpu`/`cmps` land (`FUTURE.md` A2).
 - **No assembly-time alignment or jump-target checks.**
 - **No disassembler, no debugger, no breakpoints.** `-c` and the final dump are the surface.
 - **No cycle count reported.** `run` returns nothing about budget consumption; bisect `-c`.

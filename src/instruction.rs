@@ -1,39 +1,65 @@
 // SPDX-FileCopyrightText: 2026 Rinaldi Widianto
 // SPDX-License-Identifier: MPL-2.0
 
-//! --- Arinanto Toy ISA (ArtISA) ---
+//! --- Arinanto Toy ISA (ArtISA) v2 ---
 //! Inspired by TIS-100 and RISC
 //!
-//! Single accumulator ACC with 32 general-purpose scratchpad registers (r0 to r31)
-//! Registers and memory values are 64-bit wide (i64/u64), memory is byte-addressable
-//! Instructions are 32-bit wide: 8-bit Opcode, 24-bit Immediate (I-Type)
-//!                          or: 8-bit Opcode, 5-bit Rs1, 19-bit Unused (R-Type)
-//!                          or: 8-bit Opcode, 5-bit Rs1, 5-bit Rs2, 14-bit Unused
-//!                              (mul, muls, div, divs and the float compares
-//!                               feq, flt, fle)
-//!                          or: 8-bit Opcode, 5-bit Rs1, 1-bit pre, 1-bit writeback,
-//!                              17-bit Immediate (memory ops and the two LR memory ops)
+//! 32 general-purpose 64-bit registers r0..r31 and nothing else. Every
+//! instruction names its destination: there is no accumulator, no implicit
+//! operand, and no instruction that reads or writes a register it was not
+//! given. No register is hardwired. r31 is ordinary; the VM seeds it with one
+//! past the end of RAM, and a stack is a convention built on that by programs,
+//! not a mechanism this ISA knows about.
 //!
-//! Machine state is ACC, r0..r31, PC and LR, all u64. There is no SP: r31 is an
-//! ordinary register that the VM seeds with one past the end of RAM, and a stack
-//! is something a program builds out of it plus the memory ops below. That is a
-//! convention, not a mechanism -- the ISA neither knows nor checks that anything
-//! is a stack pointer.
+//! This module is the ground truth for the encoding. `asm/artisa.ruleset.asm`
+//! is transcribed from it and `Instruction::decode()` is the referee between
+//! the two: a mismatch surfaces as `Trap::IllegalInstruction` at run time, never
+//! as a wrong answer. `src/cpu.rs` is the ground truth for behaviour -- what a
+//! word does rather than how it is spelled.
 //!
-//! LR starts at 0 and is the one place a return address can live without memory:
-//! jlw and jlr write `PC + 4` into it, rtl reads it and clears it, so a nonzero
-//! value means a link is pending. 0 is a sound sentinel because a fetched PC is
-//! at least 0, so no real link can be 0.
+//! Registers and memory values are 64-bit (i64/u64); memory is byte-addressable.
+//! Instructions are 32-bit words: an 8-bit opcode and 24 operand bits, filled as
+//! one of
+//!
+//!     immediate ALU        op:8  rd:5   imm19                      signed
+//!     conditional jump     op:8  rs:5   offset19                   signed words
+//!     unconditional jump   op:8  offset24                          signed words
+//!     register jump        op:8  rs:5   -:19
+//!     load                 op:8  rd:5   rs:5  pre:1  wb:1  imm12   signed bytes
+//!     store                op:8  src:5  rs:5  pre:1  wb:1  imm12   signed bytes
+//!     LR memory op         op:8  rs:5   pre:1  wb:1  imm17         signed bytes
+//!     reg-reg              op:8  rd:5   rs:5  -:14
+//!     reg-reg-reg          op:8  rd:5   rs1:5 rs2:5  -:9
+//!     single register      op:8  rd:5   -:19
+//!     zero-operand         op:8
+//!
+//! `rd` is written and `rs` is only read, unless an instruction says otherwise.
+//! rd is bits 23..19, the first operand field of every form that has one; rs is
+//! bits 18..14 and rs2 bits 13..9. The ALU forms are two-address: `add rd, rs`
+//! is a read-modify-write of rd, and the destination is also the left operand.
+//! Naming one register in both a rd and a rs slot is legal and means exactly
+//! what it reads as. A store does not write its first field, so the spelling
+//! there is `src` -- the value, with the address register inside the brackets.
+//!
+//! The explicit destination is what cost the fields their width: 24 -> 19 bits
+//! of ALU immediate (so `ldi rd, #label` reaches a 256 KiB image, not 8 MiB),
+//! and 17 -> 12 bits of memory offset. rlr and wlr write LR and need no
+//! destination, so both keep 17 bits. FUTURE.md §3-§4 is the record.
+//!
+//! Machine state is r0..r31, PC and LR, all u64, plus the memory bus. LR starts
+//! at 0 and is the one place a return address can live without memory: jlw and
+//! jlr write `PC + 4` into it, rtl reads it and clears it, so a nonzero value
+//! means a link is pending. 0 is a sound sentinel because a fetched PC is at
+//! least 0, so no real link can be 0.
 //!
 //! Control flow has three shapes:
-//!   * jez..jmp: 24-bit signed WORD offset, relative to the jump itself.
-//!   * jlw: that same offset, and it links.
+//!   * jez..jmp: 19-bit signed WORD offset, relative to the jump itself.
+//!   * jmp and jlw: the full 24-bit signed word offset; jlw also links.
 //!   * jtr/jlr: an absolute BYTE address taken from a register; jlr links.
 //! plus rtl, which is not a jump so much as the return half of the two that
-//! link. Nothing here jumps to an address it did not get from a label, an
-//! instruction word or a register: ACC is never a target source, which is what
-//! frees the accumulator to carry an argument in and a result out at the same
-//! time.
+//! link. Nothing here jumps to an address it was not given by a label, an
+//! instruction word or a register; no register is consumed by a jump except by
+//! being read, which is what lets a call carry an argument through unchanged.
 //!
 //! LR is one slot and every linking jump overwrites it unconditionally, so a
 //! routine that calls anything must move its own incoming link somewhere first.
@@ -49,16 +75,21 @@
 //! Nesting depth is the programmer's stack; the ISA checks the slot's emptiness,
 //! never its depth.
 //!
-//! Memory ops take {Rs1, pre, writeback, imm17}: the register holds the address,
-//! and the 17-bit signed immediate is a byte count applied to that register.
-//! Post (pre=0: access at the register, then move it) and pre (pre=1, writeback=1:
-//! move it, then access where it now points) both commit the move -- ARM64's
-//! post-index and pre-index. The third code, pre=1 with writeback=0, is offset:
-//! the address is Rs1 + imm and Rs1 is left alone, ARM64's plain offset form.
-//! All three have an assembler spelling: `[rN, #imm]` is offset, `[rN, #imm]!`
-//! is pre and `[rN], #imm` is post. A pre-decrement store is a push, a
-//! post-increment load is a walk, and because the immediate is a byte count on
-//! the register rather than a scaled displacement, no field ever needed scaling.
+//! The memory operand is {rd or src, rs, pre, wb, imm12} for loads and stores:
+//! rs holds the address, and the 12-bit signed immediate is a byte count applied
+//! to that register. Post (pre=0: access at the register, then move it) and pre
+//! (pre=1, wb=1: move it, then access where it now points) both commit the move.
+//! The third code, pre=1 with wb=0, is offset: the address is rs + imm and rs is
+//! left alone. All three have an assembler spelling: `[rN, #imm]` is offset,
+//! `[rN, #imm]!` is pre and `[rN], #imm` is post. A pre-decrement store is a
+//! push, a post-increment load is a walk, and because the immediate is a byte
+//! count on the register rather than a scaled displacement, no field ever needed
+//! scaling. Multi-byte accesses must be aligned to their own width -- byte 1,
+//! half 2, word 4, double 8 -- or the VM traps `MisalignedAccess`.
+//!
+//! rlr and wlr take the same flags with a 17-bit byte count and no destination
+//! register, because LR is the destination. Everything else about them matches
+//! the loads and stores, including the move-before-fault behaviour.
 //!
 //! The ISA does not say when PC advances or what it holds while an instruction
 //! runs; that is the VM's step contract, documented at the top of `src/cpu.rs`.
@@ -67,8 +98,8 @@
 //!
 //! Executable memory is almost not a special case: the instruction word is read
 //! through the same region-tagged path as any load, so PC may point into RAM, and
-//! that path applies the same alignment rule -- a 4-byte access on a multiple of 4
-//! -- so a fetch at an address that is not word-aligned traps `MisalignedAccess`
+//! that path applies the same alignment rule -- a 4-byte access on a multiple of
+//! 4 -- so a fetch at an address that is not word-aligned traps `MisalignedAccess`
 //! before anything is decoded. What fetch does add is a region gate: a PC at or
 //! above `0x0200_0000_0000_0000` -- MMIO, the random source at 0xFF, or an
 //! unassigned tag -- traps `NoExecuteAddress` before the read, so only ROM and RAM
@@ -79,10 +110,15 @@
 //! lpc is the only instruction that reads PC: it yields the address of the lpc
 //! itself, which is what makes position-independent code possible and what a
 //! hand-built relative offset counts from. It is the only way to learn an
-//! address without being handed a label. slr reads LR and llr writes it, both
-//! through a general register rather than through memory. hlt stops the run; nop
-//! is the identity, one word of PC for nothing, which is what makes a
-//! patched-out instruction cheap to leave in place.
+//! address without being handed a label. slr reads LR into a register and llr
+//! writes LR from one, both through the register file rather than memory. hlt
+//! stops the run; nop is the identity, one word of PC for nothing, which is what
+//! makes a patched-out instruction cheap to leave in place.
+//!
+//! Three instructions here are v2 additions rather than a re-encoding: shli,
+//! shri and shrsi (0x06..0x08) take the shift count from the instruction word
+//! instead of a register. They are A4 from FUTURE.md §7, landed early, and the
+//! count must still be 0..=63 at run time or the VM traps `IllegalOperand`.
 use crate::error::Trap;
 use crate::register::RegId;
 
@@ -104,144 +140,180 @@ type R1R2R3 = (RegId, RegId, RegId);
 #[allow(non_camel_case_types)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Instruction {
-    // --- I-Type (8-bit Opcode, 24-bit Immediate) ---
-    // Note: A 24-bit immediate can only hold values from -8,388,608 to 8,388,607.
-    // To load a full 64-bit value, the assembler must use a pseudo-instruction
-    // (e.g., multiple ldi shifts/adds), but the decoded VM instruction only holds i32.
-    ldi(R1Imm19),   // [0x01] Load Immediate into ACC (sign-extended to 64-bit)
-    addi(R1Imm19),  // [0x02] Wrapping add Immediate to ACC
-    subi(R1Imm19),  // [0x03] Wrapping subtract Immediate from ACC
-    muli(R1Imm19),  // [0x04] Wrapping multiply Immediate with ACC
-    divi(R1Imm19),  // [0x05] Wrapping divide ACC by Immediate
-    shli(R1Imm19),  // [0x06] Logical/Arithmetic shift left Immediate
-    shri(R1Imm19),  // [0x07] Logical shift right (unsigned) Immediate
-    shrsi(R1Imm19), // [0x08] Arithmetic shift right (signed) Immediate
+    // --- Immediate ALU (8-bit opcode, 5-bit rd, 19-bit immediate) ---
+    // rd is both source and destination. The immediate is signed,
+    // -262,144 .. 262,143, and is sign-extended to 64 bits before use, which is
+    // why `addi rd, #-7` subtracts. That reach is 256 KiB, so `ldi rd, #label`
+    // addresses any image this tree produces; a larger image would need a base
+    // register or PC-relative addressing (FUTURE.md §7, A1). A 64-bit constant
+    // still takes several instructions -- there is no pseudo-instruction for
+    // one. addi/subi/muli wrap silently; divi is signed, yields 0 for 0, and
+    // `i64::MIN / -1` wraps to `i64::MIN` rather than trapping.
+    //
+    // shli/shri/shrsi are the v2 additions: the count comes from the word
+    // instead of a register. The count must be 0..=63 at run time or the VM
+    // traps IllegalOperand -- the assembler will happily encode one that cannot
+    // run.
+    ldi(R1Imm19),   // [0x01] Rd = sign-extended immediate
+    addi(R1Imm19),  // [0x02] Rd = Rd wrapping_add immediate
+    subi(R1Imm19),  // [0x03] Rd = Rd wrapping_sub immediate
+    muli(R1Imm19),  // [0x04] Rd = Rd wrapping_mul immediate
+    divi(R1Imm19),  // [0x05] Rd = Rd / immediate, signed; 0 divisor -> 0
+    shli(R1Imm19),  // [0x06] Rd <<= immediate, 0..=63
+    shri(R1Imm19),  // [0x07] Rd >>= immediate, logical
+    shrsi(R1Imm19), // [0x08] Rd >>= immediate, arithmetic
 
-    // Jump targets are also 24-bit immediates
-    jez(R1Imm19), // [0x20] Jump relative word if ACC == 0
-    jnz(R1Imm19), // [0x21] Jump relative word if ACC != 0
-    jgz(R1Imm19), // [0x22] Jump relative word if ACC > 0
-    jlz(R1Imm19), // [0x23] Jump relative word if ACC < 0
-    jmp(Imm24),   // [0x24] Unconditional Jump relative word
-    jlw(Imm24),   // [0x25] Unconditional relative word jump, LR = PC + 4
+    // --- Conditional relative jumps (8-bit opcode, 5-bit rs, 19-bit offset) ---
+    // The value tested is the one named: jez/jnz test the 64 bits for zero,
+    // jgz/jlz read them as i64. rs is read and left alone. The immediate is a
+    // signed WORD count relative to the jump's own address, so the assembler
+    // divides by four and -262,144..262,143 words is about +-1 MiB of reach.
+    // Untaken is a fall-through; a taken jump is not a Trap.
+    jez(R1Imm19), // [0x20] Jump relative if rs == 0
+    jnz(R1Imm19), // [0x21] Jump relative if rs != 0
+    jgz(R1Imm19), // [0x22] Jump relative if rs > 0, signed
+    jlz(R1Imm19), // [0x23] Jump relative if rs < 0, signed
 
-    // Memory operations (R-Type only). Rs1 holds the address, not the data, and
-    // multi-byte accesses must be aligned to their own width or the VM traps
+    // --- Unconditional relative jumps (24-bit word offset) ---
+    // Same base and scaling as the four above, with the whole field -- about
+    // +-32 MiB. jlw links: it writes PC + 4 into LR before branching.
+    jmp(Imm24), // [0x24] Unconditional jump relative
+    jlw(Imm24), // [0x25] Unconditional jump relative, LR = PC + 4
+
+    // Memory operations. The first field is the destination for a load and the
+    // source for a store; the address is rs, either named by the opcode's
+    // width or adjusted by the two flags and the 12-bit byte count:
+    // post (pre 0) accesses at rs and moves it afterwards; pre (pre 1, wb 1)
+    // moves it first and accesses where it now points; offset (pre 1, wb 0)
+    // accesses at rs + imm and leaves rs alone. A pre-decrement store is a
+    // one-instruction push and a post-increment load a one-instruction walk.
+    // pre 0 with an immediate of 0 is the plain case: all-zero flag bits.
+    //
+    // Multi-byte accesses must be aligned to their own width or the VM traps
     // MisalignedAccess: byte 1, half 2, word 4, double 8. The width comes from
-    // the opcode, so the matching alignment is the programmer's to keep.
-    // Each memory operation carries a register, the pre and writeback flags and
-    // a signed 17-bit immediate. The flags pick the mode: post (pre 0) accesses
-    // at the register and moves it afterwards; pre (pre 1, writeback 1) moves it
-    // first and accesses where it now points; offset (pre 1, writeback 0)
-    // accesses at register + immediate and leaves the register alone. A
-    // pre-decrement store is therefore a one-instruction push, and a
-    // post-increment load a one-instruction walk. pre 0 with an immediate of 0
-    // is the plain case, and it is the same word a bare memory op has always
-    // encoded to.
-    rmb(R1R2PreWbImm12),  // [0x30] Read memory byte (8-bit) to ACC
-    rmbs(R1R2PreWbImm12), // [0x31] Read memory byte (8-bit) to ACC sign extended
-    rmh(R1R2PreWbImm12),  // [0x32] Read memory half (16-bit) to ACC
-    rmhs(R1R2PreWbImm12), // [0x33] Read memory half (16-bit) to ACC sign extended
-    rmw(R1R2PreWbImm12),  // [0x34] Read memory word (32-bit) to ACC
-    rmws(R1R2PreWbImm12), // [0x35] Read memory word (32-bit) to ACC sign extended
-    rmd(R1R2PreWbImm12),  // [0x36] Read memory double (64-bit) to ACC
-    wmb(R1R2PreWbImm12),  // [0x37] Store from ACC to memory byte (8-bit)
-    wmh(R1R2PreWbImm12),  // [0x38] Store from ACC to memory half (16-bit)
-    wmw(R1R2PreWbImm12),  // [0x39] Store from ACC to memory word (32-bit)
-    wmd(R1R2PreWbImm12),  // [0x3A] Store from ACC to memory double (64-bit)
+    // the opcode, so the matching alignment is the programmer's to keep. In
+    // post and pre the register is written before the access is attempted, so a
+    // fault leaves it already moved; offset is the exception.
+    rmb(R1R2PreWbImm12),  // [0x30] Rd = mem[rs] byte, zero-extended
+    rmbs(R1R2PreWbImm12), // [0x31] Rd = mem[rs] byte, sign-extended
+    rmh(R1R2PreWbImm12),  // [0x32] Rd = mem[rs] half, zero-extended
+    rmhs(R1R2PreWbImm12), // [0x33] Rd = mem[rs] half, sign-extended
+    rmw(R1R2PreWbImm12),  // [0x34] Rd = mem[rs] word, zero-extended
+    rmws(R1R2PreWbImm12), // [0x35] Rd = mem[rs] word, sign-extended
+    rmd(R1R2PreWbImm12),  // [0x36] Rd = mem[rs] double
+    wmb(R1R2PreWbImm12),  // [0x37] mem[rs] = low 8 bits of src
+    wmh(R1R2PreWbImm12),  // [0x38] mem[rs] = low 16 bits of src
+    wmw(R1R2PreWbImm12),  // [0x39] mem[rs] = low 32 bits of src
+    wmd(R1R2PreWbImm12),  // [0x3A] mem[rs] = src (double)
 
-    // Special register based control flow (no ACC clobbering). The target is
-    // read out of Rs1, so ACC is untouched and may carry an argument in or a
-    // result out. jlr also writes PC + 4 into LR -- overwriting the previous
-    // link without complaint, which is why a routine entered this way that calls
-    // again has to save LR first; jtr links nothing at all.
-    jtr(R1), // [0x40] Jump to address at register
-    jlr(R1), // [0x41] Jump and link to address at register
+    // Register-based control flow. The target is read out of rs, so no register
+    // is consumed and a call can carry its arguments through untouched. jlr
+    // also writes PC + 4 into LR, overwriting the previous link without
+    // complaint, which is why a routine entered this way that calls again has to
+    // save LR first; jtr links nothing at all. Nothing checks the target: an
+    // unaligned, unmapped or non-executable one is the next fetch's problem.
+    jtr(R1), // [0x40] Jump to the byte address in rs
+    jlr(R1), // [0x41] Jump to the byte address in rs, LR = PC + 4
 
-    // --- R-Type ---
-    // Two shapes in this block. Everything below unless noted takes one
-    // register in bits 23..19 and leaves 19 bits unused. The four two-result
-    // ops take two, in bits 23..19 and 18..14, and leave 14 unused.
-    mov(R1R2),  // [0x51] Store ACC into Register
-    and(R1R2),  // [0x52] Bitwise ACC and Rs1
-    or(R1R2),   // [0x53] Bitwise ACC or Rs1
-    xor(R1R2),  // [0x54] Bitwise ACC xor Rs1
-    shl(R1R2),  // [0x55] Logical/Arithmetic shift left
-    shr(R1R2),  // [0x56] Logical shift right (unsigned)
-    shrs(R1R2), // [0x57] Arithmetic shift right (signed)
-    add(R1R2),  // [0x58] Add Register to ACC
-    sub(R1R2),  // [0x59] Subtract Register from ACC
-    // Two registers because these produce two values and ACC only holds one.
-    // Rs1 is the operand and is never written -- the VM reads it into a local
-    // before Rs2 is stored, so a divisor survives the instruction and a loop can
-    // keep using it. Rs2 is the destination of the second result (the high 64
-    // bits of the 128-bit product, or the remainder) and is destroyed. Naming
-    // Rs1 twice is legal and reproduces the old destructive behaviour exactly;
-    // the assembler's one-register spelling `mul r11` encodes that same word.
-    // A zero divisor traps nothing: ACC and Rs2 both become 0. `divi` has no
-    // field for a second register and discards its remainder -- the one place
-    // a result is still lost.
-    mul(R1R2R3),  // [0x5A] Unsigned multiply (low -> ACC, high -> Rs2; Rs1 kept)
-    muls(R1R2R3), // [0x5B] Signed multiply (low -> ACC, high -> Rs2)
-    div(R1R2R3),  // [0x5C] Unsigned divide (quotient -> ACC, rem -> Rs2)
-    divs(R1R2R3), // [0x5D] Signed divide (quotient -> ACC, rem -> Rs2)
+    // --- Register ALU & transfer (8-bit opcode, rd, rs, 14 free bits) ---
+    // Two-address in the register file: `add rd, rs` is rd += rs, and rd == rs
+    // is legal everywhere. mov is the plain copy and is what replaced lda/sta:
+    // with an explicit destination both collapsed into one instruction. It sits
+    // at 0x51 (the old sta slot); 0x50, the old lda, is unassigned.
+    //
+    // Shifts take the count from rs and trap IllegalOperand when it exceeds 63
+    // (the u32 conversion and checked_shl both refuse; a value with the top bit
+    // set is not masked down to six bits). shl is logical left, shr fills with
+    // zeros, shrs replicates the sign bit.
+    mov(R1R2),  // [0x51] Rd = Rs
+    and(R1R2),  // [0x52] Rd &= Rs
+    or(R1R2),   // [0x53] Rd |= Rs
+    xor(R1R2),  // [0x54] Rd ^= Rs
+    shl(R1R2),  // [0x55] Rd <<= Rs, 0..=63
+    shr(R1R2),  // [0x56] Rd >>= Rs, logical
+    shrs(R1R2), // [0x57] Rd >>= Rs, arithmetic
+    add(R1R2),  // [0x58] Rd = Rd wrapping_add Rs
+    sub(R1R2),  // [0x59] Rd = Rd wrapping_sub Rs
+
+    // --- Multiply & divide (8-bit opcode, rd, rs1, rs2, 9 free bits) ---
+    // The only three-register shape, because these produce two values: rd gets
+    // the low 64 bits of the 128-bit product or the quotient, rs2 gets the high
+    // 64 bits or the remainder. rd is also the multiplicand or dividend, so
+    // these stay two-address in their first operand. rs1 is the second factor
+    // or the divisor and is read and left alone (the VM hoists it into a local
+    // before writing anything), so a divisor survives and a loop can keep using
+    // it.
+    //
+    // Aliasing is well defined. rd == rs1 reads the factor before writing rd.
+    // rd == rs2 is legal and the second result wins, because rs2 is written
+    // last: `mul r11, r11, r11` leaves the high half in r11. A zero divisor
+    // traps nothing: rd and rs2 both become 0, which divi does to its single
+    // destination. divs uses i64 wrapping_div/wrapping_rem, so it truncates
+    // toward zero and `i64::MIN / -1` wraps.
+    mul(R1R2R3),  // [0x5A] Unsigned multiply (low -> rd, high -> rs2)
+    muls(R1R2R3), // [0x5B] Signed multiply (low -> rd, high -> rs2)
+    div(R1R2R3),  // [0x5C] Unsigned divide (quotient -> rd, remainder -> rs2)
+    divs(R1R2R3), // [0x5D] Signed divide (quotient -> rd, remainder -> rs2)
+
     // --- Floating point (f64 only, 0x5E .. 0x68) ---
     // A float is not a new storage class: it is an f64 bit pattern in one of
-    // the same 64-bit slots, and `f64::from_bits`/`to_bits` is the whole of the
-    // conversion between the two views. There is no FP register file, no status
-    // word, no rounding-mode control and no FP trap -- every rule below
+    // the same 64-bit registers, and `f64::from_bits`/`to_bits` is the whole of
+    // the conversion between the two views. There is no FP register file, no
+    // status word, no rounding-mode control and no FP trap -- every rule below
     // terminates, and an unrepresentable result is a number (NaN or +/-infinity)
     // rather than a Trap.
     //
-    // Both R-type shapes are reused in place: the conversions and arithmetic
-    // take one register through decode_r(), the comparisons take two through
-    // decode_rr(), the same field split mul/div use. Rs1 is always read and left
-    // alone; ACC is always the destination. ACC is an *input* for fadd/fsub/
-    // fmul/fdiv only, where it is the left operand -- so an integer left there is
-    // reinterpreted as a bit pattern, not converted. The comparisons read two
-    // registers and no ACC, which is the asymmetry to remember.
+    // Two shapes, both reused in place. Conversions and arithmetic take one
+    // source register; the comparisons take two. rd is always written, rs is
+    // always read and left alone, and in the arithmetic rd is *also* the left
+    // operand -- so an integer sitting in rd is reinterpreted as a bit pattern,
+    // not converted. The comparisons read two registers and no third, which is
+    // the asymmetry to remember: `feq rd, rs1, rs2` never reads rd.
     //
-    // Conversions source from Rs1, never from ACC, so converting ACC itself costs
-    // a `sta` first. Integer -> float cannot fail or produce a NaN; float ->
-    // integer truncates toward zero and saturates the way Rust's `as` does
-    // (NaN -> 0, negatives -> 0 for fcdl, +/-infinity and overflow to the end of
-    // the type), so no conversion is the instruction that traps.
+    // Conversions source from rs, never from rd. Integer -> float cannot fail
+    // or produce a NaN; float -> integer truncates toward zero and saturates the
+    // way Rust's `as` does (NaN -> 0, negatives -> 0 for fcdl, +/-infinity and
+    // overflow to the end of the type), so no conversion is the instruction
+    // that traps.
     //
     // Arithmetic rounds to nearest, ties to even, with no way to ask otherwise.
     // A NaN result is written in one canonical pattern instead of carrying a
-    // payload, so NaN payloads are not observable and a hand-written NaN does not
-    // survive an operation. Comparisons follow IEEE: NaN compares false against
-    // everything, itself included, and only 1/0 is produced -- no unordered
-    // result and no fne/fge. fdiv by zero yields +/-infinity (NaN for 0/0),
-    // unlike the integer divi, which yields 0.
-    fcld(R1R2),  // [0x5E] ACC = f64(unsigned Rs1)
-    fclsd(R1R2), // [0x5F] ACC = f64(signed Rs1)
-    fcdl(R1R2),  // [0x60] ACC = u64(f64 bits in Rs1), truncated, saturating
-    fcdls(R1R2), // [0x61] ACC = i64(f64 bits in Rs1), truncated, saturating
-    feq(R1R2R3), // [0x62] ACC = (f64(Rs1) == f64(Rs2)) as 1/0
-    flt(R1R2R3), // [0x63] ACC = (f64(Rs1) <  f64(Rs2)) as 1/0
-    fle(R1R2R3), // [0x64] ACC = (f64(Rs1) <= f64(Rs2)) as 1/0
-    fadd(R1R2),  // [0x65] ACC = f64(ACC) + f64(Rs1)
-    fsub(R1R2),  // [0x66] ACC = f64(ACC) - f64(Rs1)
-    fmul(R1R2),  // [0x67] ACC = f64(ACC) * f64(Rs1)
-    fdiv(R1R2),  // [0x68] ACC = f64(ACC) / f64(Rs1)
+    // payload, so NaN payloads are not observable and a hand-written NaN does
+    // not survive an operation. Comparisons follow IEEE: NaN compares false
+    // against everything, itself included, and only 1/0 is produced -- no
+    // unordered result and no fne/fge. fdiv by zero yields +/-infinity (NaN for
+    // 0/0), unlike the integer divi, which yields 0.
+    fcld(R1R2),  // [0x5E] Rd = f64(unsigned rs)
+    fclsd(R1R2), // [0x5F] Rd = f64(signed rs)
+    fcdl(R1R2),  // [0x60] Rd = u64(f64 bits in rs), truncated, saturating
+    fcdls(R1R2), // [0x61] Rd = i64(f64 bits in rs), truncated, saturating
+    feq(R1R2R3), // [0x62] Rd = (f64(rs1) == f64(rs2)) as 1/0
+    flt(R1R2R3), // [0x63] Rd = (f64(rs1) <  f64(rs2)) as 1/0
+    fle(R1R2R3), // [0x64] Rd = (f64(rs1) <= f64(rs2)) as 1/0
+    fadd(R1R2),  // [0x65] Rd = f64(rd) + f64(rs)
+    fsub(R1R2),  // [0x66] Rd = f64(rd) - f64(rs)
+    fmul(R1R2),  // [0x67] Rd = f64(rd) * f64(rs)
+    fdiv(R1R2),  // [0x68] Rd = f64(rd) / f64(rs)
 
-    // LR specific ops. rlr/wlr take the same {register, pre, writeback, imm17}
-    // operand as the memory ops, and adjust the register the same way.
-    llr(R1),           // [0xE0] Load LR from register
-    slr(R1),           // [0xE1] Store LR to register
-    rlr(R1PreWbImm17), // [0xE2] Load LR from memory address at register with immediate increment or decrement
-    wlr(R1PreWbImm17), // [0xE3] Write LR to memory address at register with immediate increment or decrement
+    // LR specific ops. rlr/wlr take {rs, pre, wb, imm17} and adjust rs the same
+    // way the memory ops do; they have no destination field because LR is the
+    // destination, which is why they keep all 17 bits of the byte count.
+    llr(R1),           // [0xE0] LR = rs
+    slr(R1),           // [0xE1] Rd = LR
+    rlr(R1PreWbImm17), // [0xE2] LR = mem[rs], with the same three modes
+    wlr(R1PreWbImm17), // [0xE3] mem[rs] = LR, with the same three modes
 
-    // Single register
-    zero(R1), // [0xF0] Zero out ACC (ACC = 0)
-    not(R1),  // [0xF1] Bitwise ACC not
-    lpc(R1),  // [0xF2] ACC = address of this lpc instruction (PC while it executes)
+    // Single register (8-bit opcode, rd, 19 free bits). Each writes rd and
+    // reads nothing, except lpc which reads PC.
+    zero(R1), // [0xF0] Rd = 0
+    not(R1),  // [0xF1] Rd = !Rd
+    lpc(R1),  // [0xF2] Rd = address of this lpc (PC while it executes)
 
-    // --- Zero-Operand ---
-    // No operand fields. zero and not rewrite ACC in place; lpc is the only PC
-    // reader and rtl the only return; the module docs cover what rtl tests and
-    // what LR means when it holds 0.
+    // --- Zero-operand (the word is the opcode alone) ---
+    // rtl is the only return and the only branch that can fail as a branch; the
+    // module docs cover what it tests and what LR holding 0 means. nop is one
+    // word of PC and nothing else. hlt stops the run and lets PC fall through
+    // one word, which is why a dump ends just past the halt.
     rtl, // [0xF3] Jump to LR and clear it; LR == 0 traps JumpLinkEmpty
     nop, // [0xFE] PC += 4 and nothing else
     hlt, // [0xFF] Halt
@@ -324,7 +396,7 @@ impl Instruction {
         let opcode = (word >> 24) as u8;
 
         match opcode {
-            // --- I-Type (8-bit opcode, 24-bit immediate) ---
+            // --- Immediate ALU (8-bit opcode, rd, 19-bit immediate) ---
             0x01 => Ok(Self::ldi(Self::decode_r1_imm19(word))),
             0x02 => Ok(Self::addi(Self::decode_r1_imm19(word))),
             0x03 => Ok(Self::subi(Self::decode_r1_imm19(word))),
@@ -334,7 +406,7 @@ impl Instruction {
             0x07 => Ok(Self::shri(Self::decode_r1_imm19(word))),
             0x08 => Ok(Self::shrsi(Self::decode_r1_imm19(word))),
 
-            // --- Jump I-Type (8-bit opcode, 24-bit immediate) ---
+            // --- Conditional jumps (8-bit opcode, rs, 19-bit word offset) ---
             0x20 => Ok(Self::jez(Self::decode_r1_imm19(word))),
             0x21 => Ok(Self::jnz(Self::decode_r1_imm19(word))),
             0x22 => Ok(Self::jgz(Self::decode_r1_imm19(word))),
@@ -342,7 +414,7 @@ impl Instruction {
             0x24 => Ok(Self::jmp(Self::decode_imm24(word))),
             0x25 => Ok(Self::jlw(Self::decode_imm24(word))),
 
-            // --- Memory operations (8-bit opcode, 5-bit Rs1, 1-bit pre, 1-bit wb, 17-bit imm) ---
+            // --- Memory operations (8-bit opcode, rd/src, rs, pre, wb, 12-bit imm) ---
             0x30 => Ok(Self::rmb(Self::decode_r1r2_pre_wb_imm12(word))),
             0x31 => Ok(Self::rmbs(Self::decode_r1r2_pre_wb_imm12(word))),
             0x32 => Ok(Self::rmh(Self::decode_r1r2_pre_wb_imm12(word))),
@@ -355,11 +427,11 @@ impl Instruction {
             0x39 => Ok(Self::wmw(Self::decode_r1r2_pre_wb_imm12(word))),
             0x3A => Ok(Self::wmd(Self::decode_r1r2_pre_wb_imm12(word))),
 
-            // Special register based control flow (no ACC clobbering)
+            // Register-based control flow (reads a register, writes none but LR)
             0x40 => Ok(Self::jtr(Self::decode_r1(word))),
             0x41 => Ok(Self::jlr(Self::decode_r1(word))),
 
-            // --- R-Type (one register, except the two-result ops) ---
+            // --- Register ALU (rd, rs; the two-result ops add rs2) ---
             0x51 => Ok(Self::mov(Self::decode_r1r2(word))),
             0x52 => Ok(Self::and(Self::decode_r1r2(word))),
             0x53 => Ok(Self::or(Self::decode_r1r2(word))),

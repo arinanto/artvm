@@ -29,11 +29,14 @@
 //! register through `indexed_addr`. So `NextStep` says only where to go next, and
 //! a branch is never a state-free step.
 //!
-//! jtr, jlr, jlw and rtl branch without touching `ACC` at all. `LR` is one slot
-//! and the only return state there is, so `rtl` tests it before jumping: 0 means
-//! no link, which traps `JumpLinkEmpty` rather than jumping to whatever the slot
-//! holds. That is the only branch in the ISA that can fail *as* a branch; every
-//! other one is unchecked and is caught, if at all, by the next fetch.
+//! jtr, jlr, jlw and rtl branch without touching a general register: the only
+//! state they write is `LR` (and `PC`, which the loop owns). That is what lets a
+//! call carry its arguments through untouched -- there is no accumulator to
+//! preserve and no reserved argument register to save. `LR` is one slot and the
+//! only return state there is, so `rtl` tests it before jumping: 0 means no link,
+//! which traps `JumpLinkEmpty` rather than jumping to whatever the slot holds.
+//! That is the only branch in the ISA that can fail *as* a branch; every other
+//! one is unchecked and is caught, if at all, by the next fetch.
 //!
 //! `LR == 0` is a trustworthy sentinel because `jlw` and `jlr` write `PC + 4` and
 //! a fetched `PC` is a ROM or RAM address, so no real link can be 0. There is no
@@ -169,9 +172,9 @@ impl<'a> Cpu<'a> {
         }
     }
 
-    /// ACC reinterpreted as signed. Only the instructions the ISA calls signed
-    /// (`jgz`, `jlz`, `shrs`, `muls`, `divs`) should route through this; every
-    /// other path treats the same bits as `u64`.
+    /// A register reinterpreted as signed. Only the instructions the ISA calls
+    /// signed (`jgz`, `jlz`, `shrs`, `divs`, and the operand of `divi`) route
+    /// through this; every other path treats the same bits as `u64`.
     #[inline]
     fn register_i64(&self, index: RegId) -> i64 {
         self.registers[index] as i64
@@ -238,7 +241,7 @@ impl<'a> Cpu<'a> {
     /// Puts a NaN result on one canonical bit pattern instead of whatever
     /// payload the host's f64 carried. IEEE leaves the payload
     /// implementation-defined, so without this two runs on two machines could
-    /// disagree on the ACC bits a NaN produces, and a hand-written NaN in data
+    /// disagree on the bits a NaN produces, and a hand-written NaN in data
     /// could survive one operation and not the next. 0x7FF8_0000_0000_0000 is
     /// the standard quiet NaN: sign 0, all exponent bits set, quiet bit set,
     /// payload 0. Non-NaN values pass through untouched.
@@ -362,7 +365,7 @@ impl<'a> Cpu<'a> {
             Instruction::wmw(rpi) => write_mem!(self, rpi, write_word, u32),
             Instruction::wmd(rpi) => write_mem!(self, rpi, write_double, u64),
 
-            // Special register based control flow (no ACC clobbering)
+            // Register-based control flow (writes LR, never a general register)
             Instruction::jtr(r1) => {
                 let target = self.registers[r1];
                 Ok(NextStep::Jump(target))
@@ -640,7 +643,7 @@ impl<'a> Cpu<'a> {
 }
 
 impl<'a> fmt::Display for Cpu<'a> {
-    /// The dump order is PC, LR, ACC, halted, then the register file. `LR` sits
+    /// The dump order is PC, LR, halted, then the register file. `LR` sits
     /// next to `PC` because it is the other pointer the machine owns, and reading
     /// the two together is what makes a control-flow fault legible: `LR` of 0 on
     /// a return names the missing link without decoding a single instruction.

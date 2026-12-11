@@ -39,7 +39,6 @@ pub enum Trap {
     /// `Cpu::fetch_and_decode` checks executability first, so a `PC` that is both
     /// out of the executable regions and misaligned reports `NoExecuteAddress`.
     MisalignedAccess,
-    MaxAllowedCycleExceeded,
     /// `PC` is not in an executable region: at or above `0x0200_0000_0000_0000`,
     /// which covers MMIO (`0x02`), the random source (`0xFF`) and every unassigned
     /// tag. Raised by `Cpu::fetch_and_decode` before `Memory` is consulted, so
@@ -62,4 +61,7 @@ pub enum VmError {
 
     #[error("Unrecoverable execution error: {0:?}")]
     UnrecoverableExecutionError(Trap),
+
+    #[error("Maximum allowed cycle spent: {0:?}")]
+    MaxAllowedCycleExceeded(u64),
 }

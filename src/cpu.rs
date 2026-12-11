@@ -120,7 +120,6 @@ pub struct Cpu<'a> {
     memory: &'a mut Memory, // Byte-addressable main memory (e.g., initialized to a fixed size like 65536)
     pc: u64,                // Program Counter: address of the instruction being executed
     lr: u64,                // Link register: 0 when empty, jlw/jlr write PC+4, rtl erases it
-    it: u64,                // Interval timer: instructions left in this run's budget
     cycles: u64,            // Instructions retired by the last run(), for the dump
     halted: bool,           // Set by hlt, cleared only by unpause()
 }
@@ -134,7 +133,6 @@ impl<'a> Cpu<'a> {
             memory, // Byte-addressable main memory (e.g., initialized to a fixed size like 65536)
             pc: 0,  // Program Counter: address of the instruction being executed
             lr: 0,  // no pending link; 0 is unreachable as a real jlw/jlr link
-            it: 0,  // armed by run(); unreachable from bytecode
             cycles: 0, // counted by run(); also unreachable from bytecode
             halted: true, // init stays halted until the caller unpauses it
         }
@@ -268,12 +266,6 @@ impl<'a> Cpu<'a> {
             // This catches a driver that steps a halted CPU anyway -- it would
             // otherwise execute whatever follows the hlt.
             debug_assert!(!self.halted);
-        }
-
-        // Budget spent. `run` owns the count; `step` is where it is enforced, so
-        // a caller cannot step past `max_cycle` even if it ignores the flag.
-        if self.it == 0 {
-            return Err(Trap::MaxAllowedCycleExceeded);
         }
 
         let idx = ((self.pc >> 2) as usize) & ICACHE_LEN - 1;
@@ -613,10 +605,13 @@ impl<'a> Cpu<'a> {
     /// fetched but not counted. `Ok(())` still says nothing about consumption;
     /// the count leaves through the dump.
     pub fn run(&mut self, max_cycle: u64) -> Result<(), VmError> {
-        self.it = max_cycle;
         self.cycles = 0;
 
         loop {
+            if self.cycles >= max_cycle {
+                return Err(VmError::MaxAllowedCycleExceeded(self.cycles));
+            }
+
             if self.halted {
                 // hlt wins. Placeholder for the eventual interrupt loop, which
                 // will keep ticking the timer and servicing handlers while the
@@ -642,7 +637,6 @@ impl<'a> Cpu<'a> {
                     },
                 }
 
-                self.it -= 1; // one instruction spent, branch or not
                 self.cycles += 1; // kept in step with `it`; a trap retires nothing
             }
         }
@@ -733,12 +727,7 @@ start:
     #[test]
     fn budget_exhaustion_does_not_retire_the_failing_instruction() {
         let (result, cycles, dump) = run_source(THREE_INSTRUCTIONS, 2);
-        assert!(matches!(
-            result,
-            Err(VmError::UnrecoverableExecutionError(
-                Trap::MaxAllowedCycleExceeded
-            ))
-        ));
+        assert!(matches!(result, Err(VmError::MaxAllowedCycleExceeded(2))));
         assert_eq!(cycles, 2);
         assert!(dump.contains("Cycles: 2"), "dump was:\n{dump}");
     }

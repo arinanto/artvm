@@ -1,6 +1,6 @@
 [package]
 name = "artvm"
-version = "2.0.0"
+version = "2.0.1"
 edition = "2024"
 description = "(ArtISA & ArtVM) Toy ISA & VM for my double learning of both Rust and how CPU works."
 license = "AGPL-3.0-only AND MPL-2.0"

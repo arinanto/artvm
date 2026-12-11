@@ -842,10 +842,11 @@ cargo run -- run /tmp/foo.artim -f data.txt:rw    # when a device is needed
 - **Golden dump**: run and diff the register lines against the header.
 - **Golden stdout**: diff the printed lines; `main` prints its banner first, so pick the
   right lines (`sed -n '2,5p'`) or diff the whole transcript.
-- **Instruction count**: bisect the budget. `-c N` traps once the Nth instruction has been
-  spent, so the smallest `N` that completes is the exact number of instructions executed —
-  that is how the counts quoted in the example headers were measured. `run()` does not
-  report the count it spent, which FUTURE.md §5 lists as the instrument D6 still needs.
+- **Instruction count**: read `Cycles` in the state dump. It counts the instructions retired
+  by that run, branches and `hlt` included. Bisecting the budget agrees with it: `-c N` traps
+  once the Nth instruction has been spent, so the smallest `N` that completes matches
+  `Cycles`. `run()` does not return the count, so a test reads it out of the dump.
 - **Budget, not time.** Every instruction costs exactly one tick, branches and `hlt`
   included, so a taken `jmp` back to itself burns the budget instead of hanging. There is no
-  cycle model per instruction — the budget is the only measure.
+  per-instruction cost model, so one tick is the whole of a step's cost and the dump's
+  `Cycles` is the same count after the fact.

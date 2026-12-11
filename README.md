@@ -81,7 +81,7 @@ Starting ArtVM on /tmp/call.artim (340 byte image)...
 
 
 ----- Final CPU State -----
-CPU State | PC: 0x00000084 (132) | LR: 0x0000000000000000 | Halted: true
+CPU State | PC: 0x00000084 (132) | LR: 0x0000000000000000 | Cycles: 81 | Halted: true
  R0 : 0x0200000000000000 | R1 : 0x0000000000000000 | R2 : 0x00000000000000ac | R3 : 0x0000000000000000
  R4 : 0x0000000000000000 | R5 : 0x0000000000000000 | R6 : 0x0000000000000000 | R7 : 0x0000000000000018
  R8 : 0x0000000000000000 | R9 : 0x000000000000000a | R10: 0x0000000000000000 | R11: 0x0000000000000000
@@ -298,20 +298,24 @@ Semantics that are decided now, and easy to get wrong:
 - **`it` is the budget, and it is spent per instruction.** `run(max_cycle)` arms it, `step`
   refuses to begin a cycle once it reaches 0 (`Trap::MaxAllowedCycleExceeded`), and `run`
   spends one tick per instruction — branches included, so an infinite loop is caught rather
-  than escaped. No instruction can read or write it, each `run` call re-arms it, and
-  `run` does not report what it spent.
+  than escaped. No instruction can read or write it, and each `run` call re-arms it. What a
+  run spent is counted alongside it and printed as `Cycles` in the dump; a trapping
+  instruction is fetched but never counted, because both counters advance in the same place
+  and only after a successful step.
 
 ## Open work
 
 Design-level work — A1 through A5, the ABI, parity prerequisites, the backend stages — is
 listed and ranked in [`FUTURE.md`](FUTURE.md) §10. This section is the VM-side list.
 
-- [ ] **Cycle reporting.** `run` drops `it`, so no test can assert an instruction count and
-  the instruction-count half of the v0-vs-v2 comparison has no instrument. Return the spent
-  count (or the remaining budget) and let the caller print it.
-- [ ] **Tests for decode and step.** `cargo test` runs 18 cases, all of them image-container,
-  CLI-parsing or example-assembly checks. Nothing asserts that a word decodes to the
-  instruction it should across all 61 opcodes, and nothing pins `step`'s behaviour directly:
+- [ ] **Cycle reporting is print-only.** The dump reports retired instructions, so a human
+  or a golden-output diff can read the count, but `run` still returns `()` and `Cpu::cycles`
+  is private: a harness cannot assert an instruction count without parsing stdout. Return
+  the spent count (or the remaining budget) from `run` for the v0-vs-v2 comparison.
+- [ ] **Tests for decode and step.** `cargo test` runs 20 cases, almost all of them
+  image-container, CLI-parsing or example-assembly checks. Two cover `run`'s cycle count;
+  nothing asserts that a word decodes to the instruction it should across all 61 opcodes, and
+  nothing pins `step`'s behaviour directly:
   a taken jump landing on its label, a not-taken one on `PC + 4`, `hlt` leaving `PC` one word
   past itself, `jlw`/`jlr` leaving `LR = PC + 4`, `rtl` clearing it and trapping
   `JumpLinkEmpty` on a second return, and `indexed_addr` in all three modes including the

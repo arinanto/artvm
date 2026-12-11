@@ -121,6 +121,7 @@ pub struct Cpu<'a> {
     pc: u64,                // Program Counter: address of the instruction being executed
     lr: u64,                // Link register: 0 when empty, jlw/jlr write PC+4, rtl erases it
     it: u64,                // Interval timer: instructions left in this run's budget
+    cycles: u64,            // Instructions retired by the last run(), for the dump
     halted: bool,           // Set by hlt, cleared only by unpause()
 }
 
@@ -134,6 +135,7 @@ impl<'a> Cpu<'a> {
             pc: 0,  // Program Counter: address of the instruction being executed
             lr: 0,  // no pending link; 0 is unreachable as a real jlw/jlr link
             it: 0,  // armed by run(); unreachable from bytecode
+            cycles: 0, // counted by run(); also unreachable from bytecode
             halted: true, // init stays halted until the caller unpauses it
         }
     }
@@ -602,11 +604,17 @@ impl<'a> Cpu<'a> {
     /// `it` is re-armed from `max_cycle` on every call, so two calls get two full
     /// budgets. The limit is enforced by `step`, which traps once the budget
     /// reaches zero, so a run executes exactly `max_cycle` instructions and the
-    /// attempt after that fails. On success this returns `Ok(())` without
-    /// reporting consumption: neither the cycles used nor `it` remaining leaves
-    /// the struct.
+    /// attempt after that fails.
+    ///
+    /// `cycles` is re-armed alongside `it`, so the counter belongs to the last
+    /// run and not to the lifetime of the machine. It is advanced in the same
+    /// place as the budget, which is what keeps the two in step: a step that
+    /// traps never reaches either decrement, so a faulting instruction is
+    /// fetched but not counted. `Ok(())` still says nothing about consumption;
+    /// the count leaves through the dump.
     pub fn run(&mut self, max_cycle: u64) -> Result<(), VmError> {
         self.it = max_cycle;
+        self.cycles = 0;
 
         loop {
             if self.halted {
@@ -635,6 +643,7 @@ impl<'a> Cpu<'a> {
                 }
 
                 self.it -= 1; // one instruction spent, branch or not
+                self.cycles += 1; // kept in step with `it`; a trap retires nothing
             }
         }
 
@@ -643,18 +652,20 @@ impl<'a> Cpu<'a> {
 }
 
 impl<'a> fmt::Display for Cpu<'a> {
-    /// The dump order is PC, LR, halted, then the register file. `LR` sits
-    /// next to `PC` because it is the other pointer the machine owns, and reading
-    /// the two together is what makes a control-flow fault legible: `LR` of 0 on
-    /// a return names the missing link without decoding a single instruction.
-    /// There is no `SP` column, because there is no `SP` -- a stack lives in a
-    /// register of the program's choosing, and r31 is only a convention.
+    /// The dump order is PC, LR, cycles, halted, then the register file. `LR`
+    /// sits next to `PC` because it is the other pointer the machine owns, and
+    /// reading the two together is what makes a control-flow fault legible: `LR`
+    /// of 0 on a return names the missing link without decoding a single
+    /// instruction. `Cycles` is instructions retired by the run that ended, so a
+    /// fault shows how far the program got without its having to say so. There
+    /// is no `SP` column, because there is no `SP` -- a stack lives in a register
+    /// of the program's choosing, and r31 is only a convention.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         println!("\n\n----- Final CPU State -----");
         writeln!(
             f,
-            "CPU State | PC: {:#010x} ({}) | LR: {:#018x} | Halted: {}",
-            self.pc, self.pc, self.lr, self.halted
+            "CPU State | PC: {:#010x} ({}) | LR: {:#018x} | Cycles: {} | Halted: {}",
+            self.pc, self.pc, self.lr, self.cycles, self.halted
         )?;
 
         for (i, chunk) in self.registers.chunks(4).enumerate() {
@@ -670,5 +681,65 @@ impl<'a> fmt::Display for Cpu<'a> {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `ldi`, `addi`, `hlt`: `hlt` is an ordinary instruction, so the count is
+    /// three and the dump is where it is read.
+    const THREE_INSTRUCTIONS: &str = r#"
+#include "artisa.ruleset.asm"
+
+start:
+    ldi r1, #1
+    addi r1, #2
+    hlt
+"#;
+
+    /// Boots a CPU over a freshly assembled source, runs it, and hands back
+    /// everything a test wants: the result, the count and the dump. The dump is
+    /// rendered even when the run faulted, because that is the case worth
+    /// reading it in.
+    fn run_source(source: &str, max_cycle: u64) -> (Result<(), VmError>, u64, String) {
+        let path = std::env::temp_dir().join(format!(
+            "artvm_cycles_{}_{}.asm",
+            std::process::id(),
+            std::thread::current().name().unwrap_or("test")
+        ));
+        std::fs::write(&path, source).unwrap();
+        let rom = crate::assemble::assemble(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+
+        let mut memory = Memory::new(&rom, 4096, Vec::new()).unwrap();
+        let mut cpu = Cpu::new(&mut memory);
+        cpu.unpause();
+        let result = cpu.run(max_cycle);
+        (result, cpu.cycles, cpu.to_string())
+    }
+
+    #[test]
+    fn run_reports_retired_instructions() {
+        let (result, cycles, dump) = run_source(THREE_INSTRUCTIONS, 16);
+        result.unwrap();
+        assert_eq!(cycles, 3);
+        assert!(dump.contains("Cycles: 3"), "dump was:\n{dump}");
+    }
+
+    /// Two instructions fit; the third never begins, so it is not counted, and
+    /// the counter is the same one the budget came out of.
+    #[test]
+    fn budget_exhaustion_does_not_retire_the_failing_instruction() {
+        let (result, cycles, dump) = run_source(THREE_INSTRUCTIONS, 2);
+        assert!(matches!(
+            result,
+            Err(VmError::UnrecoverableExecutionError(
+                Trap::MaxAllowedCycleExceeded
+            ))
+        ));
+        assert_eq!(cycles, 2);
+        assert!(dump.contains("Cycles: 2"), "dump was:\n{dump}");
     }
 }

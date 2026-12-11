@@ -92,7 +92,7 @@ Hello, ArtISA!
 
 
 ----- Final CPU State -----
-CPU State | PC: 0x00000020 (32) | LR: 0x0000000000000000 | Halted: true
+CPU State | PC: 0x00000020 (32) | LR: 0x0000000000000000 | Cycles: 66 | Halted: true
  R0 : 0x0200000000000000 | R1 : 0x0000000000000000 | R2 : 0x0000000000000030 | R3 : 0x0000000000000000
  ...
  R31: 0x0100000010000000
@@ -109,6 +109,11 @@ Three things in that transcript are worth noticing immediately:
 - **`r2` is 48, not 32.** `rmb r1, [r2], #1` moved the cursor past the 14-byte string and
   its newline before the NUL stopped the loop; `r1` is 0 because that NUL is the last thing
   read.
+- **`Cycles` is 66.** One per instruction retired, branches and `hlt` included: three to
+  build the port and point the cursor at the string, four per character for the loop's
+  load/test/store/jump over the 15 bytes before the NUL, two for the final load/test that sees
+  that NUL, and one for the `hlt`. It resets on each run, so it is this run's count, not the
+  machine's (§10.4).
 
 Three things the source shows about the v2 shape: `ldi` names a register, `shli` takes the
 shift count from the instruction word so no count register is needed, and the loop's cursor
@@ -159,8 +164,8 @@ Options:
 - `-c/--max-cycles` is a **per-run** budget of instructions, not a time limit. It is
   re-armed on every run, so two runs get two budgets. Exactly `max_cycle` instructions may
   execute; the next attempt traps `MaxAllowedCycleExceeded`. `-c 0` is legal: nothing
-  executes, the dump shows the state an image loads into (`PC: 0x00000000`, `Halted:
-  false`), and the run exits 1 with that trap. `hlt` still ends a run early.
+  executes, the dump shows the state an image loads into (`PC: 0x00000000`, `Cycles: 0`,
+  `Halted: false`), and the run exits 1 with that trap. `hlt` still ends a run early.
 - `-f/--file` attaches a host file as a device. Slot 0 is always stdout, so the first `-f`
   becomes slot 1, the second slot 2, and so on **in command-line order** — reordering `-f`
   changes what the program sees.
@@ -948,13 +953,17 @@ that case never has to distinguish an instruction from a macro.
 ### 10.1 Reading the dump
 
 ```
-CPU State | PC: 0x00000020 (32) | LR: 0x0000000000000000 | Halted: true
+CPU State | PC: 0x00000020 (32) | LR: 0x0000000000000000 | Cycles: 66 | Halted: true
  R0 : 0x0200000000000000 | R1 : 0x0000000000000038 | ...
 ```
 
 - `PC` is decimal and hex, because it is the number you compare against labels and dumps.
 - `LR` sits next to `PC`: `LR: 0` on a return names the missing link without decoding an
   instruction.
+- `Cycles` is how many instructions the run retired, branches and `hlt` included. It is the
+  `-c` budget's consumption, not a wall-clock measure, and the counter resets on every
+  `run` call. An instruction that traps is fetched but not counted, so on a fault the number
+  says how much of the program completed.
 - Every register is 64-bit hex. Negative values wear their two's-complement form, so `-1`
   reads `0xffffffffffffffff`. There is no accumulator column, because there is no
   accumulator.
@@ -1013,21 +1022,19 @@ and no way to inspect state mid-run except by halting earlier.
 
 ### 10.4 Counting instructions
 
-There is no cycle counter exposed and no per-instruction cost model: one instruction is one
-tick, branches and `hlt` included. Bisect `-c` to find how many instructions a program runs:
+One instruction is one tick, branches and `hlt` included: there is no per-instruction cost
+model, so the cycle count *is* the instruction count. The state dump reports it as
+`Cycles`, which is the number of instructions the run retired. `hlt` counts as one, and an
+instruction that traps counts as none, so a faulted run shows how far it got.
 
-```sh
-artvm run prog.artim -c 100     # traps if more than 100 are needed
-artvm run prog.artim -c 200     # completes
-```
-
-The smallest `N` that completes is the exact instruction count, because a program that
-halts at instruction `N` never attempts `N + 1`.
+The number is per run: `run` re-arms it alongside the `-c` budget, so two calls report two
+counts. Bisecting `-c` gives the same number -- the smallest `N` that completes -- but it is
+no longer necessary.
 
 ### 10.5 Debug recipes
 
 - **Inspect the loaded state:** `artvm run prog.artim -c 0` executes nothing and dumps
-  `PC: 0`, `Halted: false`. Useful when you suspect the image itself.
+  `PC: 0`, `Cycles: 0`, `Halted: false`. Useful when you suspect the image itself.
 - **Cut a run short:** `-c N` with a small `N`, then read the dump. This is the only
   breakpoint the toolchain has.
 - **Report through registers:** `validation.asm` writes a code to `r30` and halts; the dump
@@ -1089,7 +1096,8 @@ Things that are not there, so you do not go looking:
   needs a case analysis until `cmpu`/`cmps` land (`FUTURE.md` A2).
 - **No assembly-time alignment or jump-target checks.**
 - **No disassembler, no debugger, no breakpoints.** `-c` and the final dump are the surface.
-- **No cycle count reported.** `run` returns nothing about budget consumption; bisect `-c`.
+- **No programmatic cycle count.** `run` returns `()` and `Cpu::cycles` is private, so a
+  harness can only read the count out of the dump; returning it from `run` is still open.
 - **A trap carries no `PC` or offending word.** The dump is the only location clue.
 - **One link register**, no stack instruction, no depth checking.
 - **RAM (256 MiB) and ROM (64 MiB) are fixed in `main`.** No flag changes them.

@@ -1,31 +1,56 @@
 ; SPDX-FileCopyrightText: 2026 Rinaldi Widianto
 ; SPDX-License-Identifier: MPL-2.0
 
-; --- Arinanto Toy ISA (ArtISA) ---
+; --- Arinanto Toy ISA (ArtISA) v2 ---
 ; Inspired by TIS-100 and RISC
 ;
-; Single accumulator ACC with 32 general-purpose scratchpad registers (r0 to r31)
-; Registers and memory values are 64-bit wide (i64/u64), memory is byte-addressable
-; Instructions are 32-bit wide:
-;     8-bit Opcode, 24-bit Immediate                    (I-Type)
-;     8-bit Opcode, 5-bit Rs1, 19-bit Unused            (R-Type)
-;     8-bit Opcode, 5-bit Rs1, 5-bit Rs2, 14-bit Unused (mul/muls/div/divs, feq/flt/fle)
-;     8-bit Opcode, 5-bit Rs1, 1-bit pre, 1-bit wb, 17-bit imm (memory, LR ops)
+; A prototype. ArtISA v2 removes the implicit accumulator: every instruction
+; names its destination, and there are 32 general-purpose 64-bit registers
+; r0..r31 and nothing else. No register is hardwired and nothing is implicit.
+; r31 is a stack pointer *by convention* only -- Cpu::new seeds it with one past
+; the end of RAM, and the ISA neither knows nor checks that anything is a
+; pointer. A frame is something a program builds out of r31, the memory ops and
+; the link register below.
 ;
-; Machine state is ACC, r0..r31, PC and LR. There is no SP register and no
-; push/pop: r31 is a stack pointer *by convention* only, because Cpu::new seeds
-; it with the top of RAM, and a stack is something a program builds out of r31
-; and the memory ops below. LR is likewise a single slot with no stack behind
-; it, so a routine entered through it that calls again has to save it itself.
+; Registers and memory values are 64-bit wide (i64/u64), memory is
+; byte-addressable. Instructions are 32-bit words: an 8-bit opcode and 24
+; operand bits, filled as one of
+;
+;     immediate ALU        op:8  rd:5  imm19                     signed, +-262,144
+;     conditional jump     op:8  rs:5  offset19                  signed, in words
+;     unconditional jump   op:8  offset24                        signed, in words
+;     register jump        op:8  rs:5  -:19
+;     load                 op:8  rd:5  rs:5  pre:1  wb:1  imm12  signed, in bytes
+;     store                op:8  src:5 rs:5  pre:1  wb:1  imm12  data, then base
+;     LR memory op         op:8  rs:5  pre:1  wb:1  imm17        signed, in bytes
+;     reg-reg              op:8  rd:5  rs:5  -:14
+;     reg-reg-reg          op:8  rd:5  rs1:5 rs2:5  -:9
+;     single register      op:8  rd:5  -:19
+;     zero-operand         op:8
+;
+; Naming, and it is the whole of the convention: `rd` is written and `rs` is
+; only read, unless an instruction says otherwise. `rd` is bits 23..19, the
+; first operand field in every form that has one; `rs` is bits 18..14 and `rs2`
+; is bits 13..9. A load writes `rd`; a store does not, and its first field is
+; the value rather than the target, which is why the table above calls it `src`.
+; Naming one register in both a `rd` and a `rs` slot is legal and means what it
+; reads as: a two-address instruction over that one register.
+;
+; The cost of the explicit destination is five bits out of every immediate:
+; 24 -> 19 in the ALU, and 17 -> 12 in the memory operand. FUTURE.md §3 is the
+; decision record; §4 is why 19 and 12 are not unusually narrow. The memory
+; forms that pay that price are exactly the ones that gained a destination
+; field; rlr and wlr write LR instead, so both keep all 17 bits of their byte
+; count. (FUTURE.md §3 plans to shrink rlr to 12 -- `rlr rd, [rs, #imm12]` --
+; but the prototype decoder still reads it through decode_r1_pre_wb_imm17, so
+; this file follows the code: no destination, 17-bit count.)
 ;
 ; This file is customasm's copy of the opcode table in src/instruction.rs: same
 ; mnemonics, same opcodes, same encoding. When one side changes, the other
 ; changes with it -- Instruction::decode() is the referee, and a mismatch turns
-; into a Trap::IllegalInstruction rather than a wrong answer.
-;
-; README.md, next to this file, is the prose half of it: encoding, semantics,
-; memory model, control flow and the assembler's own traps, written for whoever
-; has to write or port assembly for this machine.
+; into a Trap::IllegalInstruction rather than a wrong answer. src/cpu.rs is the
+; authority on what a word *does*; the comments there and here describe it, and
+; the code wins if they ever disagree.
 ;
 ; `@` concatenates bit fields left to right, so each rule reads as
 ; opcode-then-operand, the same order as the encoding table in instruction.rs.
@@ -35,158 +60,193 @@
 
 ; Image bank: 8 bits per output unit, output starts at byte 0. The VM copies
 ; the whole file into the start of ROM (region 0x00), so a label here is a
-; plain byte offset and doubles as a pointer value -- `ldi #label` loads an
+; plain byte offset and doubles as a pointer value -- `ldi rd, #label` loads an
 ; address, which is what jtr/jlr, rlr/wlr and the memory ops consume.
 #bankdef rom {
     #bits 8
     #outp 0
 }
 
-; Register operand r0..r31. `u5` is the 5-bit field Instruction::decode_r()
-; masks out with 0x1F -- the same field Instruction::decode_rr() reads twice for
-; the two-result ops, at bits 23..19 for Rs1 and 18..14 for Rs2. r32 and above
-; fail at assembly time instead of decoding to a garbage register index at
-; runtime.
+; Register operand r0..r31. `u5` is the 5-bit field Instruction::decode_r1()
+; masks out with 0x1F -- the first operand field of every rule below. Further
+; fields are Instruction::decode_r1r2() reading bits 18..14 and
+; Instruction::decode_r1r2r3() reading bits 13..9, both masked the same way.
+; r32 and above fail at assembly time instead of decoding to a garbage register
+; index at runtime.
 #subruledef reg {
     r{n: u5} => n`5
 }
 
-; The memory operand: Rs1, optionally addressed through brackets, plus a signed
-; 17-bit byte count the register is adjusted by, and a second flag saying whether
-; that adjustment is committed to the register at all. Instruction::decode_ri()
-; splits the 24-bit field into four pieces -- bits 23..19 the register, bit 18
-; pre/post, bit 17 writeback, bits 16..0 the immediate, sign-extended to 64 bits
-; on decode. Four fields is the whole field: 5 + 1 + 1 + 17 = 24, and the second
-; flag is what cost the immediate its top bit.
+; The memory operand, address half only: the address register, then the two
+; flag bits, then a signed 12-bit byte count. 5 + 1 + 1 + 12 = 19 bits, which is
+; what is left of the 24-bit operand field once the destination has taken its
+; five. Instruction::decode_r1r2_pre_wb_imm12() splits it back apart: bits
+; 18..14 the register, bit 13 pre, bit 12 writeback, bits 11..0 the immediate,
+; sign-extended to 64 bits on decode. The rules read `{rd: reg}, {op: memop}`
+; and paste the 5-bit register in front, giving the word
+; `op | rd | rs | pre | wb | imm12`.
 ;
 ; Five spellings, in the ARM64 shape, because the register moves and the reader
 ; should be able to see where:
 ;
-;     rmd r21              post, imm 0   (the alias: same word as the next line)
-;     rmd [r21]            post, imm 0
-;     rmd [r21], #8        post: access at r21, then r21 += 8
-;     rmd [r21, #-8]!      pre:  r21 -= 8, then access at r21
-;     rmd [r21, #8]        offset: access at r21 + 8, r21 unchanged
+;     rmd r21, r22              post, imm 0   (the alias: same word as the next)
+;     rmd r21, [r22]            post, imm 0
+;     rmd r21, [r22], #8        post: access at r22, then r22 += 8
+;     rmd r21, [r22, #-8]!      pre:  r22 -= 8, then access at r22
+;     rmd r21, [r22, #8]        offset: access at r22 + 8, r22 unchanged
 ;
-; The `!` is the writeback marker, spelled and placed the way `[sp, #-16]!` and
-; `[sp], #16` are in ARM64. It is encoded: it sets bits 18 and 17 together, so
-; `!` means both "adjust before the access" and "keep the adjustment". Post is
-; the default, so the trailing-comma form needs no marker and leaves bit 17 at
-; 0 -- and the decoder reads bit 17 only when bit 18 is set, forcing writeback on
-; for post. That is what makes the two read as one "the register moves" story
-; rather than two independent switches, and it is why no post word ever lost its
-; writeback on the way here.
+; The `!` is the writeback marker, spelled and placed the way `[sp, #-16]!`
+; and `[sp], #16` are in ARM64. It is encoded: it sets bits 13 and 12 together,
+; so `!` means both "adjust before the access" and "keep the adjustment". Post
+; is the default, so the trailing-comma form needs no marker and leaves bit 12
+; at 0 -- and the decoder reads bit 12 only when bit 13 is set, forcing
+; writeback on for post. That is what makes the two read as one "the register
+; moves" story rather than two independent switches.
 ;
 ; Three of the four `(pre, writeback)` codes therefore have a spelling and one
 ; does not. `pre=0, writeback=1` could not behave differently from post -- the
 ; decoder never consults the bit there -- so it is dead, not missing. `pre=1,
-; writeback=0` is offset addressing: the address is Rs1 + imm and Rs1 is left
+; writeback=0` is offset addressing: the address is rs + imm and rs is left
 ; alone, a displacement form rather than a writeback one. It is spelled with the
 ; comma inside the brackets and no `!`, so the one character difference from
-; `[r21, #8]!` is exactly the writeback bit: `!` means "and keep the adjustment".
-; Bit 18 is set and bit 17 is clear, which is `Instruction::wmd((r, true, false,
-; imm))` and is what the decoder splits back apart.
+; `[r22, #8]!` is exactly the writeback bit: `!` means "and keep the adjustment".
+; Bit 13 is set and bit 12 is clear, which is `rmd((rd, rs, true, false, imm))`
+; and is what the decoder splits back apart.
 ;
-; The bare `rmd r21` alias is there for two reasons. One, with no pointer motion
-; in the source it is the terse form. Two, every memory op written before either
-; flag existed keeps assembling to the word it always had: post with an
-; immediate of 0 is all-zero bits below the register.
-;
-; So `rmd r21`, `rmd [r21]` and `rmd [r21], #0` are one word. `rmd [r21, #0]!`
-; is a *different* word -- both flags are set -- that behaves identically, because
-; an adjustment of 0 does nothing on either side. Allowed, never worth writing.
-;
-; One word did change hands when bit 17 stopped being part of the immediate: a
-; post form with a *negative* displacement used to carry that displacement's sign
-; bit at 17, and now carries 0 there. `rmd [r5], #-8` still decodes to -8 and
-; still leaves the register moved, because post forces writeback and a 17-bit
-; sign extension recovers -8 -- but the word is not the same word it was.
+; The bare alias exists for the same reason it did in v0: with no pointer motion
+; in the source it is the terse form, and post with an immediate of 0 is all-zero
+; bits below the two register fields. So `rmd r1, r2`, `rmd r1, [r2]` and
+; `rmd r1, [r2], #0` are one word. `rmd r1, [r2, #0]!` is a *different* word --
+; both flags set -- that behaves identically, because an adjustment of 0 does
+; nothing on either side. Allowed, never worth writing.
 ;
 ; Five entries because customasm matches patterns and has no optional operands.
-; Only the opcodes that decode this field through decode_ri() take `memop`;
-; jtr/jlr/llr/slr take a bare `reg`, so a stray immediate there is a match error
-; instead of a field the VM would silently ignore.
+; Only the memory ops take `memop`; jtr/jlr/llr/slr/zero/not/lpc take a bare
+; `reg`, so a stray bracket or immediate there is a match error instead of a
+; field the VM would silently ignore.
 ;
-; The window is -65,536 .. 65,535 (-0x10000 .. 0xFFFF), what a signed 17-bit
-; field holds. customasm's `i17` is looser than that in the same way `i24` is: it
-; takes any 17-bit pattern up to 0x1FFFF, so `#-1` and `#0x1FFFF` assemble to one
-; word, and `#0x10000` silently becomes -65,536. The `$assert` closes that hole;
-; it is the one place here where the assembler is stricter than its operand type,
-; and deliberately, because an immediate that silently flips sign is worth a line
-; of error message. A displacement past 64 KiB is not an error the ISA can absorb
-; either: it needs a second instruction to move the base register instead.
+; The window is -2,048 .. 2,047 bytes (RISC-V's imm12, and eight times AArch64
+; LDUR's reach), which is why a frame or struct past 2 KiB needs a computed base
+; register. customasm's `i12` is looser than that in the same way `i24` is: it
+; takes any 12-bit pattern, 0 .. 0xFFF as well as the negatives, so `#0xFFF`
+; assembles to the same word as `#-1` and `#2048` silently becomes -2,048.
+; Masking with 0xFFF is what accepts both halves. There is no $assert here (it
+; was removed during v0 testing and never put back), so an immediate past +2,047
+; flips sign without a diagnostic. A stride past 2 KiB is not an error the ISA
+; can absorb either: it needs a second instruction to move the base register
+; instead.
 #subruledef memop {
-    {rs1: reg} => (rs1 << 19)
-    [{rs1: reg}] => (rs1 << 19)
-    [{rs1: reg}], #{imm: i17} => {
-        ; assert removed for test
-        (rs1 << 19) | (imm & 0x1FFFF)
-    }
-    [{rs1: reg}, #{imm: i17}] => {
-        ; assert removed for test
-        (rs1 << 19) | 0x40000 | (imm & 0x1FFFF)
-    }
-    [{rs1: reg}, #{imm: i17}]! => {
-        ; assert removed for test
-        (rs1 << 19) | 0x60000 | (imm & 0x1FFFF)
-    }
+    {rs: reg} => rs`5 @ 0`1 @ 0`1 @ 0`12
+    [{rs: reg}] => rs`5 @ 0`1 @ 0`1 @ 0`12
+    [{rs: reg}], #{imm: i12} => rs`5 @ 0`1 @ 0`1 @ (imm & 0xFFF)`12
+    [{rs: reg}, #{imm: i12}] => rs`5 @ 1`1 @ 0`1 @ (imm & 0xFFF)`12
+    [{rs: reg}, #{imm: i12}]! => rs`5 @ 1`1 @ 1`1 @ (imm & 0xFFF)`12
+}
+
+; The same operand at full width for the two LR memory ops, which have no
+; destination field to spend: 5 + 1 + 1 + 17 = 24. Instruction's
+; decode_r1_pre_wb_imm17() reads bit 18 pre, bit 17 writeback and bits 16..0 the
+; immediate; the rules paste the opcode in front, giving
+; `op | rs | pre | wb | imm17`. The same five spellings, and the same -1 means
+; 0x1FFFF hole in customasm's `i17`, now with a 65,536-byte window instead of
+; 2,048. These are the two immediates the port did not narrow.
+#subruledef lrop {
+    {rs: reg} => rs`5 @ 0`1 @ 0`1 @ 0`17
+    [{rs: reg}] => rs`5 @ 0`1 @ 0`1 @ 0`17
+    [{rs: reg}], #{imm: i17} => rs`5 @ 0`1 @ 0`1 @ (imm & 0x1FFFF)`17
+    [{rs: reg}, #{imm: i17}] => rs`5 @ 1`1 @ 0`1 @ (imm & 0x1FFFF)`17
+    [{rs: reg}, #{imm: i17}]! => rs`5 @ 1`1 @ 1`1 @ (imm & 0x1FFFF)`17
 }
 
 #ruledef {
-    ; --- I-Type (8-bit Opcode, 24-bit Immediate) ---
-    ; The immediate is signed, -8,388,608 .. 8,388,607, and the VM sign-extends
-    ; bits 23..0 on decode. customasm's `i24` is looser than the instruction is:
-    ; it accepts any 24-bit pattern, -8,388,608 .. 16,777,215, so `ldi #0xFFFFFF`
-    ; emits the same word as `ldi #-1` and the VM sees -1, not 16,777,215. Only
-    ; above 0xFFFFFF (or below -8,388,608) is a literal an assembly error, so an
-    ; over-eager positive constant is not caught for you -- write negatives as
-    ; negatives. A 64-bit constant therefore needs several instructions (there is
-    ; no pseudo-instruction for it yet).
-    ldi #{imm: i24}  => $le(0x01`8 @ imm`24)
-    addi #{imm: i24} => $le(0x02`8 @ imm`24)
-    subi #{imm: i24} => $le(0x03`8 @ imm`24)
-    muli #{imm: i24} => $le(0x04`8 @ imm`24)
-    divi #{imm: i24} => $le(0x05`8 @ imm`24)
-
-    ; --- Relative Word Jumps (target byte offset divided by 4) ---
-    ; The VM reads this immediate as a word offset and multiplies it by four
-    ; (Cpu::jump_relative_if), while a label here is a byte address, so the
-    ; assembler divides by four. `$` is the address of the jump instruction
-    ; itself, and the VM uses that same base: while a jump executes, its PC
-    ; still holds the jump's own address, so the offset needs no extra bias on
-    ; either side. The assertion is documentation as much as a check: the field
-    ; counts *words*, so -8,388,608 .. 8,388,607 of them, which is about +-32 MiB
-    ; of reach. Nothing checks that `target - $` is a multiple of 4, and the
-    ; division truncates, so an unaligned label silently assembles a jump into
-    ; the middle of a word -- which the next fetch then traps on. Keep code
-    ; word-aligned.
+    ; --- Immediate ALU (8-bit Opcode, 5-bit rd, 19-bit Immediate) ---
+    ; `rd` is both source and destination: this is two-address arithmetic with
+    ; an immediate for the right operand, and the only way to write one operand
+    ; is to put it in the register first. The immediate is signed,
+    ; -262,144 .. 262,143, and the VM sign-extends bits 18..0 to 64 bits on
+    ; decode, so `ldi r1, #-1` really is all ones. That reach is 256 KiB, so
+    ; `ldi rd, #label` addresses any image this tree produces; a larger image
+    ; would need base-register or PC-relative addressing rather than a wider
+    ; immediate (FUTURE.md §7, A1).
     ;
-    ; jlw takes the same offset and links: before branching it writes PC + 4,
-    ; the address of the word after itself, into LR. So `jlw routine` / `rtl`
-    ; is a call-and-return pair that costs no stack slot and leaves ACC alone --
-    ; the target is the label and the return address is LR. LR is one slot, so a
-    ; routine entered this way that calls anything must save LR first (slr into
-    ; a register, wlr or rlr into memory).
-    jez {target: u32} => {
+    ; customasm's `i19` is looser than the instruction is: it accepts any 19-bit
+    ; pattern, 0 .. 0x7FFFF as well as the negatives, so `ldi r1, #262144`
+    ; emits the same word as `#-262144` and the VM sees a negative. Only above
+    ; 0x7FFFF (or below -262,144) is a literal an assembly error, so an
+    ; over-eager positive constant is not caught for you -- write negatives as
+    ; negatives. A 64-bit constant still needs several instructions (there is no
+    ; pseudo-instruction for one yet).
+    ;
+    ; The arithmetic is wrapping: addi/subi/muli carry no overflow trap, and
+    ; their immediate is sign-extended to 64 bits before the operation.
+    ; divi is signed, truncates toward zero, yields 0 for an immediate of 0
+    ; (AArch64 style, not a trap), and `i64::MIN / -1` wraps to `i64::MIN`.
+    ;
+    ; shli/shri/shrsi take their count from the immediate, not a register, and
+    ; the VM traps IllegalOperand at run time rather than assembly time when the
+    ; count is outside 0..=63 -- a negative immediate fails the u32 conversion,
+    ; and 64 or more fails checked_shl. So the assembler will happily encode a
+    ; shift that cannot run; the range is the programmer's to keep.
+    ldi {rd: reg}, #{imm: i19}   => $le(0x01`8 @ rd @ (imm & 0x7FFFF)`19)
+    addi {rd: reg}, #{imm: i19}  => $le(0x02`8 @ rd @ (imm & 0x7FFFF)`19)
+    subi {rd: reg}, #{imm: i19}  => $le(0x03`8 @ rd @ (imm & 0x7FFFF)`19)
+    muli {rd: reg}, #{imm: i19}  => $le(0x04`8 @ rd @ (imm & 0x7FFFF)`19)
+    divi {rd: reg}, #{imm: i19}  => $le(0x05`8 @ rd @ (imm & 0x7FFFF)`19)
+    shli {rd: reg}, #{imm: i19}  => $le(0x06`8 @ rd @ (imm & 0x7FFFF)`19)
+    shri {rd: reg}, #{imm: i19}  => $le(0x07`8 @ rd @ (imm & 0x7FFFF)`19)
+    shrsi {rd: reg}, #{imm: i19} => $le(0x08`8 @ rd @ (imm & 0x7FFFF)`19)
+
+    ; --- Conditional Relative Word Jumps (5-bit rs, 19-bit word offset) ---
+    ; The value tested is named: `jez r3, target` branches on r3, not on a
+    ; register the reader has to remember. jez/jnz test the 64 bits for zero;
+    ; jgz/jlz read the same bits as a signed i64, so jgz is > 0 and jlz is < 0,
+    ; and a value with the top bit set is negative, not huge. The tested
+    ; register is read and left alone.
+    ;
+    ; The immediate is a signed *word* count, and the VM multiplies it by four
+    ; (Cpu::jump_relative_if) while a label here is a byte address, so the
+    ; assembler divides by four. `$` is the address of the jump instruction
+    ; itself, and the VM uses that same base: while a jump executes its PC still
+    ; holds the jump's own address, so the offset needs no bias on either side.
+    ; The assertion is documentation as much as a check: the field counts words,
+    ; so -262,144 .. 262,143 of them, about +-1 MiB of reach -- 1/32 of what v0
+    ; had, because five of the immediate's bits became the register field. jmp
+    ; and jlw below keep the full 24 bits and do not pay that, which is the
+    ; rationale in FUTURE.md §4 (branches get more bits than ALU ops because
+    ; they need no destination).
+    ;
+    ; Nothing checks that `target - $` is a multiple of 4, and the division
+    ; truncates, so an unaligned label silently assembles a jump into the middle
+    ; of a word -- which the next fetch then traps on. Keep code word-aligned.
+    jez {rs: reg}, {target: u32} => {
         offset = (target - $) / 4
-        $assert(offset >= -0x800000 && offset <= 0x7FFFFF)
-        $le(0x20`8 @ offset`24)
+        $assert(offset >= -0x40000 && offset <= 0x3FFFF)
+        $le(0x20`8 @ rs @ (offset & 0x7FFFF)`19)
     }
-    jnz {target: u32} => {
+    jnz {rs: reg}, {target: u32} => {
         offset = (target - $) / 4
-        $assert(offset >= -0x800000 && offset <= 0x7FFFFF)
-        $le(0x21`8 @ offset`24)
+        $assert(offset >= -0x40000 && offset <= 0x3FFFF)
+        $le(0x21`8 @ rs @ (offset & 0x7FFFF)`19)
     }
-    jgz {target: u32} => {
+    jgz {rs: reg}, {target: u32} => {
         offset = (target - $) / 4
-        $assert(offset >= -0x800000 && offset <= 0x7FFFFF)
-        $le(0x22`8 @ offset`24)
+        $assert(offset >= -0x40000 && offset <= 0x3FFFF)
+        $le(0x22`8 @ rs @ (offset & 0x7FFFF)`19)
     }
-    jlz {target: u32} => {
+    jlz {rs: reg}, {target: u32} => {
         offset = (target - $) / 4
-        $assert(offset >= -0x800000 && offset <= 0x7FFFFF)
-        $le(0x23`8 @ offset`24)
+        $assert(offset >= -0x40000 && offset <= 0x3FFFF)
+        $le(0x23`8 @ rs @ (offset & 0x7FFFF)`19)
     }
+
+    ; --- Unconditional Relative Word Jumps (24-bit word offset) ---
+    ; Same base and same word scaling as the four above, with the whole 24-bit
+    ; field -- -8,388,608 .. 8,388,607 words, about +-32 MiB. jlw links: before
+    ; branching it writes PC + 4, the address of the word after itself, into LR.
+    ; So `jlw routine` / `rtl` is a call-and-return pair that costs no stack slot
+    ; and no general register -- the target is the label and the return address is
+    ; LR. LR is one slot, so a routine entered this way that calls anything must
+    ; save LR first (slr into a register, or wlr/rlr into memory).
     jmp {target: u32} => {
         offset = (target - $) / 4
         $assert(offset >= -0x800000 && offset <= 0x7FFFFF)
@@ -198,13 +258,12 @@
         $le(0x25`8 @ offset`24)
     }
 
-    ; --- Register Based Control Flow (R-Type: 8-bit Opcode, 5-bit Rs1, 19-bit 0) ---
-    ; jtr jumps to the byte address in Rs1 and links nothing. jlr jumps the same
+    ; --- Register Based Control Flow (8-bit Opcode, 5-bit rs, 19-bit 0) ---
+    ; jtr jumps to the byte address in rs and links nothing. jlr jumps the same
     ; way and first writes PC + 4 -- the word after itself -- into LR. Neither
-    ; reads nor writes ACC, which is the point of the pair: an argument can ride
-    ; in ACC into the call and a result can ride back out. The immediate jumps
-    ; cannot do that for a computed target, and the old JTA/JRA style link could
-    ; not do it at all, because it hijacked ACC to carry the return address.
+    ; reads nor writes anything else, so no argument registers are sacrificed to
+    ; the call. The immediate jumps cannot reach a computed target; these can,
+    ; and they are how a returned address or a table entry becomes a branch.
     ;
     ; Nothing here checks the target: whether it is aligned, executable, mapped
     ; or even a word is the next fetch's problem, so a bad jtr surfaces one
@@ -215,21 +274,21 @@
     ; jlr overwrites LR unconditionally and LR holds one link. A routine entered
     ; by jlr or jlw that calls anything must save LR first -- slr to a register,
     ; wlr/rlr to memory -- and restore it with llr before its own return.
-    jtr {rs1: reg} => $le(0x40`8 @ rs1 @ 0`19)
-    jlr {rs1: reg} => $le(0x41`8 @ rs1 @ 0`19)
+    jtr {rs: reg} => $le(0x40`8 @ rs @ 0`19)
+    jlr {rs: reg} => $le(0x41`8 @ rs @ 0`19)
 
-    ; --- Memory Operations (8-bit Opcode, 5-bit Rs1, 1-bit pre, 1-bit wb, 17-bit imm) ---
-    ; Rs1 holds the address, not the data: put the address in a register first
-    ; (`ldi #label` / `sta rN`) and pass that register. Widths are byte (8),
+    ; --- Memory Loads (8-bit Opcode, rd, address register, pre, wb, imm12) ---
+    ; rd is the destination and is written from memory; the register inside the
+    ; brackets holds the address and is moved by the flags. Widths are byte (8),
     ; half (16), word (32) and double (64); the S suffix on a load reads
-    ; sign-extended, while the WM* stores write the low 8/16/32/64 bits of ACC.
-    ; Memory is byte-addressed and region-tagged: ROM at 0x00 is read-only, RAM
-    ; at 0x01 is readable, writable and executable, 0x02 is device slots (slot
-    ; in bits 55..48, offset in the low 48; slot 0 is the StdoutDevice's
-    ; character port at offset 0), and 0xFF is a random source. A store to a ROM
-    ; address traps with BusFault instead of quietly doing nothing, and an
-    ; access at or past a device's size() traps OutOfBoundAccess in Memory
-    ; before the device is called.
+    ; sign-extended, while the WM* stores write the low 8/16/32/64 bits of their
+    ; source register. Memory is byte-addressed and region-tagged: ROM at 0x00 is
+    ; read-only, RAM at 0x01 is readable, writable and executable, 0x02 is
+    ; device slots (slot in bits 55..48, offset in the low 48; slot 0 is the
+    ; StdoutDevice's character port at offset 0), and 0xFF is a random source. A
+    ; store to a ROM address traps with BusFault instead of quietly doing
+    ; nothing, and an access at or past a device's size() traps OutOfBoundAccess
+    ; in Memory before the device is called.
     ;
     ; Region 0xFF answers offset 0 only, at any width; every read of it draws
     ; fresh bytes from the host's OS entropy source, and a store there traps
@@ -248,201 +307,233 @@
     ; MisalignedAccess. A byte op's mask is 0 and so never traps; a double needs
     ; an 8-aligned address, and since fetch is a 4-byte read, a jump target that
     ; is not a multiple of 4 fails on the next step rather than at the jump.
-    ; ArtISA still lets you place data anywhere -- nothing assembles it for you
-    ; -- but an unaligned multi-byte access is now a trap, not a subtle wrong
-    ; answer.
+    ; The ISA does not align data or pick addresses for you; an unaligned
+    ; multi-byte access is a trap, not a subtle wrong answer.
     ;
     ; The immediate is a byte count on the address register, applied on whichever
-    ; side of the access the flag selects -- `memop` above spells out the four
+    ; side of the access the flag selects -- `memop` above spells out the five
     ; forms. A table walk and a stack frame are therefore one instruction per
     ; access, not two or four:
     ;
-    ;     rmd [r5], #8        ; ACC = mem[r5] as a double, then r5 += 8
-    ;     wlr [r31, #-8]!     ; r31 -= 8, then mem[r31] = LR     (a push)
-    ;     rlr [r31], #8       ; LR = mem[r31], then r31 += 8     (a pop)
+    ;     rmd r1, [r5], #8     ; r1 = mem[r5] as a double, then r5 += 8
+    ;     wlr [r31, #-8]!      ; r31 -= 8, then mem[r31] = LR     (a push)
+    ;     rlr [r31], #8        ; LR = mem[r31], then r31 += 8     (a pop)
     ;
     ; Two things to keep in mind. It is a *byte* count, so the stride matching
-    ; the width is the program's to state -- a `rmd [r5], #1` walk reads
+    ; the width is the program's to state -- a `rmd r1, [r5], #1` walk reads
     ; overlapping doubles and traps MisalignedAccess on the second one, not on
     ; the first, and the width being walked is not what the immediate means. And
     ; the register is written *before* the access is attempted, in both spellings
     ; above, wrapping -- so a faulting access leaves the pointer already moved,
     ; visible in the CPU dump main prints after the trap, and in pre mode the move
     ; is the only thing that happened before the trap. Offset mode, the third
-    ; code, is the exception: it computes Rs1 + imm, accesses there and leaves Rs1
+    ; code, is the exception: it computes rs + imm, accesses there and leaves rs
     ; untouched, so nothing has moved when it faults.
-    rmb {op: memop}  => $le(0x30`8 @ op`24)
-    rmbs {op: memop} => $le(0x31`8 @ op`24)
-    rmh {op: memop}  => $le(0x32`8 @ op`24)
-    rmhs {op: memop} => $le(0x33`8 @ op`24)
-    rmw {op: memop}  => $le(0x34`8 @ op`24)
-    rmws {op: memop} => $le(0x35`8 @ op`24)
-    rmd {op: memop}  => $le(0x36`8 @ op`24)
-    wmb {op: memop}  => $le(0x37`8 @ op`24)
-    wmh {op: memop}  => $le(0x38`8 @ op`24)
-    wmw {op: memop}  => $le(0x39`8 @ op`24)
-    wmd {op: memop}  => $le(0x3A`8 @ op`24)
+    rmb {rd: reg}, {op: memop}  => $le(0x30`8 @ rd @ op)
+    rmbs {rd: reg}, {op: memop} => $le(0x31`8 @ rd @ op)
+    rmh {rd: reg}, {op: memop}  => $le(0x32`8 @ rd @ op)
+    rmhs {rd: reg}, {op: memop} => $le(0x33`8 @ rd @ op)
+    rmw {rd: reg}, {op: memop}  => $le(0x34`8 @ rd @ op)
+    rmws {rd: reg}, {op: memop} => $le(0x35`8 @ rd @ op)
+    rmd {rd: reg}, {op: memop}  => $le(0x36`8 @ rd @ op)
 
-    ; --- Register ALU & Transfer (R-Type: one register, except the last four) ---
-    ; ACC is the implicit destination of every operation, with Rs1 as the
-    ; second operand. Shifts take the count from Rs1 (not an immediate) and trap
-    ; when it exceeds 63; shl is plain logical shift left, shr fills with zeros,
-    ; shrs replicates the sign bit.
+    ; --- Memory Stores (8-bit Opcode, source register, address register) ---
+    ; Same operand, same flags, same memory rules as the loads; the difference is
+    ; direction. The first register is the *source* -- what gets written -- and is
+    ; only read, so `wmd r1, [r5], #8` stores r1 and moves r5. There is no
+    ; destination field in a store; the address register inside the brackets is
+    ; the one that moves, exactly as in a load.
     ;
-    ; mul, muls, div and divs are the exception to the one-register shape: they
-    ; produce two results, so they name two registers (8-bit Opcode, 5-bit Rs1,
-    ; 5-bit Rs2, 14-bit 0) and the second field is where the extra one goes.
-    ; Rs1 is the source, read and left alone; Rs2 receives the high 64 bits of
-    ; the product for mul/muls, or the remainder for div/divs, with the low half
-    ; or the quotient in ACC. A zero divisor is not a trap: it yields 0 in ACC
-    ; and in Rs2 alike.
+    ; A store that faults (BusFault in ROM or at 0xFF, OutOfBoundAccess past a
+    ; device, MisalignedAccess off its width) has still moved the address
+    ; register in post and pre mode, because Cpu::indexed_addr commits the
+    ; adjustment before the access is attempted.
+    wmb {src: reg}, {op: memop} => $le(0x37`8 @ src @ op)
+    wmh {src: reg}, {op: memop} => $le(0x38`8 @ src @ op)
+    wmw {src: reg}, {op: memop} => $le(0x39`8 @ src @ op)
+    wmd {src: reg}, {op: memop} => $le(0x3A`8 @ src @ op)
+
+    ; --- Register ALU & Transfer (8-bit Opcode, rd, rs, 14-bit 0) ---
+    ; Two-address in the register file: `add r5, r6` is r5 += r6. rd is both
+    ; source and destination, rs is only read, and rd == rs is legal everywhere --
+    ; it means the same register on both sides. `mov rd, rs` is the plain copy and
+    ; is what replaced lda and sta: with an explicit destination, ACC = r3
+    ; followed by r1 = ACC *is* r1 = r3, so one instruction is the whole of both.
+    ; mov sits at 0x51, the old sta slot; 0x50, the old lda, is unassigned for
+    ; now. (FUTURE.md §3 plans the opposite -- mov at 0x50, 0x51 retired -- but
+    ; the prototype decoder is what exists, and it decodes 0x51 as mov.)
     ;
-    ; Rs2 may name Rs1. `mul r11, r11` is legal, not an error: Rs1 is read before
-    ; Rs2 is written, so the register ends up holding the second result, which
-    ; is the clobbering behaviour the one-register form always had. The bare
-    ; `mul r11` below is that same word, and exists so sources written against
-    ; the old shape keep assembling; it is not the same *bytes* such a source
-    ; used to emit -- that word had Rs2 = r0, and the VM now writes r0 for it --
-    ; so anything already assembled has to be rebuilt, not trusted.
-    lda {rs1: reg}  => $le(0x50`8 @ rs1 @ 0`19)
-    sta {rs1: reg}  => $le(0x51`8 @ rs1 @ 0`19)
-    and {rs1: reg}  => $le(0x52`8 @ rs1 @ 0`19)
-    or {rs1: reg}   => $le(0x53`8 @ rs1 @ 0`19)
-    xor {rs1: reg}  => $le(0x54`8 @ rs1 @ 0`19)
-    shl {rs1: reg}  => $le(0x55`8 @ rs1 @ 0`19)
-    shr {rs1: reg}  => $le(0x56`8 @ rs1 @ 0`19)
-    shrs {rs1: reg} => $le(0x57`8 @ rs1 @ 0`19)
-    add {rs1: reg}  => $le(0x58`8 @ rs1 @ 0`19)
-    sub {rs1: reg}  => $le(0x59`8 @ rs1 @ 0`19)
-    mul {rs1: reg}, {rs2: reg}  => $le(0x5A`8 @ rs1 @ rs2 @ 0`14)
-    mul {rs1: reg}              => $le(0x5A`8 @ rs1 @ rs1 @ 0`14)
-    muls {rs1: reg}, {rs2: reg} => $le(0x5B`8 @ rs1 @ rs2 @ 0`14)
-    muls {rs1: reg}             => $le(0x5B`8 @ rs1 @ rs1 @ 0`14)
-    div {rs1: reg}, {rs2: reg}  => $le(0x5C`8 @ rs1 @ rs2 @ 0`14)
-    div {rs1: reg}              => $le(0x5C`8 @ rs1 @ rs1 @ 0`14)
-    divs {rs1: reg}, {rs2: reg} => $le(0x5D`8 @ rs1 @ rs2 @ 0`14)
-    divs {rs1: reg}             => $le(0x5D`8 @ rs1 @ rs1 @ 0`14)
+    ; Shifts take the count from the second register, and the VM traps
+    ; IllegalOperand when it exceeds 63 (the u32 conversion and checked_shl both
+    ; refuse; a value with the top bit set is not masked down to six bits). shl
+    ; is plain logical shift left, shr fills with zeros, shrs replicates the sign
+    ; bit. For a constant count, shli/shri/shrsi above save naming a register.
+    mov {rd: reg}, {rs: reg}  => $le(0x51`8 @ rd @ rs @ 0`14)
+    and {rd: reg}, {rs: reg}  => $le(0x52`8 @ rd @ rs @ 0`14)
+    or {rd: reg}, {rs: reg}   => $le(0x53`8 @ rd @ rs @ 0`14)
+    xor {rd: reg}, {rs: reg}  => $le(0x54`8 @ rd @ rs @ 0`14)
+    shl {rd: reg}, {rs: reg}  => $le(0x55`8 @ rd @ rs @ 0`14)
+    shr {rd: reg}, {rs: reg}  => $le(0x56`8 @ rd @ rs @ 0`14)
+    shrs {rd: reg}, {rs: reg} => $le(0x57`8 @ rd @ rs @ 0`14)
+    add {rd: reg}, {rs: reg}  => $le(0x58`8 @ rd @ rs @ 0`14)
+    sub {rd: reg}, {rs: reg}  => $le(0x59`8 @ rd @ rs @ 0`14)
+
+    ; --- Multiply & Divide (8-bit Opcode, rd, rs1, rs2, 9-bit 0) ---
+    ; The only three-register shape in the ISA, and it exists because these
+    ; produce two values: rd receives the low 64 bits of the 128-bit product (or
+    ; the quotient) and rs2 receives the high 64 bits (or the remainder). The
+    ; dividend, or the multiplicand, is the *old* rd -- these are still
+    ; two-address in their first operand, with rs2 as the second result.
+    ;
+    ; rs1 is the second factor, or the divisor, and is read and left alone
+    ; (Cpu hoists it into a local before writing anything), so a divisor survives
+    ; the instruction and a loop can keep using it. The fusion is the point of
+    ; div/divs: `%` costs the same as `/`, one instruction.
+    ;
+    ; Aliasing is well defined, which is worth knowing before using these:
+    ;
+    ;   rd == rs1   reads rs1 before writing rd, so the factor/divisor is the
+    ;               original value.
+    ;   rd == rs2   legal; rs2 is written second, so the quotient/high half lands
+    ;               and is then overwritten by the remainder/low half. The second
+    ;               result wins.
+    ;
+    ; A zero divisor traps nothing: rd and rs2 both become 0 (divi does the same
+    ; to its single destination). divs uses i64 wrapping_div/wrapping_rem, so it
+    ; truncates toward zero and `i64::MIN / -1` wraps to `i64::MIN`. There is no
+    ; one-operand shorthand: with an explicit destination there is no canonical
+    ; register to put the second result in, so the assembler requires all three.
+    mul {rd: reg}, {rs1: reg}, {rs2: reg}  => $le(0x5A`8 @ rd @ rs1 @ rs2 @ 0`9)
+    muls {rd: reg}, {rs1: reg}, {rs2: reg} => $le(0x5B`8 @ rd @ rs1 @ rs2 @ 0`9)
+    div {rd: reg}, {rs1: reg}, {rs2: reg}  => $le(0x5C`8 @ rd @ rs1 @ rs2 @ 0`9)
+    divs {rd: reg}, {rs1: reg}, {rs2: reg} => $le(0x5D`8 @ rd @ rs1 @ rs2 @ 0`9)
 
     ; --- Floating Point (0x5E .. 0x68) ---
-    ; f64 values are raw bit patterns living in the same 64-bit registers and
-    ; in ACC. There is no FP register file, no FP status word, no rounding-mode
-    ; control and no floating-point trap: an instruction produces a number or a
-    ; NaN and writes ACC (or Rs2-like fields are simply absent here). Arithmetic
-    ; rounds to nearest, ties to even -- the host's default -- and that is the
-    ; only rounding the machine has.
+    ; f64 values are raw bit patterns living in the ordinary 64-bit registers.
+    ; There is no FP register file, no FP status word, no rounding-mode control
+    ; and no floating-point trap: an instruction produces a number or a NaN.
+    ; Arithmetic rounds to nearest, ties to even -- the host's default -- and that
+    ; is the only rounding the machine has.
     ;
     ; Two shapes, and the asymmetry is worth seeing before writing any code:
     ;
-    ;   fcld/fclsd, fadd/fsub/fmul/fdiv, fcdl/fcdls  -- one register, ALU shape.
-    ;       Rs1 is read and left alone; ACC is the destination.
-    ;   feq/flt/fle                                  -- two registers.
-    ;       Both are read; ACC receives 1 or 0. ACC is *not* an input here,
-    ;       unlike fadd. To compare the value in ACC, sta it to a register first.
+    ;   fcld/fclsd, fadd/fsub/fmul/fdiv, fcdl/fcdls  -- one source register.
+    ;       rs is read and left alone; rd is the destination.
+    ;   feq/flt/fle                                  -- two source registers.
+    ;       The compare reads rs1 and rs2 and writes rd = 1 or 0. Neither source
+    ;       is destroyed, so `feq r7, r7, r7` is "is r7 equal to itself" and a
+    ;       NaN there still answers 0. Three registers cost nine unused bits, the
+    ;       same word shape mul uses.
     ;
-    ; The encoding follows the same split: decode_r() for the one-register rules
-    ; (8-bit opcode, 5-bit Rs1, 19-bit unused) and decode_rr() for the compares
-    ; (8-bit opcode, 5-bit Rs1, 5-bit Rs2, 14-bit unused), exactly as mul and
-    ; div are encoded. Rs2 may name Rs1 in a compare; nothing is written to
-    ; either, so `feq r7, r7` is simply "is r7 equal to itself", and a NaN there
-    ; still answers 0.
-    ;
-    ; Conversions. fcld reads Rs1 as an *unsigned* integer and fclsd as a
-    ; signed one; both write the bits of the resulting f64 into ACC, and neither
-    ; can fail or produce a NaN -- every integer in range converts exactly, and
-    ; above 2^53 the odd integers round rather than trap. The reverse pair takes
-    ; the f64 *bits* from Rs1, not from ACC: fcdl converts to an unsigned
-    ; integer and fcdls to a signed one, truncating toward zero rather than
-    ; rounding. Out-of-range and NaN saturate the way Rust's `as` does -- NaN to
-    ; 0, negatives to 0 for fcdl, +/-infinity and overflow to the end of the
-    ; type -- so a bad conversion is a number, never a trap. Converting ACC
-    ; itself therefore costs a round trip: sta to a register, then fcdl/fcdls.
+    ; Conversions source from rs, never from rd, so a value already in a register
+    ; costs nothing extra. fcld reads rs as an *unsigned* integer and fclsd as a
+    ; signed one; both write the bits of the resulting f64 into rd, and neither
+    ; can fail or produce a NaN -- every integer converts, and above 2^53 the odd
+    ; ones round rather than trap. The reverse pair reads the f64 *bits* from rs,
+    ; truncating toward zero rather than rounding; out-of-range and NaN saturate
+    ; the way Rust's `as` does -- NaN to 0, negatives to 0 for fcdl, +/-infinity
+    ; and overflow to the end of the type -- so a bad conversion is a number,
+    ; never a trap. No conversion can produce a NaN, so canonicalisation never
+    ; comes up on this path: float -> integer maps a NaN to 0, and integer ->
+    ; float cannot be one.
     ;
     ; NaN. Every arithmetic result that is NaN is written as one canonical
     ; pattern, 0x7FF8_0000_0000_0000, rather than carrying a payload, so a NaN
     ; produced by hand in data does not survive an operation. Comparisons are
-    ; IEEE: a NaN compares false against everything, itself included, so feq,
-    ; flt and fle all answer 0 for it. There is no unordered result to test, and
-    ; no fne/fge: `feq` then `not` is exactly IEEE `!=` -- true for a NaN, and
-    ; unable to tell a NaN from a real difference -- while `flt` then `not` is a
-    ; hand-rolled `>=` that answers 1 for a NaN where IEEE says false. flt and
-    ; fle are Rs1 < Rs2 and Rs1 <= Rs2 in that order.
+    ; IEEE: a NaN compares false against everything, itself included, so feq, flt
+    ; and fle all answer 0 for it. There is no unordered result to test, and no
+    ; fne/fge: `feq rd, a, b` then a logical not is exactly IEEE `!=` -- true for
+    ; a NaN, and unable to tell a NaN from a real difference -- while `flt` then
+    ; not is a hand-rolled `>=` that answers 1 for a NaN where IEEE says false.
+    ; flt and fle are rs1 < rs2 and rs1 <= rs2 in that order.
     ;
-    ; fadd/fsub/fmul/fdiv take ACC as the left operand, so whatever bits are in
-    ; ACC are reinterpreted as f64 -- an integer left there is not converted, it
-    ; is nonsense-as-a-float. And a zero divisor is not a trap: fdiv gives
-    ; +/-infinity, or NaN for 0/0, where divi quietly yields 0.
+    ; fadd/fsub/fmul/fdiv are two-address in rd: the left operand is the old rd,
+    ; reinterpreted from its bits -- an integer left there is not converted, it is
+    ; nonsense-as-a-float -- and rs is the right operand. A zero divisor is not a
+    ; trap: fdiv gives +/-infinity, or NaN for 0/0, where divi quietly yields 0.
     ;
     ; There is no float immediate and no pseudo-instruction for one: a literal
     ; constant is a #d64 in ROM read with rmd, or bits built up in a register.
     ; 0x69 is the next free opcode after this block, before the LR ops at 0xE0.
-    fcld {rs1: reg}             => $le(0x5E`8 @ rs1 @ 0`19)
-    fclsd {rs1: reg}            => $le(0x5F`8 @ rs1 @ 0`19)
-    fcdl {rs1: reg}             => $le(0x60`8 @ rs1 @ 0`19)
-    fcdls {rs1: reg}            => $le(0x61`8 @ rs1 @ 0`19)
-    feq {rs1: reg}, {rs2: reg}  => $le(0x62`8 @ rs1 @ rs2 @ 0`14)
-    flt {rs1: reg}, {rs2: reg}  => $le(0x63`8 @ rs1 @ rs2 @ 0`14)
-    fle {rs1: reg}, {rs2: reg}  => $le(0x64`8 @ rs1 @ rs2 @ 0`14)
-    fadd {rs1: reg}             => $le(0x65`8 @ rs1 @ 0`19)
-    fsub {rs1: reg}             => $le(0x66`8 @ rs1 @ 0`19)
-    fmul {rs1: reg}             => $le(0x67`8 @ rs1 @ 0`19)
-    fdiv {rs1: reg}             => $le(0x68`8 @ rs1 @ 0`19)
+    fcld {rd: reg}, {rs: reg}             => $le(0x5E`8 @ rd @ rs @ 0`14)
+    fclsd {rd: reg}, {rs: reg}            => $le(0x5F`8 @ rd @ rs @ 0`14)
+    fcdl {rd: reg}, {rs: reg}             => $le(0x60`8 @ rd @ rs @ 0`14)
+    fcdls {rd: reg}, {rs: reg}            => $le(0x61`8 @ rd @ rs @ 0`14)
+    feq {rd: reg}, {rs1: reg}, {rs2: reg} => $le(0x62`8 @ rd @ rs1 @ rs2 @ 0`9)
+    flt {rd: reg}, {rs1: reg}, {rs2: reg} => $le(0x63`8 @ rd @ rs1 @ rs2 @ 0`9)
+    fle {rd: reg}, {rs1: reg}, {rs2: reg} => $le(0x64`8 @ rd @ rs1 @ rs2 @ 0`9)
+    fadd {rd: reg}, {rs: reg}             => $le(0x65`8 @ rd @ rs @ 0`14)
+    fsub {rd: reg}, {rs: reg}             => $le(0x66`8 @ rd @ rs @ 0`14)
+    fmul {rd: reg}, {rs: reg}             => $le(0x67`8 @ rd @ rs @ 0`14)
+    fdiv {rd: reg}, {rs: reg}             => $le(0x68`8 @ rd @ rs @ 0`14)
 
     ; --- Link Register Ops (0xE0 .. 0xE3) ---
     ; LR is a single 64-bit slot, seeded to 0, written by jlr and jlw with
     ; PC + 4 and cleared by rtl. These four are the only instructions that move
     ; it by any other route. Read the mnemonics as load-LR and store-LR:
-    ; llr loads LR *from* Rs1, overwriting whatever link was there and
-    ; complaining about nothing, while slr stores LR *into* Rs1. Rs1 is the
-    ; source of the first and the destination of the second.
+    ; llr loads LR *from* rs, overwriting whatever link was there and complaining
+    ; about nothing, while slr stores LR *into* rd. The operand field means source
+    ; in the first and destination in the second, which is worth reading twice:
+    ; `slr r5` is "copy LR to r5", not "copy r5 to LR".
     ;
-    ; rlr and wlr are that same pair through memory, and they take the {Rs1, pre,
-    ; writeback, imm17} operand the memory ops take, with the same meaning: the
-    ; double is read or written at the address the flags select, and Rs1 is
-    ; adjusted on the chosen side and only if writeback is set. Together they are
-    ; the whole of a call frame:
+    ; rlr and wlr are that same pair through memory, and they take the wider
+    ; {rs, pre, writeback, imm17} operand because there is no destination field
+    ; to pay for: rlr writes LR, so its only register is the address. The double
+    ; is read or written at the address the flags select, and rs is adjusted on
+    ; the chosen side and only if writeback is set. Together they are the whole
+    ; of a call frame:
     ;
     ;     wlr [r31, #-8]!     ; push: r31 -= 8, then mem[r31] = LR
     ;     rlr [r31], #8       ; pop:  LR = mem[r31], then r31 += 8
     ;
     ; A double needs an 8-aligned address (MisalignedAccess otherwise), so a
     ; stack pointer has to stay 8-aligned; a store into ROM traps BusFault,
-    ; exactly as wmd does.
-    llr {rs1: reg}  => $le(0xE0`8 @ rs1 @ 0`19)
-    slr {rs1: reg}  => $le(0xE1`8 @ rs1 @ 0`19)
-    rlr {op: memop} => $le(0xE2`8 @ op`24)
-    wlr {op: memop} => $le(0xE3`8 @ op`24)
+    ; exactly as wmd does. Both take the 17-bit byte count, so a frame's reach is
+    ; the same as v0's -- the destination field is what shrank the loads and
+    ; stores, and neither of these has one.
+    llr {rs: reg}  => $le(0xE0`8 @ rs @ 0`19)
+    slr {rd: reg}  => $le(0xE1`8 @ rd @ 0`19)
+    rlr {op: lrop} => $le(0xE2`8 @ op)
+    wlr {op: lrop} => $le(0xE3`8 @ op)
+
+    ; --- Single Register (8-bit Opcode, 5-bit rd, 19-bit 0) ---
+    ; Each writes rd and reads nothing -- or, for lpc, reads only PC. These were
+    ; ACC-only in v0 and now name their destination like everything else, which
+    ; is why none of them is in the zero-operand group below.
+    ;
+    ; zero sets rd = 0 without spending an immediate or a load from ROM, and not
+    ; complements all 64 bits. lpc copies PC into rd, and PC holds the address of
+    ; the instruction being executed -- not the next one -- so lpc yields its own
+    ; address. It is the only way to learn an address without being handed a
+    ; label, which is what position-independent code needs, and it is the same
+    ; base the relative jumps count from, so `lpc r1; subi r1, #4` is the word
+    ; before the lpc and `lpc r1; addi r1, #8` the word after the addi. Nothing
+    ; else exposes PC.
+    zero {rd: reg} => $le(0xF0`8 @ rd @ 0`19)
+    not {rd: reg}  => $le(0xF1`8 @ rd @ 0`19)
+    lpc {rd: reg}  => $le(0xF2`8 @ rd @ 0`19)
 
     ; --- Zero-Operand ---
     ; No operand fields: the word is the opcode alone, so the 24-bit tail is
-    ; zero. zero/not rewrite ACC in place; hlt stops the run loop and lets PC
-    ; fall through one word, which is why a dump ends just past the halt.
-    ;
-    ; lpc copies PC into ACC, and PC holds the address of the instruction being
-    ; executed -- not the next one -- so lpc yields its own address. It is the
-    ; only way to learn an address without being handed a label, which is what
-    ; position-independent code needs, and it is the same base the relative
-    ; jumps count from, so `lpc; subi #8` reaches the word before the lpc and
-    ; `lpc; addi #12` the word after. Nothing else exposes PC.
+    ; zero. hlt stops the run loop and lets PC fall through one word, which is
+    ; why a dump ends just past the halt.
     ;
     ; rtl is the return half of jlr and jlw: it jumps to the byte address in LR,
     ; then clears LR to 0, so one link buys exactly one return. 0 is the empty
-    ; sentinel and rtl traps JumpLinkEmpty when it sees it -- trustworthy
-    ; because jlr and jlw write PC + 4 and no fetched PC can make that 0. That
-    ; makes rtl the only branch here that can fail *as* a branch; every other
-    ; jump is unchecked and is caught, if at all, by the fetch that follows it.
+    ; sentinel and rtl traps JumpLinkEmpty when it sees it -- trustworthy because
+    ; jlr and jlw write PC + 4 and no fetched PC can make that 0. That makes rtl
+    ; the only branch here that can fail *as* a branch; every other jump is
+    ; unchecked and is caught, if at all, by the fetch that follows it.
     ;
     ; nop is the identity: PC advances one word and nothing else changes. It sits
     ; at 0xFE next to hlt, leaving 0x00 unassigned on purpose, so a zero word is
     ; IllegalInstruction rather than a silent no-op -- a whole ROM or RAM page of
-    ; zeros is a bug, and this machine says so. 0xF4..0xFD are unassigned for
-    ; the same reason: they were JTA/JRA and LSP/RET/llr before
-    ; the control flow rewrite, `Instruction::decode` no longer accepts them, and
-    ; there is no mnemonic for them here either, so an old source that still says
-    ; `JTA` fails to assemble instead of quietly building something else.
-    zero => $le(0xF0`8 @ 0`24)
-    not  => $le(0xF1`8 @ 0`24)
-    lpc  => $le(0xF2`8 @ 0`24)
-    rtl  => $le(0xF3`8 @ 0`24)
-    nop  => $le(0xFE`8 @ 0`24)
-    hlt  => $le(0xFF`8 @ 0`24)
+    ; zeros is a bug, and this machine says so. Every opcode with no mnemonic here
+    ; is unassigned for that reason (0x00, 0x09..0x1F, 0x26..0x2F, 0x3B..0x3F,
+    ; 0x42..0x4F, 0x50, 0x69, 0xF4..0xFD): no rule here and no arm in
+    ; Instruction::decode, so a word there is IllegalInstruction rather than
+    ; something invented.
+    rtl => $le(0xF3`8 @ 0`24)
+    nop => $le(0xFE`8 @ 0`24)
+    hlt => $le(0xFF`8 @ 0`24)
 }

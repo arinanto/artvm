@@ -6,122 +6,110 @@
 ;
 ;     slot 0, offset 0        StdoutDevice's character register
 ;     slot 1, offset n        FileMapDevice data window, file byte n
-;     slot 1, offset 0x...01  FileMapDevice mode register
-;     slot 1, offset 0x...08  FileMapDevice length register (8 bytes, LE)
+;     slot 1, offset n+0x1    FileMapDevice mode register   == control + 1
+;     slot 1, offset n+0x8    FileMapDevice length register == control + 8
 ;
-; The slot is bits 55..48 and the region is bits 63..56, so the two bases are
-; 0x0200_0000_0000_0000 for stdout and 0x0201_0000_0000_0000 + 0x1000_0000_0000
-; for slot 1's control region. Neither fits in a 24-bit `ldi`, so both come out
-; of a `#d64` table in ROM: one `rmd` each, no shift arithmetic in the program
-; body. `#align 64` is load-bearing -- `#align` counts bits, and an unaligned
-; `#d64` makes the `rmd` that reads it trap MisalignedAccess.
+; where n is the slot base 0x0201_0000_0000_0000 and control is
+; 0x0201_1000_0000_0000. The data window is byte-only: the device refuses any
+; read wider than a byte with BusFault, which is why the walk below is `rmb` and
+; could not be a `rmd` over four bytes at a time.
 ;
-; Reporting protocol. A normal end of file is ACC = 0. The first non-ASCII byte
-; is an abnormal stop: ACC = 1 and r0 holds the offending byte, so the state
-; dump after the halt answers "which byte" without a second run. The cursor r8
-; has already moved past that byte, so r8 - data_base is the offset *after* it.
+; Neither base fits a 19-bit ldi, so both are built in a register with a shift:
+; `ldi r3, #0x2011` then `shli r3, #44`. This is what replaced v0's `#d64` table,
+; and the table was never about the addresses -- it was there because v0 had no
+; shift immediate, so building a 64-bit constant meant a shift-count register
+; and an lda/shl/sta trio per base. Two instructions each is now cheaper than
+; memory, and it also removes 16 bytes of table, the `#align 64` that had to
+; keep it legal, and the register that pointed at it.
+;
+; Reporting protocol. There is no accumulator to return a value in, so this file
+; fixes its own convention -- plausibly the one an ABI would adopt: r0 is the
+; status, 0 for a normal end of file and 1 for a refused byte, and r1 holds the
+; offending byte (0x00..0xFF) on that path only. The state dump after the halt
+; therefore answers "which byte" without a second run. r8 has already moved past
+; that byte, so r8 - data_base is the offset *after* it.
 ;
 ; Nothing distinguishes "the file ended" from "the file was empty": both are
-; ACC = 0 with nothing printed, which is the same thing a filter like `cat`
+; status 0 with nothing printed, which is the same thing a filter like `cat`
 ; does. An unopenable device traps instead of halting, so it is not reported
-; through ACC -- and without `-f`, slot 1 does not exist at all, so it is the
+; through r0 -- and without `-f`, slot 1 does not exist at all, so it is the
 ; mode write that traps OutOfBoundAccess in `Memory`, before the device sees it.
+;
+; Two idioms carry the loop, and both are v2 rather than v0:
+;
+;   * `jez`/`jnz` test a register against zero, so the remaining-byte count is
+;     the loop condition. Decrement, `jnz` back to the top: no flags, no
+;     compare instruction, and no end address to keep and subtract from.
+;   * `rmbs` (read byte, sign-extended) *is* the ASCII test. A byte of 0x80 or
+;     above sign-extends to a negative i64, so one `jlz` after the load answers
+;     "is this basic ASCII?" -- where v0 had to copy the byte out of ACC and
+;     `subi #128` before it could branch. The same register is both the test and
+;     the value, because `wmb` prints the low 8 bits and the load leaves those
+;     untouched.
 ;
 ; Registers:
 ;
-;     r0         offending byte, on the abnormal stop only
-;     r1         shift count used to build the stdout address
-;     r2         slot 1 data base, kept for the end-address computation
-;     r3         slot 1 control base
-;     r4         scratch pointer for the control and stdout registers
-;     r5         StdoutDevice character register
-;     r6         the byte under inspection
-;     r7         end address = data base + file length
-;     r8         cursor, advanced by the memory op itself
-;     r14        cursor into the `addrs` table
+;     r0         status: 0 normal end, 1 refused byte
+;     r1         the offending byte, on the refused path only
+;     r3         slot 1 control base, 0x0201_1000_0000_0000 (setup only)
+;     r5         StdoutDevice character register, 0x0200_0000_0000_0000
+;     r6         the byte under inspection, sign-extended by `rmbs`
+;     r7         bytes left to read; reaches 0 on the last byte of the file
+;     r8         cursor, advanced by the post-indexed load itself
+;     r9         scratch: the mode value at setup, then the byte mask
 ;
 ; Assemble and run, with the file attached as slot 1. `-f ...:rw` opens it
 ; read/write and does not truncate it, so its current contents are what gets
 ; printed; a bare path would attach it read-only instead.
 ;
 ;     printf 'Hello, ASCII!\n' > hello.txt
-;     artvm asm asm/examples/fileprint.asm -o asm/examples/fileprint.artim
-;     artvm run asm/examples/fileprint.artim -f hello.txt:rw
+;     artvm asm asm/examples/fileprint.asm -o /tmp/fileprint.artim
+;     artvm run /tmp/fileprint.artim -f hello.txt:rw
 ;
-;     printf 'abc\xffdef' > hello.txt     ; stops after "abc", ACC = 1, r0 = 0xFF
+;     printf 'abc\xffdef' > hello.txt     ; stops after "abc": r0 = 1, r1 = 0xFF
 
 #include "../artisa.ruleset.asm"
 
 start:
-    ; r2 = slot 1 data window base, r3 = slot 1 control base
-    ldi #addrs
-    sta r14
-    rmd [r14], #8       ; ACC = 0x0201_0000_0000_0000
-    sta r2
-    rmd [r14]           ; ACC = 0x0201_1000_0000_0000
-    sta r3
+    ; r3 = slot 1 control base, 0x0201_1000_0000_0000
+    ldi r3, #0x2011
+    shli r3, #44
 
-    ; r5 = StdoutDevice character register, 2 << 56
-    ldi #56
-    sta r1
-    ldi #2
-    shl r1
-    sta r5
+    ; r5 = StdoutDevice character register, 0x0200_0000_0000_0000
+    ldi r5, #2
+    shli r5, #56
 
-    ; Open slot 1 for reading: mode register <- 1. The authorization register
-    ; is not consulted -- mode 1 is legal for either authorization.
-    lda r3
-    sta r4
-    ldi #1
-    wmb [r4, #1]!
+    ; Open slot 1 for reading: mode register (control + 1) <- 1. Offset
+    ; addressing leaves r3 alone, so it is still the base for the length read
+    ; below -- v0 needed a scratch copy of the base for exactly that reason.
+    ldi r9, #1
+    wmb r9, [r3, #1]
 
-    ; r7 = data base + length, the one-past-the-end address. The length register
-    ; is read as a double, which is the only width it answers to.
-    lda r3
-    sta r4
-    rmd [r4, #8]!       ; ACC = file length
-    add r2
-    sta r7
+    ; r7 = file length, read as a double -- the only width that register answers
+    ; to. From here it doubles as the remaining-byte count.
+    rmd r7, [r3, #8]
 
-    ; r8 = cursor, starts at the first byte of the file
-    lda r2
-    sta r8
+    ; r8 = cursor, at the first byte of the data window
+    ldi r8, #0x201
+    shli r8, #48
+
+    jez r7, done        ; empty file: nothing to read, and nothing to test
 
 loop:
-    lda r8
-    sub r7              ; ACC = cursor - end
-    jlz body            ; still inside the file
-    jmp done            ; cursor reached the end
+    rmbs r6, [r8], #1   ; r6 = *cursor, sign-extended; then cursor += 1
+    subi r7, #1         ; one byte consumed
+    jlz r6, bad         ; negative -> 0x80..0xFF -> not basic ASCII
+    wmb r6, [r5]        ; emit the low byte at the StdoutDevice
+    jnz r7, loop        ; bytes left -> go again
 
-body:
-    ; Post-index: the byte is read at the old cursor and r8 is already one past
-    ; it by the time the next instruction runs.
-    rmb [r8], #1        ; ACC = *cursor
-    sta r6              ; keep it: the sign test below destroys ACC
-    subi #128           ; ACC = byte - 128
-    jlz print           ; < 0  ->  0x00..0x7F, basic ASCII
-    jmp bad             ; >= 0 ->  0x80..0xFF, refuse it
-
-print:
-    lda r5
-    sta r4
-    lda r6
-    wmb [r4]            ; emit the byte at the StdoutDevice's character register
-    jmp loop
+; Falling through here means the count reached zero on the byte just printed.
+done:
+    ldi r0, #0          ; status: reached the end of the file
+    hlt
 
 bad:
-    lda r6
-    sta r0              ; r0 = the offending byte
-    ldi #1              ; ACC != 0: abnormal stop
+    ldi r9, #0xFF
+    and r6, r9          ; drop the sign extension: r6 = 0x00..0xFF
+    mov r1, r6          ; r1 = the offending byte
+    ldi r0, #1          ; status: abnormal stop
     hlt
-
-done:
-    ldi #0              ; ACC = 0: reached the end of the file
-    hlt
-
-; Never fetched, only read as data by the two `rmd`s above. 8-byte aligned by
-; `#align 64` so that both loads are legal.
-#align 64
-addrs:
-    #d64 $le(0x0201_0000_0000_0000)
-    #d64 $le(0x0201_1000_0000_0000)

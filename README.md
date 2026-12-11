@@ -100,6 +100,25 @@ and `r31` is back on the mark after the epilogue's `rlr [r31], #8`. `r9` is the 
 letter the program printed. The dump is hex, so negative values wear their two's
 complement. The comment block at the top of `asm/examples/call.asm` labels every register.
 
+### Performance
+
+`perf stat` on one machine, per dispatched instruction, start-up removed.
+Cycles are the noisy column; the instruction count is the stable one.
+
+| Engine | host insn / dispatch | host cycles / dispatch |
+|---|---|---|
+| V8 Ignition (`node --jitless`), Smi loop | 18.4 | 5.3 |
+| CPython 3.15.2, `i += 1` | 34.8 | 10.8 |
+| **ArtVM v2**, 2-instruction spinner | 34.5 | ~11.5 |
+| **ArtVM v2**, `rsa` workload | 39.1 | ~13.7 |
+
+It ranks interpreters, not applications: an ArtISA instruction is a raw register
+op, a CPython or V8 bytecode carries type dispatch and reference counting.
+Ignition is about twice as cheap per dispatch because it threads the dispatch
+into the end of each handler and reads the bytecode stream directly, while ArtVM
+keeps a separate cache of decoded instructions and a loop epilogue. Per unit of
+work the ordering reverses.
+
 ## Layout
 
 ```

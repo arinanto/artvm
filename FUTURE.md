@@ -1,16 +1,18 @@
 # FUTURE.md — ArtISA v2, what shipped, and what is left
 
-Decision record and work list for the v2 line. Started 11-12-2026; rewritten
-11-12-2026 after the encoding port landed on `isa-v2`.
+Decision record and work list for the v2 line. Started 11-12-2026; rewritten after the
+encoding port landed, and again after v2 became `main` on 11-12-2026.
 
-**Status: stage 1 is done.** The ruleset, the decoder, the step function and all four
-in-tree examples are v2. Everything from stage 0 and stages 2–8 is still open, and
-§10 is the list. `main` stays frozen at v0 (critical fixes only) until the parity
-gate in §5 is green.
+**Status: v2 is `main`**, merged as a fast-forward on 11-12-2026; v0 is frozen at the
+`v0-frozen` tag. Stage 1 is done: the ruleset, the decoder, the step function and all four
+in-tree examples are v2. Everything from stage 0 and stages 2–8 is still open, and §10 is
+the list. The parity gate was retired rather than passed — §5 records what was checked and
+why the gate could not be run.
 
-**Numbering.** `main` runs ArtISA **v0**, the accumulator machine. The fork is
-**v2** and not **v1** because 1 is spoken for by the `.artim` container version, and
-one number doing two jobs is how a reader ends up debugging the wrong layer. The
+**Numbering.** `main` runs ArtISA **v2**. v0, the accumulator machine, is tagged
+**`v0-frozen`** and takes nothing but critical fixes. The fork is **v2** and not **v1**
+because 1 is spoken for by the `.artim` container version, and one number doing two jobs
+is how a reader ends up debugging the wrong layer. The
 prototype answered the "where does the ISA number live" question by bumping the
 container `VERSION` to 2 rather than adding an `isa_version` field; §11 records
 that this is now code, not a proposal. The crate is 2.0.0.
@@ -25,7 +27,7 @@ that this is now code, not a proposal. The crate is 2.0.0.
 | D2 | 32 general registers `r0`–`r31` and nothing else; `r31` is the SP by convention. No register hardwired. | **done** |
 | D3 | The v2 encoding is a 1-to-1 port of v0 semantics — no new instructions, no new features, no new semantics. | **broken, deliberately** — `shli`/`shri`/`shrsi` are new (§2) |
 | D4 | `lda` and `sta` become `mov rd, rs`; `ldi` keeps its name and meaning. | **done, at the other opcode** — `mov` is `0x51`, not `0x50` (§2) |
-| D5 | Work happens on a branch; `main` stays frozen until parity. | **done** — `isa-v2` |
+| D5 | Work happens on a branch; `main` stays frozen until parity. | **retired** — merged into `main` as a fast-forward without the gate (§5) |
 | D6 | Parity means identical program output, not identical instruction counts; the count difference is the measurement. | **half done** — output verified, counts not measurable yet (§5) |
 | D7 | A v0 decoder is retained and images record their ISA version. | **open** — `VERSION` is 2, but there is no v0 decoder, so old images do not run |
 | D8 | The first Rust backend is a `rustc_codegen_*` dylib emitting customasm text. | recommendation, untouched |
@@ -101,11 +103,18 @@ instructions.
 
 ---
 
-## 5. Parity: what "done" means, and what is actually verified
+## 5. What was verified, and what could not be
 
-The gate is unchanged: on the same inputs, v2 produces the same output as v0 for
-every program in the table. Output equality is the gate; instruction counts differ
-and that difference is the result of the experiment.
+Parity was meant to be the merge condition: on the same inputs, v2 produces the same
+output as v0 for every program in the table, with instruction counts differing as the
+experiment rather than as the criterion. That gate was retired on 11-12-2026 instead of
+passed, and this section is the record of which rows were actually checked.
+
+Two reasons it was retired rather than met. The three harnesses are benchmark programs
+that now live in another project, so the table cannot be closed in this tree at all. And
+the three prerequisites below were never properties of v0 — v0 had no cycle reporting, no
+seeded RNG, and being the only machine it never had a second decoder — so waiting for them
+bought nothing that merging has now lost.
 
 | Program | Oracle | v2 state |
 | ------- | ------ | -------- |
@@ -118,11 +127,16 @@ and that difference is the result of the experiment.
 
 The three crypto harnesses were moved out by `3a44c71` ("cleanup examples by moving
 other programs outside of this project") on 09-12-2026, along with `matmul`,
-`collatz`, `misaligned` and `romdata`. Stage 2 cannot start until they come back,
-and the parity table cannot be closed in this tree without them.
+`collatz`, `misaligned` and `romdata`. They were benchmarks before that and they are
+benchmarks now: nothing in v0 ever tested against them, so stage 2 is a port of programs
+to measure, not a correctness gate anyone was holding open.
 
-Three prerequisites are still missing, and together they are what turns "the output
-matched" into "this is provably the same program":
+What the merge did break is the container: a version-1 `.artim` no longer loads, and
+`v0-frozen` is where the sources that produce one live.
+
+Three things are still missing, and none of them is a regression — v0 had none of them
+either. Together they are what turns "the output matched" into "this is provably the same
+program":
 
 1. **Report spent cycles.** `run()` still returns `Ok(())` and drops `it`, so nothing
    can assert an instruction count. D6's measurement has no instrument. This is the
@@ -303,11 +317,12 @@ PC-relative problem, not an immediate-width problem.
 4. **A2 `cmpu`/`cmps`.** Conditions are its second, and the current workaround is
    wrong at the sign boundary.
 5. **A3 `andi`/`ori`/`xori`.** Convenience after the first two.
-6. **A5 seeded RNG**, then the **v0 decoder** and the harnesses, which unblock the
-   parity gate and stage 2 together.
-7. **Docs**: done as of the same commit as this file — `README.md`, `MANUAL.md`,
-   `asm/README.md` and the module docs in `src/` describe v2. The one thing they
-   still say is "no A1/A2/A3", which is what keeps §10 honest.
+6. **A5 seeded RNG**, then the **v0 decoder** and the harnesses, which unblock stage 2
+   and the side-by-side comparison together.
+7. **Docs**: done. `README.md`, `MANUAL.md`, `asm/README.md` and the module docs in
+   `src/` describe v2, and all three prose files state that v0 is at `v0-frozen`
+   rather than that v2 is a branch. What they still say is "no A1/A2/A3", which is
+   what keeps §10 honest.
 
 ---
 

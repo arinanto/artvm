@@ -1,9 +1,9 @@
 # ArtISA & ArtVM — User Manual
 
-> **This documents ArtISA v2.** `main` still runs v0, the accumulator version; its manual is
-> available at that branch. On this branch every instruction names its destination,
-> `lda`/`sta` are one `mov rd, rs`, and the immediate fields are narrower to pay for it.
-> [`FUTURE.md`](FUTURE.md) records what is still missing from the design.
+> **This documents ArtISA v2**, which is what `main` runs. v0, the accumulator machine, is
+> tagged **`v0-frozen`** and its manual lives at that tag. In v2 every instruction names its
+> destination, `lda`/`sta` are one `mov rd, rs`, and the immediate fields are narrower to pay
+> for it. [`FUTURE.md`](FUTURE.md) records what is still missing from the design.
 
 For people who **write ArtISA programs** and run them on the `artvm` binary. It covers the
 toolchain you drive, the machine you program, the memory map, the two MMIO devices, the

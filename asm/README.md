@@ -5,8 +5,8 @@ write and assemble it. For the VM's Rust internals, the CLI and the project's hi
 the [root README](../README.md). For what is still missing from the design and the order it
 should arrive in, see [FUTURE.md](../FUTURE.md).
 
-This documents ArtISA **v2**, the machine on branch `isa-v2`. `main` still runs v0, the
-accumulator version, and its documentation is available at that branch.
+This documents ArtISA **v2**, which is what `main` runs. v0, the accumulator machine, is
+tagged `v0-frozen`, and its developer documentation lives at that tag.
 
 Three files are normative, in this order:
 

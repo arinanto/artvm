@@ -3,9 +3,10 @@
 A toy ISA and its virtual machine, written in Rust as a hands-on study of instruction
 encoding, machine state, and the execution loop. Learning project, not a product.
 
-This is **ArtISA v2**: 32 general-purpose registers, an explicit destination on every
-instruction, no accumulator. `main` still runs v0, the accumulator version; the design
-record for the fork and the list of what is left is [`FUTURE.md`](FUTURE.md).
+This is **ArtISA v2**, which is what `main` runs: 32 general-purpose registers, an
+explicit destination on every instruction, no accumulator. v0, the accumulator machine, is
+tagged **`v0-frozen`** and takes critical fixes only; the design record for the fork and
+the list of what is left is [`FUTURE.md`](FUTURE.md).
 
 The ISA specification lives in the module docs at the top of `src/instruction.rs`, the
 assembler's opcode table in `asm/artisa.ruleset.asm`, and the ISA developer guide — encoding,
@@ -306,8 +307,8 @@ Design-level work — A1 through A5, the ABI, parity prerequisites, the backend 
 listed and ranked in [`FUTURE.md`](FUTURE.md) §10. This section is the VM-side list.
 
 - [ ] **Cycle reporting.** `run` drops `it`, so no test can assert an instruction count and
-  the "instruction counts differ" half of the v2 parity gate has no instrument. Return the
-  spent count (or the remaining budget) and let the caller print it.
+  the instruction-count half of the v0-vs-v2 comparison has no instrument. Return the spent
+  count (or the remaining budget) and let the caller print it.
 - [ ] **Tests for decode and step.** `cargo test` runs 18 cases, all of them image-container,
   CLI-parsing or example-assembly checks. Nothing asserts that a word decodes to the
   instruction it should across all 61 opcodes, and nothing pins `step`'s behaviour directly:

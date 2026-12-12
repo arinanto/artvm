@@ -111,10 +111,13 @@
 //! ROM (region 0x00) rejects stores, so a program's own image is immutable; RAM
 //! does not, which is the only reason self-modifying code is possible.
 //!
-//! lpc is the only instruction that reads PC: it yields the address of the lpc
-//! itself, which is what makes position-independent code possible and what a
-//! hand-built relative offset counts from. It is the only way to learn an
-//! address without being handed a label. slr reads LR into a register and llr
+//! lpc is the only instruction that reads PC: it writes the address of the lpc
+//! itself plus a signed 19-bit byte offset, so `lpc rd` (offset 0) is the address
+//! of that word and `lpc rd, #-8` the word two back. That is what makes
+//! position-independent code possible and what a hand-built relative offset
+//! counts from: it is the only way to learn an address without being handed a
+//! label. The offset is added, wrapping, and the result is data -- nothing is
+//! dereferenced or checked. slr reads LR into a register and llr
 //! writes LR from one, both through the register file rather than memory. hlt
 //! stops the run; nop is the identity, one word of PC for nothing, which is what
 //! makes a patched-out instruction cheap to leave in place.
@@ -159,6 +162,16 @@ pub enum Instruction {
     // instead of a register. The count must be 0..=63 at run time or the VM
     // traps IllegalOperand -- the assembler will happily encode one that cannot
     // run.
+    //
+    // andi/ori/xori are the bitwise half of the group: the same two-address
+    // shape, the same sign-extended immediate, and none of them can trap. Sign
+    // extension means a mask reaches as far as its sign does -- `andi rd, #0xFF`
+    // ANDs with +255 and clears everything above bit 7, while `andi rd, #-8` is
+    // 0xFFFF_FFFF_FFFF_FFF8 and clears only the low three bits. The raw-pattern
+    // edge is the one to watch: 0x40000..0x7FFFF in the field has bit 18 set, so
+    // `#0x7FFFF` is AND with -1 -- the identity, not a 524,287 mask. A mask
+    // needing bits set above 0x3FFFF has to be built in a register and used with
+    // and/or/xor.
     ldi(R1Imm19),   // Rd = sign-extended immediate
     addi(R1Imm19),  // Rd = Rd wrapping_add immediate
     subi(R1Imm19),  // Rd = Rd wrapping_sub immediate
@@ -167,6 +180,9 @@ pub enum Instruction {
     shli(R1Imm19),  // Rd <<= immediate, 0..=63
     shri(R1Imm19),  // Rd >>= immediate, logical
     shrsi(R1Imm19), // Rd >>= immediate, arithmetic
+    andi(R1Imm19),  // Rd &= sign-extended immediate
+    ori(R1Imm19),   // Rd |= sign-extended immediate
+    xori(R1Imm19),  // Rd ^= sign-extended immediate
 
     // --- Conditional relative jumps (8-bit opcode, 5-bit rs, 19-bit offset) ---
     // The value tested is the one named: jez/jnz test the 64 bits for zero,
@@ -322,11 +338,11 @@ pub enum Instruction {
     rlr(R1PreWbImm17), // LR = mem[rs], with the same three modes
     wlr(R1PreWbImm17), // mem[rs] = LR, with the same three modes
 
-    // Single register (8-bit opcode, rd, 19 free bits). Each writes rd and
-    // reads nothing, except lpc which reads PC.
-    zero(R1), // Rd = 0
-    not(R1),  // Rd = !Rd
-    lpc(R1),  // Rd = address of this lpc (PC while it executes)
+    // Single register (8-bit opcode, rd). zero and not read nothing; lpc spends
+    // its 19 free bits on an immediate and reads PC.
+    zero(R1),     // Rd = 0
+    not(R1),      // Rd = !Rd
+    lpc(R1Imm19), // Rd = PC + imm19, wrapping; imm 0 is this lpc's own address
 
     // --- Zero-operand (the word is the opcode alone) ---
     // rtl is the only return and the only branch that can fail as a branch; the
@@ -423,6 +439,9 @@ impl Instruction {
             Self::shli(_) => op::shli,
             Self::shri(_) => op::shri,
             Self::shrsi(_) => op::shrsi,
+            Self::andi(_) => op::andi,
+            Self::ori(_) => op::ori,
+            Self::xori(_) => op::xori,
             Self::jez(_) => op::jez,
             Self::jnz(_) => op::jnz,
             Self::jgz(_) => op::jgz,
@@ -498,6 +517,9 @@ impl Instruction {
             op::shli => Ok(Self::shli(Self::decode_r1_imm19(word))),
             op::shri => Ok(Self::shri(Self::decode_r1_imm19(word))),
             op::shrsi => Ok(Self::shrsi(Self::decode_r1_imm19(word))),
+            op::andi => Ok(Self::andi(Self::decode_r1_imm19(word))),
+            op::ori => Ok(Self::ori(Self::decode_r1_imm19(word))),
+            op::xori => Ok(Self::xori(Self::decode_r1_imm19(word))),
 
             // --- Conditional jumps (8-bit opcode, rs, 19-bit word offset) ---
             op::jez => Ok(Self::jez(Self::decode_r1_imm19(word))),
@@ -562,7 +584,7 @@ impl Instruction {
             // Single register
             op::zero => Ok(Self::zero(Self::decode_r1(word))),
             op::not => Ok(Self::not(Self::decode_r1(word))),
-            op::lpc => Ok(Self::lpc(Self::decode_r1(word))),
+            op::lpc => Ok(Self::lpc(Self::decode_r1_imm19(word))),
 
             // --- Zero-Operand ---
             op::rtl => Ok(Self::rtl),
@@ -726,6 +748,9 @@ impl From<Instruction> for PackedInstruction {
             shli((rd, imm)) => PackedInstruction::i(op, rd, imm),
             shri((rd, imm)) => PackedInstruction::i(op, rd, imm),
             shrsi((rd, imm)) => PackedInstruction::i(op, rd, imm),
+            andi((rd, imm)) => PackedInstruction::i(op, rd, imm),
+            ori((rd, imm)) => PackedInstruction::i(op, rd, imm),
+            xori((rd, imm)) => PackedInstruction::i(op, rd, imm),
 
             // Conditional jumps: register in the r1 field, imm19 word offset
             jez((rd, imm)) => PackedInstruction::i(op, rd, imm),
@@ -791,7 +816,7 @@ impl From<Instruction> for PackedInstruction {
             // Single register
             zero(rd) => PackedInstruction::r(op, rd),
             not(rd) => PackedInstruction::r(op, rd),
-            lpc(rd) => PackedInstruction::r(op, rd),
+            lpc((rd, imm)) => PackedInstruction::i(op, rd, imm),
 
             // Zero-operand
             rtl => PackedInstruction::bare(op),
@@ -830,7 +855,7 @@ mod tests {
                 "{inst:?} encoded under a different opcode than it decoded from"
             );
         }
-        assert_eq!(decoded.len(), 64, "the count moved: {decoded:02X?}");
+        assert_eq!(decoded.len(), 67, "the count moved: {decoded:02X?}");
     }
 
     /// The ruleset is the third copy of the table, in a language Rust cannot
@@ -872,7 +897,11 @@ mod tests {
                 rules.push((mnemonic.clone(), opcode));
             }
         }
+        // An alias rule (a spelling that assembles to an existing word) repeats
+        // both the mnemonic and the opcode, so identical pairs are folded away
+        // here; a rule that is not a duplicate still has to match the table.
         rules.sort_by_key(|(_, opcode)| *opcode);
+        rules.dedup();
         rules
     }
 

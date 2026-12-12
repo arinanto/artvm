@@ -20,7 +20,7 @@
 //! Because `PC` still points at the instruction while it runs, a relative jump
 //! adds its word offset to its own address -- the same base
 //! `asm/artisa.ruleset.asm` computes from `$`, so neither side needs a bias. `lpc` reads
-//! that same value.
+//! that same value and adds its own signed immediate to it.
 //! Nothing here subtracts 4.
 //!
 //! "The loop is the only writer of `PC`" is not the same claim as "a step
@@ -345,6 +345,22 @@ impl<'a> Cpu<'a> {
                     .checked_shr(shift)
                     .ok_or(Trap::IllegalOperand)?
                     as u64;
+                Ok(NextStep::Continue)
+            }
+
+            // andi rd, #imm                    rd &= sign-extended immediate
+            op::andi => {
+                self.registers[inst.rd()] &= inst.imm() as u64;
+                Ok(NextStep::Continue)
+            }
+            // ori rd, #imm                     rd |= sign-extended immediate
+            op::ori => {
+                self.registers[inst.rd()] |= inst.imm() as u64;
+                Ok(NextStep::Continue)
+            }
+            // xori rd, #imm                    rd ^= sign-extended immediate
+            op::xori => {
+                self.registers[inst.rd()] ^= inst.imm() as u64;
                 Ok(NextStep::Continue)
             }
 
@@ -674,9 +690,9 @@ impl<'a> Cpu<'a> {
                 self.registers[inst.rd()] = !self.registers[inst.rd()];
                 Ok(NextStep::Continue)
             }
-            // lpc rd                           rd = PC of this lpc
+            // lpc rd, #imm                     rd = PC + imm, wrapping
             op::lpc => {
-                self.registers[inst.rd()] = self.pc;
+                self.registers[inst.rd()] = self.pc.wrapping_add_signed(inst.imm() as i64);
                 Ok(NextStep::Continue)
             }
 

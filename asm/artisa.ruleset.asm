@@ -124,10 +124,11 @@
 ; both flags set -- that behaves identically, because an adjustment of 0 does
 ; nothing on either side. Allowed, never worth writing.
 ;
-; Five entries because customasm matches patterns and has no optional operands.
-; Only the memory ops take `memop`; jtr/jlr/llr/slr/zero/not/lpc take a bare
-; `reg`, so a stray bracket or immediate there is a match error instead of a
-; field the VM would silently ignore.
+; Five entries because customasm matches patterns and has no optional operands;
+; lpc below has two for the same reason. Only the memory ops take `memop`;
+; jtr/jlr/llr/slr/zero/not take a bare `reg` and lpc takes a `reg` with or
+; without an immediate, so a stray bracket is a match error instead of a field
+; the VM would silently ignore.
 ;
 ; The window is -2,048 .. 2,047 bytes (RISC-V's imm12, and eight times AArch64
 ; LDUR's reach), which is why a frame or struct past 2 KiB needs a computed base
@@ -191,6 +192,15 @@
     ; count is outside 0..=63 -- a negative immediate fails the u32 conversion,
     ; and 64 or more fails checked_shl. So the assembler will happily encode a
     ; shift that cannot run; the range is the programmer's to keep.
+    ;
+    ; andi/ori/xori are the bitwise three: same shape, same sign-extended
+    ; immediate, and none of them can trap. Sign extension decides how far a
+    ; mask reaches: `andi rd, #0xFF` ANDs with +255 and therefore clears
+    ; everything above bit 7, while `andi rd, #-8` is 0xFFFF_FFFF_FFFF_FFF8 and
+    ; clears only the low three bits. The raw-pattern edge is the one to watch --
+    ; 0x40000..0x7FFFF in the field has bit 18 set, so `#0x7FFFF` is AND with
+    ; -1, the identity, rather than a 524,287 mask. A mask that needs bits set
+    ; above 0x3FFFF has to be built in a register and used with and/or/xor.
     ldi {rd: reg}, #{imm: i19}   => $le(0x01`8 @ rd @ (imm & 0x7FFFF)`19)
     addi {rd: reg}, #{imm: i19}  => $le(0x02`8 @ rd @ (imm & 0x7FFFF)`19)
     subi {rd: reg}, #{imm: i19}  => $le(0x03`8 @ rd @ (imm & 0x7FFFF)`19)
@@ -199,6 +209,9 @@
     shli {rd: reg}, #{imm: i19}  => $le(0x06`8 @ rd @ (imm & 0x7FFFF)`19)
     shri {rd: reg}, #{imm: i19}  => $le(0x07`8 @ rd @ (imm & 0x7FFFF)`19)
     shrsi {rd: reg}, #{imm: i19} => $le(0x08`8 @ rd @ (imm & 0x7FFFF)`19)
+    andi {rd: reg}, #{imm: i19}  => $le(0x09`8 @ rd @ (imm & 0x7FFFF)`19)
+    ori {rd: reg}, #{imm: i19}   => $le(0x0A`8 @ rd @ (imm & 0x7FFFF)`19)
+    xori {rd: reg}, #{imm: i19}  => $le(0x0B`8 @ rd @ (imm & 0x7FFFF)`19)
 
     ; --- Conditional Relative Word Jumps (5-bit rs, 19-bit word offset) ---
     ; The value tested is named: `jez r3, target` branches on r3, not on a
@@ -544,22 +557,37 @@
     rlr {op: lrop} => $le(0xE2`8 @ op)
     wlr {op: lrop} => $le(0xE3`8 @ op)
 
-    ; --- Single Register (8-bit Opcode, 5-bit rd, 19-bit 0) ---
-    ; Each writes rd and reads nothing -- or, for lpc, reads only PC. These were
-    ; ACC-only in v0 and now name their destination like everything else, which
-    ; is why none of them is in the zero-operand group below.
+    ; --- Single Register (8-bit Opcode, 5-bit rd, imm19 or 0) ---
+    ; zero and not write rd and read nothing. These were ACC-only in v0 and now
+    ; name their destination like everything else, which is why none of them is
+    ; in the zero-operand group below. zero sets rd = 0 without spending an
+    ; immediate or a load from ROM, and not complements all 64 bits.
     ;
-    ; zero sets rd = 0 without spending an immediate or a load from ROM, and not
-    ; complements all 64 bits. lpc copies PC into rd, and PC holds the address of
-    ; the instruction being executed -- not the next one -- so lpc yields its own
-    ; address. It is the only way to learn an address without being handed a
-    ; label, which is what position-independent code needs, and it is the same
-    ; base the relative jumps count from, so `lpc r1; subi r1, #4` is the word
-    ; before the lpc and `lpc r1; addi r1, #8` the word after the addi. Nothing
-    ; else exposes PC.
+    ; lpc is the one that spends the field, which turns it from padding into a
+    ; displacement: rd = PC + imm19, the same shape and the same signed window as
+    ; ldi (-262,144 .. 262,143), and the same `i19` looseness -- a literal above
+    ; 0x7FFFF assembles to a negative one without a diagnostic. PC holds the
+    ; address of the instruction being executed, not the next one, so the offset
+    ; counts from the lpc itself, which is the base the relative jumps use too.
+    ;
+    ; Nothing is checked and nothing is dereferenced: the result is a number, so
+    ; an unaligned or unmapped address is caught by whatever fetch or access uses
+    ; it later, and `lpc rd, #-8` at an address below 8 wraps to the top of the
+    ; space. The add is wrapping, like every other immediate ALU op.
+    ;
+    ; It is the only way to learn an address without being handed a label, which
+    ; is what position-independent code needs. The immediate usually saves the
+    ; instruction the old spelling needed: `lpc r1, #-4` is the word before the
+    ; lpc where `lpc r1; subi r1, #4` was, and `lpc r1, #8` the word after the
+    ; next one. Sources written either way still assemble.
+    ;
+    ; Two rules for one opcode, which customasm resolves by operand shape: the
+    ; one-argument form is an alias for an immediate of 0, so a source that says
+    ; `lpc r1` emits the same word it always did and no image changes meaning.
     zero {rd: reg} => $le(0xF0`8 @ rd @ 0`19)
     not {rd: reg}  => $le(0xF1`8 @ rd @ 0`19)
-    lpc {rd: reg}  => $le(0xF2`8 @ rd @ 0`19)
+    lpc {rd: reg}, #{imm: i19} => $le(0xF2`8 @ rd @ (imm & 0x7FFFF)`19)
+    lpc {rd: reg} => $le(0xF2`8 @ rd @ 0`19)
 
     ; --- Zero-Operand ---
     ; No operand fields: the word is the opcode alone, so the 24-bit tail is
@@ -577,7 +605,7 @@
     ; at 0xFE next to hlt, leaving 0x00 unassigned on purpose, so a zero word is
     ; IllegalInstruction rather than a silent no-op -- a whole ROM or RAM page of
     ; zeros is a bug, and this machine says so. Every opcode with no mnemonic here
-    ; is unassigned for that reason (0x00, 0x09..0x1F, 0x26..0x2F, 0x3B..0x3F,
+    ; is unassigned for that reason (0x00, 0x0C..0x1F, 0x26..0x2F, 0x3B..0x3F,
     ; 0x42..0x4F, 0x50, 0x6C..0xDF, 0xF4..0xFD): no rule here and no arm in
     ; Instruction::decode, so a word there is IllegalInstruction rather than
     ; something invented.

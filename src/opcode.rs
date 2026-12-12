@@ -45,6 +45,9 @@ pub(crate) const divi: u8 = 0x05;
 pub(crate) const shli: u8 = 0x06;
 pub(crate) const shri: u8 = 0x07;
 pub(crate) const shrsi: u8 = 0x08;
+pub(crate) const andi: u8 = 0x09;
+pub(crate) const ori: u8 = 0x0A;
+pub(crate) const xori: u8 = 0x0B;
 
 // --- Conditional jumps: op | rs | offset19, signed, in words ---
 pub(crate) const jez: u8 = 0x20;

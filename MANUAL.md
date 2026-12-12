@@ -1011,6 +1011,22 @@ no-op. Unaligned data is not an assembly error; it is a `MisalignedAccess` at ru
 `#{…}` is a substitution, not an expression: `#{v + 4}` does not parse, so compute at the
 call site (`load32 r3, table+2`).
 
+Two macros ship in the ruleset itself, because each is a shift pair whose omission produces
+a plausible wrong number instead of a diagnostic:
+
+| Macro | Expands to | Effect |
+| ----- | ---------- | ------ |
+| `sxtw rd` | `shli rd, #32` / `shrsi rd, #32` | sign-extend the low 32 bits of `rd`, in place |
+| `uxtw rd` | `shli rd, #32` / `shri rd, #32` | zero-extend the low 32 bits of `rd`, in place |
+
+They are the only assembler-only spellings in the table — no opcode, no `Instruction` variant,
+nothing in `src/opcode.rs` — so a program needs this ruleset to use them, and a single-step
+trace shows the two shifts rather than the one line you wrote. Two words and two cycles each.
+That is worth paying where the upper 32 bits are observed (division, a signed 32-bit compare,
+an arithmetic 32-bit shift, a branch on bit 31) and wasted after `add`, `sub`, `and`, `or`,
+`xor` or `mul`, which already leave the low 32 bits correct under mod 2^32 arithmetic.
+Getting the extension into a *different* register costs one `mov` more.
+
 Mnemonics are case-insensitive to `customasm`, but everything in this tree is lowercase so
 that case never has to distinguish an instruction from a macro.
 
@@ -1025,8 +1041,9 @@ that case never has to distinguish an instruction from a macro.
 - **Enforce the memory windows.** The `$assert` was removed during v0 testing, so
   `[r5], #0x800` assembles and means −2,048, and the 17-bit LR forms wrap at ±65,536 with no
   diagnostic at all.
-- **Provide pseudo-instructions, a stack, register allocation, or a 64-bit load.** What you
-  write is what the machine gets.
+- **Provide pseudo-instructions beyond `sxtw`/`uxtw`, a stack, register allocation, or a
+  64-bit load.** What you write is what the machine gets; those two macros are the whole of
+  the exception, and both expand to real words.
 
 ---
 

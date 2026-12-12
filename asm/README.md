@@ -792,8 +792,9 @@ destination register, which is exactly what `decode_r1r2_pre_wb_imm12` splits.
   its window is −2,048 … 2,047, and the ruleset does **not** assert it, so
   `rmd r1, [r5], #2048` assembles as −2,048. The 17-bit LR forms are looser still
   (−65,536 … 65,535) and equally unasserted.
-- **Provide pseudo-instructions, a stack, or register allocation.** What you write is what
-  the machine gets.
+- **Provide pseudo-instructions beyond `sxtw`/`uxtw`, a stack, or register allocation.** What
+  you write is what the machine gets; those two extension macros are the entire exception, and
+  both expand to real instructions.
 
 ### Data
 
@@ -833,6 +834,14 @@ link, no runtime cost:
     basedef r2, 0x201       ; expands to ldi r2, #0x201 / shli r2, #48
                             ; r2 = 0x0201_0000_0000_0000, slot 1's data base
 ```
+
+Two macros ship in `artisa.ruleset.asm` itself: `sxtw rd` and `uxtw rd` sign- and zero-extend
+the low 32 bits of `rd` in place, two words each (`shli` + `shrsi`, `shli` + `shri`). They are
+the only assembler-only spellings in the table — no opcode, nothing in `Instruction::decode`
+— so they cost two words and two cycles against one word for a real instruction, and they are
+worth it only where the upper 32 bits are observed: division, a signed 32-bit compare, an
+arithmetic 32-bit shift, a branch on bit 31. After `add`, `sub`, `and`, `or`, `xor` or `mul`
+the low 32 bits are already correct, so the extension is wasted work.
 
 Two limits, both verified against customasm 0.14: `#{…}` is a *substitution*, not an
 expression — `#{v + 4}` does not parse, and `#{label}` is read as the name of a capture that

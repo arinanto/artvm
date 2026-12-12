@@ -46,15 +46,19 @@
 ; this file follows the code: no destination, 17-bit count.)
 ;
 ; This file is customasm's copy of the opcode table in src/instruction.rs: same
-; mnemonics, same opcodes, same encoding. The numbers themselves are written in
-; src/opcode.rs, one lower-case const per mnemonic, and a test in
-; src/instruction.rs compares the two tables mnemonic by mnemonic -- so a rule
-; whose opcode disagrees with `opcode::<mnemonic>` fails `cargo test` rather
-; than waiting to be noticed. When one side changes, the other changes with it --
-; Instruction::decode() is the referee, and a mismatch turns into a
-; Trap::IllegalInstruction rather than a wrong answer. src/cpu.rs is the
-; authority on what a word *does*; the comments there and here describe it, and
-; the code wins if they ever disagree.
+; mnemonics, same opcodes, same encoding -- every rule in the `#ruledef` blocks
+; below is one word. There is exactly one exception, in its own block at the
+; bottom: `sxtw` and `uxtw` are assembler-only macros over existing words. They
+; spend no opcode, appear in no table and have no arm in Instruction::decode, so
+; a program written against them needs this ruleset, not merely this ISA.
+; The numbers themselves are written in src/opcode.rs, one lower-case const per
+; mnemonic, and a test in src/instruction.rs compares the two tables mnemonic by
+; mnemonic -- so a rule whose opcode disagrees with `opcode::<mnemonic>` fails
+; `cargo test` rather than waiting to be noticed. When one side changes, the
+; other changes with it -- Instruction::decode() is the referee, and a mismatch
+; turns into a Trap::IllegalInstruction rather than a wrong answer. src/cpu.rs
+; is the authority on what a word *does*; the comments there and here describe
+; it, and the code wins if they ever disagree.
 ;
 ; `@` concatenates bit fields left to right, so each rule reads as
 ; opcode-then-operand, the same order as the encoding table in instruction.rs.
@@ -613,4 +617,54 @@
     rtl => $le(0xF3`8 @ 0`24)
     nop => $le(0xFE`8 @ 0`24)
     hlt => $le(0xFF`8 @ 0`24)
+}
+
+; --- Macros (assembler-only, no opcode) ---
+; The exception the header opens with. sxtw and uxtw are *spellings*, expanded
+; inline by customasm into two instructions each -- no call, no link, no runtime
+; dispatch, and nothing for the decoder to know about: a program assembled by
+; anything else does not have these names, and a dump or a single-step trace
+; shows the shifts, not the macro.
+;
+; Each is the shift pair that is the only way to do it with the current ISA:
+; move the wanted half to the top, then bring it back down with the right shift
+; that fills the vacated bits the way the extension does -- shrsi replicates the
+; sign bit, shri fills with zeros. The counts are constants, so neither shift
+; can raise IllegalOperand, and the result is defined for every 64-bit input.
+;
+; The shape is in place, like not and zero: one register, named once.
+;
+;     sxtw r1     ; r1 = (r1 as u32 as i32) as i64 as u64   sign-extend low 32
+;     uxtw r1     ; r1 = (r1 as u32) as u64                zero-extend low 32
+;
+; Deriving into a different register is one word more -- `mov rd, rs` first --
+; and is deliberately not a spelling here: a three-word form would hide the cost
+; of the copy behind a one-line call site.
+;
+; Two words and two cycles apiece, against one word if the ISA had the
+; instruction (it does not: there is no bitfield op, and a 32-bit mask does not
+; fit the 19-bit immediate). That makes these sugar for the sites where the
+; upper 32 bits are actually *observed* -- unsigned division, a signed 32-bit
+; compare, an arithmetic 32-bit shift, a branch on bit 31, the high half of a
+; product -- and not something to put after every 32-bit operation: add, sub,
+; and, or, xor and mul's low half already leave the low 32 bits correct, mod
+; 2^32, with the garbage kept above them.
+;
+; Two things a future macro must respect. Keep the body free of `$le(0x` --
+; ruleset_rules() in src/instruction.rs reads each rule's opcode out of the
+; *text* of this file and would attribute a macro-body word to the macro, failing
+; `ruleset_matches_the_opcode_table`. And keep it scratch-free: a macro cannot
+; invent a register to hold an intermediate, so anything needing one (a masked
+; 32-bit shift count, a 32-bit mul whose discarded high half must not land in a
+; live operand) is not expressible here and is an ISA question, not an
+; assembler one.
+#ruledef {
+    sxtw {rd: reg} => asm {
+        shli {rd}, #32
+        shrsi {rd}, #32
+    }
+    uxtw {rd: reg} => asm {
+        shli {rd}, #32
+        shri {rd}, #32
+    }
 }

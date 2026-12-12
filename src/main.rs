@@ -462,7 +462,16 @@ mod tests {
     #[test]
     fn asm_accepts_the_run_flags() {
         let cli = Cli::try_parse_from([
-            "artvm", "asm", "a.asm", "--run", "-f", "data.txt:rw", "--seed", "7", "-c", "99",
+            "artvm",
+            "asm",
+            "a.asm",
+            "--run",
+            "-f",
+            "data.txt:rw",
+            "--seed",
+            "7",
+            "-c",
+            "99",
         ])
         .unwrap();
         let Command::Asm(args) = cli.command else {

@@ -6,9 +6,109 @@
 //! These live outside `src/` because the crate is binary-only: a unit test in
 //! `main.rs` cannot see `artvm`'s stdout, and `asm --run` is defined by what it
 //! prints. `CARGO_BIN_EXE_artvm` is Cargo's path to the binary it built.
+//!
+//! Two halves, kept apart because they fail for different reasons: the emit path
+//! has to write a container that validates on its own, and the run path is the
+//! one `validation.asm` is written for.
 
 use std::path::Path;
 use std::process::Command;
+
+use sha3::{Digest, Sha3_256};
+
+/// The container, restated rather than imported from `image.rs`.
+///
+/// A test that takes its expectations from the code under test cannot notice a
+/// change in either, and this one runs the CLI, so the format is pinned here the
+/// way a second implementation would have to know it: an 8-byte magic, a 2-byte
+/// version, a 4-byte big-endian length and a 32-byte digest, then the image.
+const MAGIC: &[u8; 8] = b"ARTISAIM";
+const VERSION: u16 = 2;
+const HEADER_LEN: usize = 46;
+
+/// The emit path, before the run one: `asm` writes a `.artim` at the path `-o`
+/// names, and the header it writes describes the bytes that follow.
+///
+/// Nothing here needs the VM, which is the point of covering it separately from
+/// `asm --run`: a broken packer and a broken CPU are different bugs, and the run
+/// test below would report either as "did not reach the pass marker".
+#[test]
+fn validation_example_assembles_through_the_cli() {
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("asm/examples/validation.asm");
+    let image =
+        std::env::temp_dir().join(format!("artvm-cli-assemble-{}.artim", std::process::id()));
+
+    // Cleared first, so a leftover file from an interrupted earlier run cannot
+    // stand in for one this run failed to write.
+    let _ = std::fs::remove_file(&image);
+
+    let output = Command::new(env!("CARGO_BIN_EXE_artvm"))
+        .arg("asm")
+        .arg(&source)
+        .arg("-o")
+        .arg(&image)
+        .output()
+        .expect("failed to spawn artvm");
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    assert!(
+        output.status.success(),
+        "artvm asm failed ({}):\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        output.status
+    );
+
+    // The file is read before the assertion on its size, so a missing image
+    // reports the path rather than a panic from slicing an empty vector.
+    let packed = std::fs::read(&image).unwrap_or_else(|err| {
+        panic!(
+            "asm reported success but wrote no {}: {err}",
+            image.display()
+        )
+    });
+    let _ = std::fs::remove_file(&image);
+
+    assert!(
+        packed.len() > HEADER_LEN,
+        "{} is {} bytes, which is not even a header plus an image",
+        image.display(),
+        packed.len()
+    );
+
+    assert_eq!(&packed[0..8], MAGIC, "wrong magic");
+    assert_eq!(
+        u16::from_be_bytes(packed[8..10].try_into().unwrap()),
+        VERSION,
+        "the container version changed; every .artim on disk is now suspect"
+    );
+
+    let declared = u32::from_be_bytes(packed[10..14].try_into().unwrap()) as usize;
+    let body = &packed[HEADER_LEN..];
+    assert_eq!(
+        declared,
+        body.len(),
+        "the header declares {declared} image bytes and {} follow it",
+        body.len()
+    );
+    assert_eq!(
+        declared % 4,
+        0,
+        "an assembled image is whole 4-byte instructions, so {declared} is wrong"
+    );
+    assert_eq!(
+        &packed[14..HEADER_LEN],
+        &Sha3_256::digest(body)[..],
+        "the header digest does not cover the image that follows it"
+    );
+
+    // And the report has to describe the bytes the file actually holds, or a
+    // user has no way to tell which artifact a log line refers to.
+    assert!(
+        stdout.contains(&format!("{HEADER_LEN} byte header, {declared} byte image")),
+        "the report does not match the file on disk:\n{stdout}"
+    );
+}
 
 /// The `asm --run` path that `validation.asm` is written for: assemble and run
 /// in one process, then read the result out of the state dump.

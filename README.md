@@ -38,7 +38,7 @@ that is not basic ASCII.
   program keeps in a register. Calls are `jlw` (immediate target) and `jlr` (register
   target), both of which write `PC + 4` into `LR`; `rtl` returns through `LR` and clears
   it. Nesting is `wlr`/`rlr`, which move `LR` through memory with a pre/post-index flag.
-- `decode` covers all 61 assigned opcodes and `step` implements all of them; the match has
+- `decode` covers all 67 assigned opcodes and `step` implements all of them; the match has
   no catch-all arm, so an unimplemented variant would not compile. An unassigned opcode is
   a `Trap::IllegalInstruction` with no payload yet — no panic. There is no `encode`:
   going from instructions back to bytes is the assembler's job.
@@ -207,7 +207,7 @@ the random port).
 
 | Block           | Opcodes                 | Format                                                        |
 | --------------- | ----------------------- | ------------------------------------------------------------- |
-| Immediate ALU   | `0x01`–`0x08`           | 8-bit opcode, 5-bit `rd`, 19-bit sign-extended immediate      |
+| Immediate ALU   | `0x01`–`0x0B`           | 8-bit opcode, 5-bit `rd`, 19-bit sign-extended immediate      |
 | Conditional jumps | `0x20`–`0x23`         | 8-bit opcode, 5-bit `rs`, 19-bit signed **word** offset       |
 | Unconditional jumps | `0x24`–`0x25`       | 8-bit opcode, 24-bit signed **word** offset (`jlw` links)     |
 | Memory          | `0x30`–`0x3A`           | 8-bit opcode, `rd`/`src`, `rs`, **1-bit pre, 1-bit writeback**, 12-bit signed byte count |
@@ -215,36 +215,42 @@ the random port).
 | Register ALU    | `0x51`–`0x59`           | 8-bit opcode, 5-bit `rd`, 5-bit `rs` (`mov` took `0x51`)      |
 | Multiply/divide | `0x5A`–`0x5D`           | 8-bit opcode, `rd`, `rs1`, `rs2` — two results                |
 | Floating point  | `0x5E`–`0x68`           | one source register, or two for `feq`/`flt`/`fle`             |
+| Compare         | `0x69`–`0x6B`           | 8-bit opcode, `rd`, `rs1`, `rs2` — result is −1, 0 or +1        |
 | Link register   | `0xE0`–`0xE3`           | `llr`/`slr` take a register; `rlr`/`wlr` take the memory operand at 17-bit reach |
-| Single register | `0xF0`–`0xF2`           | 8-bit opcode, 5-bit `rd`                                      |
+| Single register | `0xF0`–`0xF2`           | 8-bit opcode, 5-bit `rd`; `lpc` also takes an `imm19`          |
 | Zero-operand    | `0xF3`, `0xFE`, `0xFF`  | 8-bit opcode, 24 bits unused                                  |
 
 The ALU is **two-address**: `add rd, rs` is `rd += rs`, so the destination is also the left
-operand and a copy is needed when it is not one of the sources. `mul`/`muls`/`div`/`divs`
-and the three float compares are the only three-register forms, because they are the only
-instructions with two results. `rd` is bits 23..19, `rs` bits 18..14, `rs2` bits 13..9. A
-store's first register field is `src`, not a destination.
+operand and a copy is needed when it is not one of the sources. Three-register forms come in
+two kinds: `mul`/`muls`/`div`/`divs` write two results, and `feq`/`flt`/`fle` together with
+`cmp`/`cmps`/`fcmp` read two sources and write one. `rd` is bits 23..19, `rs` bits 18..14,
+`rs2` bits 13..9. A store's first register field is `src`, not a destination.
 
-61 assigned, 195 free. `0x00` is deliberately unassigned and traps — a zero word is a bug,
+67 assigned, 189 free. `0x00` is deliberately unassigned and traps — a zero word is a bug,
 not a no-op, which is why `nop` sits at `0xFE` next to `hlt` rather than at 0. `0x50` is
-free (it was `lda`; `mov` took `0x51`) and `0xF4`–`0xFD` are unassigned because they
-belonged to the retired control-flow layout — a stale image that reaches one traps instead
-of executing as something else, and a stale source fails to assemble.
+free (it was `lda`; `mov` took `0x51`), `0x6C`–`0xDF` is the gap between the arithmetic and
+the LR ops, and `0xF4`–`0xFD` are unassigned because they belonged to the retired
+control-flow layout — a stale image that reaches one traps instead of executing as something
+else, and a stale source fails to assemble.
 
 Semantics that are decided now, and easy to get wrong:
 
 - **Signedness is per instruction, not per register.** The registers hold bits;
-  `jgz`/`jlz`/`shrs`/`shrsi`/`muls`/`divs`/`divi` reinterpret them as `i64`, everything
-  else is unsigned or wrapping. This is why `zero r1; subi r1, #1` leaves all ones, which
-  `jgz` reads as negative.
+  `jgz`/`jlz`/`shrs`/`shrsi`/`muls`/`divs`/`divi`/`cmps` reinterpret them as `i64`,
+  everything else is unsigned or wrapping. This is why `zero r1; subi r1, #1` leaves all
+  ones, which `jgz` reads as negative. It is also why ordering has three mnemonics rather
+  than one: `cmp`, `cmps` and `fcmp` differ only in how they read the same bits.
 - **Immediates are sign-extended, at three widths.** The ALU forms carry 19 bits (−262,144 …
   262,143), the memory operand 12 (−2,048 … 2,047), and `rlr`/`wlr` 17 (−65,536 … 65,535).
-  Anything wider must be built from shifts and ORs — there is no `ori` yet.
-- **There is no compare instruction.** Equality is a subtraction and a zero test, which is
-  exact under wrapping. Ordering is *not*: `sub` can cross the sign boundary, so
-  `mov t, a; sub t, b; jlz t` answers wrongly for unsigned near-half-range values and for
-  signed values at the extremes. This is the largest gap between what the ports need and
-  what a compiler will need; `FUTURE.md` A2 is the fix.
+  Sign extension decides what a mask in `andi`/`ori`/`xori` means: `#0xFF` is +255, while a
+  literal in `0x40000`–`0x7FFFF` has bit 18 set and arrives negative, so `#0x7FFFF` is AND
+  with all ones rather than a 524,287 mask. Anything wider has to be built from shifts and
+  the register forms.
+- **Ordering has its own instruction; equality does not need one.** `cmp`/`cmps`/`fcmp`
+  write −1/0/+1 into a third register, so `jlz`/`jez`/`jgz` each test one outcome, and −1 is
+  a mask for a branchless select. `sub` plus `jez` is still exact for equality under
+  wrapping — which is why the four ported examples never missed a compare, while `sub` plus
+  `jlz` answered wrongly at the sign boundary.
 - **Relative jumps count words, relative to the jump itself** — its own address, not the
   following instruction. `PC` still holds that address while the jump executes, and
   `artisa.ruleset.asm` computes the same base from `$`, so no bias appears on either side.
@@ -297,9 +303,11 @@ Semantics that are decided now, and easy to get wrong:
   byte access has mask 0 and so can never trap. Because fetch is a 4-byte read of `PC`, the
   same rule covers instruction fetch: a jump to a non-multiple of 4 is accepted by the jump
   and then traps on the next `step`, before anything is decoded.
-- **`lpc` reads the PC and nothing else does.** It yields the address of the `lpc`
-  instruction itself — the same base the relative jumps and the assembler use, and the only
-  way to learn an address without being handed a label. `slr` and `llr` are the other two
+- **`lpc` reads the PC and nothing else does.** It adds its own signed `imm19` to the
+  address of the `lpc` instruction itself — the same base the relative jumps and the
+  assembler use — so `lpc rd` (offset 0) is that word and `lpc rd, #(label - $)` is another
+  address, obtained without being handed a label. The result is data: nothing is
+  dereferenced or checked. `slr` and `llr` are the other two
   machine-register accesses: they move `LR` to and from a general register, and `rlr`/`wlr`
   do the same through memory. Nothing else in the ISA can write `LR`.
 - **Only ROM and RAM are executable, and the region tag decides.** The instruction word is
@@ -335,11 +343,12 @@ listed and ranked in [`FUTURE.md`](FUTURE.md) §10. This section is the VM-side 
   or a golden-output diff can read the count, but `run` still returns `()` and `Cpu::cycles`
   is private: a harness cannot assert an instruction count without parsing stdout. Return
   the spent count (or the remaining budget) from `run` for the v0-vs-v2 comparison.
-- [ ] **Tests for decode and step.** `cargo test` runs 20 unit cases plus one CLI
-  integration case (`tests/cli.rs`, `validation.asm` through `asm --run`); almost all of the
-  unit cases are image-container, CLI-parsing or example-assembly checks. Two cover `run`'s
-  cycle count; nothing asserts that a word decodes to the instruction it should across all
-  61 opcodes, and nothing pins `step`'s behaviour directly:
+- [ ] **Tests for step.** `cargo test` runs 22 unit cases plus one CLI integration case
+  (`tests/cli.rs`, `validation.asm` through `asm --run`); most of the unit cases are
+  image-container, CLI-parsing or example-assembly checks, and two cover `run`'s cycle
+  count. Decoding is now pinned: one test walks all 256 opcodes and checks each decodable one
+  encodes under the number it decoded from, and another compares the opcode table with the
+  ruleset mnemonic by mnemonic. What still has no direct test is `step`:
   a taken jump landing on its label, a not-taken one on `PC + 4`, `hlt` leaving `PC` one word
   past itself, `jlw`/`jlr` leaving `LR = PC + 4`, `rtl` clearing it and trapping
   `JumpLinkEmpty` on a second return, and `indexed_addr` in all three modes including the

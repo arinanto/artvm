@@ -8,16 +8,20 @@ should arrive in, see [FUTURE.md](../FUTURE.md).
 This documents ArtISA **v2**, which is what `main` runs. v0, the accumulator machine, is
 tagged `v0-frozen`, and its developer documentation lives at that tag.
 
-Three files are normative, in this order:
+Four files are normative, in this order:
 
 | File                     | What it settles                                                    |
 | ------------------------ | ------------------------------------------------------------------ |
+| `src/opcode.rs`          | the opcode numbers, one const per mnemonic — the only copy in Rust |
 | `src/instruction.rs`     | the ISA (module docs), the `Instruction` enum, `decode`            |
 | `src/cpu.rs`             | what each instruction *does* — `step` is the referee for semantics |
 | `asm/artisa.ruleset.asm` | the assembler's copy of the opcode table: mnemonics and encodings   |
 
-`artisa.ruleset.asm` and `instruction.rs` must agree bit for bit. When one changes, the
-other changes with it, and a stale image does not produce a wrong answer by accident — it
+`artisa.ruleset.asm` and `opcode.rs` must agree mnemonic by mnemonic and number by number;
+a test in `src/instruction.rs` compares them, so a rule that drifts fails `cargo test`
+instead of waiting to be noticed. The constants are lower case on purpose — the name *is*
+the mnemonic, so the two tables can be read against each other without translating
+`SCREAMING_CASE`. A stale image still does not produce a wrong answer by accident: it
 decodes to a different instruction, because `decode` is what the VM actually consults.
 
 ---
@@ -119,6 +123,10 @@ single register  31      24 23   19 18                             0
                  +---------+-------+--------------------------------+
                  | opcode  |  rd   |  0 ... 0  (19 bits, unused)    |
                  +---------+-------+--------------------------------+
+                      ...except `lpc`, which fills those 19 bits:
+                 +---------+-------+--------------------------------+
+                 | opcode  |  rd   |  imm19: signed byte offset     |
+                 +---------+-------+--------------------------------+
 
 zero-operand     31      24 23                                   0
                  +---------+--------------------------------------+
@@ -132,11 +140,11 @@ with one exception: a store does not write its first field, so the spelling ther
 The opcode decides which shape a word is; the shapes are not interchangeable even though
 they share the 24-bit field.
 
-61 opcodes are assigned. The rest are unassigned and decode to `IllegalInstruction`, and
+67 opcodes are assigned. The rest are unassigned and decode to `IllegalInstruction`, and
 `0x00` is deliberately among them — a zero word is a bug (an unwritten table entry, a jump
 into cleared memory), and this machine reports it rather than stepping over it. `nop` is at
-`0xFE`, next to `hlt`. `0x50` is free (it was `lda`; `mov` took `0x51`), and the whole
-`0x69`–`0xDF` block is empty.
+`0xFE`, next to `hlt`. `0x50` is free (it was `lda`; `mov` took `0x51`), and `0x0C`–`0x1F`,
+`0x26`–`0x2F`, `0x3B`–`0x3F`, `0x42`–`0x4F` and `0x6C`–`0xDF` are empty.
 
 ---
 
@@ -154,14 +162,24 @@ into cleared memory), and this machine reports it rather than stepping over it. 
 | 06  | `shli`   | `rd <<= imm` (count must be 0..=63) |
 | 07  | `shri`   | `rd >>= imm`, logical |
 | 08  | `shrsi`  | `rd = (i64)rd >> imm`, arithmetic |
+| 09  | `andi`   | `rd &= sext(imm)` |
+| 0A  | `ori`    | `rd \|= sext(imm)` |
+| 0B  | `xori`   | `rd ^= sext(imm)` |
 
 `rd` is both source and destination, so none of these needs a second register. The
 instruction can express −262,144 … 262,143, sign-extended, so `ldi rd, #-1` really is all
 ones and `addi rd, #-7` subtracts.
 
-`shli`/`shri`/`shrsi` are the only v2 additions in the encoding — A4 from FUTURE.md landed
-early. They use the whole 19-bit immediate, so the assembler will encode a count that
-cannot run: 64 or more, or a negative, traps `IllegalOperand` at run time.
+`shli`/`shri`/`shrsi` use the whole 19-bit immediate, so the assembler will encode a count
+that cannot run: 64 or more, or a negative, traps `IllegalOperand` at run time.
+
+`andi`/`ori`/`xori` take the same sign-extended immediate, and none of them can trap. Sign
+extension is what decides how wide a mask is, and it is where this group surprises: `andi rd,
+#0xFF` ANDs with **+255** and clears everything above bit 7, while `andi rd, #-8` is
+`0xFFFF_FFFF_FFFF_FFF8` and clears only the low three bits. A literal in `0x40000`–`0x7FFFF`
+has bit 18 set, so `#0x7FFFF` arrives as −1 — `andi rd, #0x7FFFF` is AND with all ones, not
+a 524,287 mask. Masks with bits above `0x3FFFF` must be built in a register and used with
+`and`/`or`/`xor`.
 
 **The assembler's window is wider than the instruction's, and that aliases.** customasm's
 `{imm: i19}` accepts any literal whose bit pattern fits in 19 bits — −262,144 … 524,287 —
@@ -322,7 +340,8 @@ friends exist.
 | 5C  | `div`    | `rd = rd ÷ rs1`, **`rs2 = rd mod rs1`**; `rs1 == 0` → both 0 |
 | 5D  | `divs`   | signed: `rd = quotient`, **`rs2 = remainder`**; `rs1 == 0` → both 0 |
 
-The only three-register shape, because these are the only instructions with two results.
+The only three-register shape that produces two results (`feq`/`flt`/`fle` and
+`cmp`/`cmps`/`fcmp` also take three registers, but read two sources and write one).
 `rd` is also the multiplicand or dividend, so they stay two-address in their first operand;
 `rs1` is the second factor or the divisor and is **read and left alone**, which means a loop
 that divides by a fixed register can keep that register across iterations. `rs2` receives
@@ -386,6 +405,30 @@ true for a NaN and indistinguishable there from a genuine difference. `fdiv` by 
 There is no float immediate: a literal is a `#d64` in ROM read with `rmd` (§7), or bits
 built in a register.
 
+### Compare — `op | rd | rs1 | rs2 | 0:9`
+
+| Op  | Mnemonic | Semantics |
+| --- | -------- | --------- |
+| 69  | `cmp`    | `rd = −1/0/+1` for `u64(rs1) <=> u64(rs2)` |
+| 6A  | `cmps`   | same, over `i64` |
+| 6B  | `fcmp`   | same, over `f64` |
+
+Both sources are read and left alone; only `rd` is written, and it may alias either source.
+The value is a full-width `−1`, `0` or `+1`, which makes `−1` a mask (`cmp` then `shrsi #63`
+is the branchless condition with no `cmov`) and gives each outcome a one-instruction test:
+`jlz` for less, `jez` for equal, `jgz` for greater.
+
+Three mnemonics because signedness is per instruction and there is no flags word. This is
+the case a wrapping `sub` plus `jlz` gets *wrong* rather than merely long — unsigned `0 <
+0x8000_0000_0000_0001` and `i64::MIN < 1` both compute a positive difference. Equality was
+always exact under wrapping, so `sub` plus `jez` is still fine and needs no compare.
+
+`fcmp` is the exception to the IEEE rules above. It tests float equality first, so `+0.0`
+and `−0.0` compare equal, and otherwise orders by the host's `total_cmp`: a positive NaN is
+greater than `+inf`, and one whose sign bit is set is less than `−inf`. So `fcmp; jgz` is
+true for a NaN where `flt`/`fle`/`feq` answer 0, and it is the only float instruction whose
+answer depends on a NaN payload.
+
 ### Link register ops — `op | rs/rd | 0:19` and the wider memory operand
 
 | Op  | Mnemonic | Semantics |
@@ -412,16 +455,21 @@ what makes a real stack (§6).
         rtl
 ```
 
-### Single register — `op | rd | 0:19`
+### Single register — `op | rd | 0:19`, or `op | rd | imm19` for `lpc`
 
 | Op  | Mnemonic | Semantics |
 | --- | -------- | --------- |
 | F0  | `zero`   | `rd = 0` |
 | F1  | `not`    | `rd = !rd` |
-| F2  | `lpc`    | `rd = address of this lpc instruction` |
+| F2  | `lpc`    | `rd = PC + sext(imm)`, wrapping — the address of this word plus an offset |
 
-`lpc` is the only instruction that reads `PC`, and it yields its own address — the same base
-the relative jumps count from, which is what makes position-independent code possible (§6).
+`lpc` is the only instruction that reads `PC`, and it adds its own signed immediate to it,
+so `lpc rd` (offset 0) is the address of that word — the same base the relative jumps count
+from, which is what makes position-independent code possible (§6). Nothing is dereferenced
+or checked: an unaligned or unmapped result is a number until something uses it.
+
+`lpc rd` is an alias rule for `lpc rd, #0` and emits the same word, so sources written
+before the immediate existed assemble unchanged.
 `zero rd` is the cheapest way to clear a register without spending an immediate, and `not`
 complements all 64 bits.
 
@@ -612,18 +660,18 @@ machine's.
 
 ### Position independence
 
-`lpc` is the only way to read `PC`, and its value is the address of the `lpc` itself — the
-same base the relative jumps use. `lpc r1; subi r1, #4` gives the word before the `lpc`, and
-`lpc r1; addi r1, #8` the word after the `addi`. There is no other way to learn an address
-without being handed a label, and reaching a *label* still costs the pair plus a
-hand-computed bias:
+`lpc` is the only way to read `PC`, and it is relative to the `lpc`'s own address — the
+same base the relative jumps use. The immediate does the arithmetic, so a label is one
+instruction and no bias:
 
 ```
-        lpc r10
-        addi r10, #(target - $ + 4)     ; the lpc is one word before the addi
+        lpc r10, #(target - $)          ; r10 = address of target
 ```
 
-FUTURE.md A1 would make that one instruction with no bias to remember.
+`$` is the address of the `lpc` itself, so the difference needs no correction for the word
+the instruction occupies. `lpc r1, #-4` is the word before the `lpc`, and `lpc r1, #8` the
+word after the next one; the two-instruction `lpc r1; subi r1, #4` spelling still works and
+is the same result.
 
 ---
 
@@ -657,7 +705,7 @@ Cheap idioms worth remembering:
 | a 64-bit address | shift into place, or `rmd` a `#d64` from ROM |
 | a float literal | `#d64` its bit pattern (`1.0` = `0x3FF0_0000_0000_0000`) and `rmd` it |
 | `RAM base + off` | build the base once, then `addi rN, #off` or `[rN, #off]` |
-| a code address | `lpc rN; addi rN, #(label - $ + 4)` until A1 lands |
+| a code address | `lpc rN, #(label - $)` — one instruction, no bias |
 
 ---
 

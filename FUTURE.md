@@ -15,7 +15,7 @@ because 1 is spoken for by the `.artim` container version, and one number doing 
 is how a reader ends up debugging the wrong layer. The
 prototype answered the "where does the ISA number live" question by bumping the
 container `VERSION` to 2 rather than adding an `isa_version` field; §11 records
-that this is now code, not a proposal. The crate is 2.0.0.
+that this is now code, not a proposal. The crate is 2.1.0.
 
 ---
 
@@ -47,7 +47,7 @@ the next reader needs so the difference is not mistaken for a bug.
    the register and immediate forms on the same inputs, so a divergence between the
    two spellings fails loudly.
 2. **`mov` is `0x51`, not `0x50`.** The prototype reused the retired `sta` slot and
-   left `0x50` free, so 61 mnemonics are assigned rather than the projected 58.
+   left `0x50` free, so the port assigned 61 mnemonics rather than the projected 58.
 3. **`rlr` has no destination register and keeps its 17-bit byte count.** §3's
    "one deliberate wart" assumed `rlr rd, [rs, #imm12]` next to a wide `wlr`. The
    prototype made both memory forms identical instead: LR is the destination, so
@@ -89,15 +89,15 @@ the SP. Stage 4 is where that stops being folklore.
 
 ## 4. The additive backlog, updated
 
-A4 has landed; A1, A2, A3 and A5 have not. Ordering is by payoff per bit of
-encoding, and the first two are what a compiler needs on its first few emitted
-instructions.
+A1, A2, A3 and A4 have landed; A5 has not. The order below is the one they landed
+in, which is also the order a compiler needed them: the address first, then the
+condition, then the bitwise conveniences.
 
 | # | Addition | State | Why it is still worth it |
 | - | -------- | ----- | ------------------------ |
-| A1 | `lpc rd, #imm19` — PC-relative address load | **open** | Every address the compiler emits today is either an absolute literal (bounded by where the image sits, and unusable above 256 KiB) or `lpc rd; addi rd, #(label - $ + 4)` with a hand-computed bias. PC-relative makes the reference point the code, so text and data can be placed together and the "linker" (§8) needs no relocations. Encoding `8+5+19`, one free opcode (`0x50` is sitting empty). |
-| A2 | `cmpu` / `cmps rd, rs1, rs2` | **open** | There is no compare, so every `<` is a wrapping `sub` plus a branch, and that is *wrong* at the sign boundary: unsigned `0 < 0x8000_0000_0000_0001` and signed `i64::MIN < 1` both compute a positive difference and branch the wrong way. Equality is safe, which is why the four ported examples never noticed. Every `*_with_overflow`, `min`/`max`, bounds check and sort wants it. Encoding `8+5+5+5`, the `mul` shape. Decide 0/1 versus 0/−1 first — with no `cmov`, the mask form is what makes branchless select affordable. |
-| A3 | `andi` / `ori` / `xori rd, #imm19` | **open** | Constant construction and mask tests without a register round trip. `0x06` was reserved for this in the old README; the shift immediates took `0x06`–`0x08`, so pick elsewhere (the `0x09..0x1F` block is empty). |
+| A1 | `lpc rd, #imm19` — PC-relative address load | **done**, by spending `lpc`'s unused 19 bits instead of a new opcode | Landed as `rd = PC + imm19` on `0xF2`, with `lpc rd` kept as a ruleset alias for an immediate of 0, so no existing image changed. That is the `8+5+19` encoding this row asked for, paid for out of a field `lpc` was not using, which leaves `0x50` free. `lpc rd, #(label - $)` is the position-independent address, and the `lpc rd; addi rd, #(label - $ + 4)` workaround is now one instruction with no hand-computed bias. |
+| A2 | `cmp` / `cmps` / `fcmp rd, rs1, rs2` | **done**, as −1/0/+1 at `0x69`–`0x6B` | The mask form won the 0/1-versus-0/−1 question: `−1` is all ones, so `cmp; shrsi #63` is the branchless condition, and `jez`/`jgz`/`jlz` each test one outcome of the value the compare already produced. Signedness is per instruction and there are no flags, so it took three mnemonics rather than the planned two: `cmp` reads u64, `cmps` i64 and `fcmp` f64. `fcmp` is not IEEE — it orders by `total_cmp`, so a positive NaN is greater than `+inf` instead of unordered, which makes `fcmp; jgz` true for NaN where `flt`/`fle`/`feq` answer 0. |
+| A3 | `andi` / `ori` / `xori rd, #imm19` | **done**, at `0x09`–`0x0B` | The old README reserved `0x06` for this and the shift immediates took it, so these took the first free opcodes above them. Constant construction and mask tests now cost one instruction each. Sign extension is the trap the row did not anticipate: `#0xFF` is +255, but `0x40000`–`0x7FFFF` has bit 18 set and arrives negative, so `#0x7FFFF` is AND with all ones rather than a 524,287 mask. |
 | A4 | `shli` / `shri` / `shrai rd, #imm` | **done**, at `imm19` rather than the planned `imm6` | — |
 | A5 | Seeded RNG | **open** | Test 12 of `validation.asm` treats a repeat as failure because there is no seed to make the stream reproducible. `memory.rs` draws from the OS and leaves a comment where the seeded stream goes. |
 
@@ -177,17 +177,18 @@ asks for; the write-up is what is missing.
 | 0 | §5 prerequisites: cycle reporting, seeded RNG, `isa_version` + dual decoder | **open** |
 | 1 | v2 encoding: ruleset, decoder, `step`, examples | **done** |
 | 2 | Port the three crypto harnesses | **blocked** — files are not in this repo |
-| 3 | A1–A5 | **partial** — A4 done |
+| 3 | A1–A5 | **partial** — A1–A4 done, A5 open |
 | 4 | ABI written down; a hand-written 3-function call chain as its test | **open** — the chain exists (`call.asm`), the write-up does not |
 | 5 | Scalars-only backend: `fn(u64,u64)->u64`, `if`, `loop`, calls | untouched |
 | 6 | `core` builds | untouched |
 | 7 | `f64` | untouched |
 | 8 | `alloc`, `Vec`, `String` | untouched |
 
-Order for what is left: **cycle reporting → ABI → A1 → A2 → A3 → A5 → dual decoder
-and seeded RNG when the harnesses return → stage 5.** A1 and A2 first among the
-additions because a scalar backend needs one of each on its first instruction; A3
-is a convenience that shows up next.
+Order for what is left: **cycle reporting → ABI → A5 → dual decoder and seeded RNG
+when the harnesses return → stage 5.** A1–A3 have landed, which retires the three
+items a scalar backend needed on its first instruction: an address, a condition and
+a mask are one instruction each now, so the backend work is no longer blocked on the
+encoding.
 
 ---
 
@@ -230,7 +231,7 @@ legitimate because Rust mangling makes symbols globally unique and
 | --- | ----------- |
 | No object format, no relocations, no symbol table | whole-program, text-asm model |
 | No linker | concatenation + duplicate check; the image ceiling becomes explicit |
-| Label reach is 256 KiB (`ldi rd, #label`, 19 bits) | A1 stops being optional for any image that grows |
+| Absolute label reach is 256 KiB (`ldi rd, #label`, 19 bits) | A1 has landed: `lpc rd, #(label - $)` reaches any label relatively, so an image past 256 KiB needs a different spelling, not a wider field |
 | No debug info | the state dump is the debugging surface |
 | Unaligned access traps | `#[repr(packed)]` and `read_unaligned` must lower to byte loops; never fold 4×`u8` into a `wmw` |
 | Tagged pointers | only bits 55..0 are offset; arithmetic that reaches bit 56 changes region instead of trapping |
@@ -240,10 +241,10 @@ legitimate because Rust mangling makes symbols globally unique and
 - **Integer division by zero.** Rust panics; the ISA yields 0 silently. Decide and
   document before a backend exists (§11).
 - **Overflow checks.** With `-Coverflow-checks=on` every `+`/`-`/`*` needs
-  `*_with_overflow`, which without A2 is a 6–8 instruction sequence.
-- **Ordering comparisons.** Same: without A2 every `<` is a wrapping subtraction,
-  which is wrong at the sign boundary. A backend either pays for a correct
-  sequence or ships a miscompile.
+  `*_with_overflow`, which is still a sequence of several instructions — A2 landed the
+  compare, not a flags register, so the overflow test remains a sign analysis.
+- **Ordering comparisons.** A2 landed: `cmp`/`cmps`/`fcmp` write −1/0/+1, so `<` is one
+  instruction plus a branch on the sign. The wrapping-subtraction workaround died with it.
 - **`f64 as i64`** — `fcdl`/`fcdls` truncate toward zero and saturate with NaN → 0,
   matching Rust's `as` exactly.
 - **NaN canonicalisation** to `0x7FF8_0000_0000_0000` makes bitwise float results
@@ -295,7 +296,8 @@ The five techniques every ISA uses to live with narrow fields, and what v2 does:
    walking overlapping doubles and trapping on the second is a lesson worth
    keeping, and scaling would make the misalignment trap unreachable.
 3. **Build constants, don't encode them.** v2's idiom is `ldi rd, #imm19` +
-   `shli rd, #k` + `ori rd, #imm19` (the last one needs A3).
+   `shli rd, #k` + `ori rd, #imm19` (all three landed: `andi`/`ori`/`xori` sit at
+   `0x09`–`0x0B`).
 4. **Steal bits where the family needs no registers.** v2's `jmp` already keeps 24
    bits, and 8-bit opcodes leave 190-odd slots free.
 5. **Put constants in memory, or address relative to PC.** ARM's literal pool,
@@ -313,16 +315,16 @@ PC-relative problem, not an immediate-width problem.
 1. **Cycle reporting** (§5.1). Smallest change with the widest effect: it is what
    D6 measures, and without it no port can be compared, only admired.
 2. **The ABI** (§6). Cheap, reviewable without a compiler, and stage 5 inherits it.
-3. **A1 `lpc rd, #imm19`.** Addresses are the compiler's first problem.
-4. **A2 `cmpu`/`cmps`.** Conditions are its second, and the current workaround is
-   wrong at the sign boundary.
-5. **A3 `andi`/`ori`/`xori`.** Convenience after the first two.
-6. **A5 seeded RNG**, then the **v0 decoder** and the harnesses, which unblock stage 2
+3. **A5 seeded RNG**, then the **v0 decoder** and the harnesses, which unblock stage 2
    and the side-by-side comparison together.
-7. **Docs**: done. `README.md`, `MANUAL.md`, `asm/README.md` and the module docs in
-   `src/` describe v2, and all three prose files state that v0 is at `v0-frozen`
-   rather than that v2 is a branch. What they still say is "no A1/A2/A3", which is
-   what keeps §10 honest.
+4. **Docs**: done, and kept done. `README.md`, `MANUAL.md`, `asm/README.md` and the
+   module docs in `src/` describe v2, all three prose files state that v0 is at
+   `v0-frozen` rather than that v2 is a branch, and A1/A2/A3 now appear in the
+   instruction tables and the opcode maps rather than in the "still missing" list.
+
+A1, A2 and A3 landed together, which retires the compiler blockers that filled the
+top of this list: an address, a condition and a mask are now one instruction each.
+What is left is A5 and the tooling around it.
 
 ---
 
@@ -337,8 +339,9 @@ PC-relative problem, not an immediate-width problem.
   produces faults nobody wrote by hand.
 - **Cycle counting is per-`run` and reset**, so two calls get two full budgets.
   Whatever reporting D6 needs must survive that.
-- **`0x50` is free.** Either `mov` moves there to match the old plan, or the slot is
-  spent on A1. Nothing else depends on it.
+- **`0x50` is free.** A1 landed inside `lpc` instead of taking this slot, so it is
+  still open: `mov` could move there to match the old plan, or it could hold something
+  new. Nothing depends on it.
 - **The v0 decoder's home** (D7). A second `decode` in the same enum, or a separate
   decoder behind the container version? The second is cleaner and is what keeps
   "one hypothesis" during the remaining stages.
@@ -353,7 +356,7 @@ PC-relative problem, not an immediate-width problem.
   is. Note that `mul`/`div`/`feq`/`flt`/`fle` *do* spend three register fields —
   they can, because they carry no immediate. A three-address `add rd, ra, rb` would
   fit at a free opcode if the copy it saves ever matters; it is a shape change, not
-  a new capability, so it waits for the same reason A1/A2 wait.
+  a new capability, so it still waits behind A5 and the tooling.
 - **An LLVM target.** §8.
 - **Variable-length instructions or multi-word immediates** (MSP430/x86 style). They
   solve the immediate problem by giving up fixed width, one of v0's genuinely good

@@ -10,7 +10,7 @@ toolchain you drive, the machine you program, the memory map, the two MMIO devic
 assembler's rules, and how to read a failure. It does not explain how the VM is built: that
 is `README.md` (project internals) and `asm/README.md` (instruction encoding).
 
-Verified against `artvm 2.0.0` on 11-12-2026. Where this manual and the sources disagree,
+Verified against `artvm 2.1.0` on 12-12-2026. Where this manual and the sources disagree,
 the sources win:
 
 | File                     | Settles                                                        |
@@ -44,7 +44,7 @@ on. (That filename is therefore reserved — see §9.1.)
 ```sh
 cargo build --release          # target/release/artvm
 ./target/release/artvm --version
-artvm 2.0.0
+artvm 2.1.0
 ```
 
 `.cargo/config.toml` carries static musl linker settings for `x86_64`/`aarch64`, so a
@@ -263,8 +263,9 @@ is 64-bit only and wraps silently.
 - A relative jump adds its word offset to **its own address**, not to the following one.
   `asm/artisa.ruleset.asm` computes `(target - $) / 4` from the same base, so a label needs
   no bias on either side.
-- `lpc rd` loads that same address into a register. It is the only way to learn an address
-  without being handed a label.
+- `lpc rd, #imm` loads that same address plus a signed byte offset into a register, so
+  `lpc rd` (offset 0) is the address of that word. It is the only way to learn an address
+  without being handed a label, and `#(label - $)` produces another one.
 - `jlw`/`jlr` write `PC + 4` — the word after the call — into `LR`.
 - `hlt` is an ordinary instruction, so the dump ends one word past the halt.
 
@@ -290,8 +291,8 @@ add r7, r5          ; r7 = r3 + r5      -- when it is not
 
 `mul`/`muls`/`div`/`divs` take a third register because they produce two results: `rd` gets
 the low half or the quotient, `rs2` the high half or the remainder, and `rs1` — the factor
-or the divisor — is read and left alone. The float compares are the only other
-three-register form. Everything else is `rd, rs`.
+or the divisor — is read and left alone. The three-register forms that read two sources and
+write one are `feq`/`flt`/`fle` and `cmp`/`cmps`/`fcmp`. Everything else is `rd, rs`.
 
 Naming one register in both slots is legal and means what it reads as: `add r5, r5` doubles
 `r5`, `mov r5, r5` does nothing.
@@ -383,10 +384,21 @@ the access is attempted; offset never moves it at all.
 | `0x06` | `shli rd, #imm` | `rd <<= imm`, logical                                     |
 | `0x07` | `shri rd, #imm` | `rd >>= imm`, logical                                     |
 | `0x08` | `shrsi rd, #imm`| `rd = (i64)rd >> imm`, arithmetic                         |
+| `0x09` | `andi rd, #imm` | `rd &= imm` (sign-extended)                               |
+| `0x0A` | `ori rd, #imm`  | `rd |= imm` (sign-extended)                               |
+| `0x0B` | `xori rd, #imm` | `rd ^= imm` (sign-extended)                               |
 
-The shift immediates are the only v2 instructions that are not a re-encoding of v0: they
-take the count from the instruction word instead of a register. A count outside 0..=63 traps
-`IllegalOperand` at run time, so the assembler will happily encode a shift that cannot run.
+The shift immediates take the count from the instruction word instead of a register. A count
+outside 0..=63 traps `IllegalOperand` at run time, so the assembler will happily encode a
+shift that cannot run.
+
+The bitwise three take the same signed immediate as everything else in this group, and sign
+extension is what decides how wide a mask is: `andi rd, #0xFF` ANDs with **+255** and clears
+everything above bit 7, while `andi rd, #-8` is `0xFFFF_FFFF_FFFF_FFF8` and clears only the
+low three bits. The raw-pattern edge is the one to watch — a literal in `0x40000`–`0x7FFFF`
+has bit 18 set, so `#0x7FFFF` arrives as −1, and `andi rd, #0x7FFFF` is AND with all ones
+rather than a 524,287 mask. A mask with bits set above `0x3FFFF` has to be built in a
+register and used with `and`/`or`/`xor`.
 
 ### 6.2 Conditional relative jumps — `rs, target`
 
@@ -525,7 +537,37 @@ Arithmetic rounds to nearest, ties to even, with no way to change it. There is n
 immediate and no pseudo-instruction for one: load a `#d64` constant with `rmd` (§9.3), or
 build the bits in a register.
 
-### 6.7 Link register operations
+### 6.7 Compare — `rd, rs1, rs2`
+
+Three registers: two sources read and left alone, one separate destination written. The
+result is a full-width `−1`, `0` or `+1`.
+
+| Opcode | Mnemonic            | Compares the bits as |
+| ------ | ------------------- | -------------------- |
+| `0x69` | `cmp rd, rs1, rs2`  | `u64`                |
+| `0x6A` | `cmps rd, rs1, rs2` | `i64`                |
+| `0x6B` | `fcmp rd, rs1, rs2` | `f64`                |
+
+`−1` is also a mask: `cmp r1, r2, r3` followed by `shrsi r1, #63` leaves all ones exactly
+when `r2 < r3`, which is how a branchless select is written with no `cmov`. The sign of the
+result is what makes each outcome testable in one instruction — `jlz` for less, `jez` for
+equal, `jgz` for greater — instead of comparing twice.
+
+Signedness is the reason there are three: `<` written as a wrapping `sub` plus a branch is
+*wrong* where the difference crosses the sign bit — unsigned `0 < 0x8000_0000_0000_0001` and
+signed `i64::MIN < 1` both compute a positive difference. Equality was always safe, so `sub`
+plus `jez` is still exact and needs no compare.
+
+There is no compare-with-immediate: a constant costs an `ldi` into a scratch register, or one
+register held for the length of a loop. None of the three can trap.
+
+`fcmp` is the exception to the IEEE rules in §6.6: it tests float equality first, so `+0.0`
+and `−0.0` compare equal, and otherwise orders by the host's total order, which puts a
+positive NaN above `+inf` — and below `−inf` when the NaN's sign bit is set. So `fcmp; jgz`
+is true for a NaN where `flt`, `fle` and `feq` all answer 0, and it is the only float
+instruction whose answer depends on a NaN payload.
+
+### 6.8 Link register operations
 
 | Opcode | Mnemonic      | Effect                                                |
 | ------ | ------------- | ----------------------------------------------------- |
@@ -538,7 +580,7 @@ build the bits in a register.
 byte count, because they have no destination register to spend — `LR` is the destination.
 These four are the only instructions that move `LR` other than the linking jumps and `rtl`.
 
-### 6.8 Register jumps, single-register and zero-operand ops
+### 6.9 Register jumps, single-register and zero-operand ops
 
 | Opcode | Mnemonic   | Effect                                                          |
 | ------ | ---------- | --------------------------------------------------------------- |
@@ -546,18 +588,25 @@ These four are the only instructions that move `LR` other than the linking jumps
 | `0x41` | `jlr rs`   | `LR = PC + 4`, then `PC = rs`                                    |
 | `0xF0` | `zero rd`  | `rd = 0`                                                        |
 | `0xF1` | `not rd`   | `rd = !rd`                                                      |
-| `0xF2` | `lpc rd`   | `rd =` address of this `lpc`                                    |
+| `0xF2` | `lpc rd, #imm` | `rd = PC + imm`, wrapping; `lpc rd` is the alias for `#0`   |
 | `0xF3` | `rtl`      | `PC = LR`, `LR = 0`; traps `JumpLinkEmpty` when `LR == 0`        |
 | `0xFE` | `nop`      | `PC += 4`, nothing else                                         |
 | `0xFF` | `hlt`      | stop the run                                                    |
 
-### 6.9 Opcode map
+`lpc` is the only instruction that reads `PC`, and it adds a signed byte offset to it, so
+`lpc rd` (offset 0) yields the address of that word and `lpc rd, #(somewhere - $)` yields
+another one — this is the position-independent address, obtained without being handed a
+label. Nothing is dereferenced or checked: an unaligned or unmapped result is just a number
+until something fetches or accesses it.
 
-Assigned: 61 of 256.
+### 6.10 Opcode map
+
+Assigned: 67 of 256.
 
 ```
 0x01 ldi   0x02 addi  0x03 subi  0x04 muli  0x05 divi
 0x06 shli  0x07 shri  0x08 shrsi
+0x09 andi  0x0A ori   0x0B xori
 0x20 jez   0x21 jnz   0x22 jgz   0x23 jlz   0x24 jmp   0x25 jlw
 0x30 rmb   0x31 rmbs  0x32 rmh   0x33 rmhs  0x34 rmw   0x35 rmws
 0x36 rmd   0x37 wmb   0x38 wmh   0x39 wmw   0x3A wmd
@@ -567,24 +616,26 @@ Assigned: 61 of 256.
 0x5A mul   0x5B muls  0x5C div   0x5D divs
 0x5E fcld  0x5F fclsd 0x60 fcdl  0x61 fcdls 0x62 feq
 0x63 flt   0x64 fle   0x65 fadd  0x66 fsub  0x67 fmul  0x68 fdiv
+0x69 cmp   0x6A cmps  0x6B fcmp
 0xE0 llr   0xE1 slr   0xE2 rlr   0xE3 wlr
 0xF0 zero  0xF1 not   0xF2 lpc   0xF3 rtl   0xFE nop   0xFF hlt
 ```
 
 Everything else is unassigned and traps `IllegalInstruction`. `0x00` is deliberately
 unassigned — a zero word is a bug, not a no-op, which is why `nop` sits next to `hlt` at
-`0xFE`. `0x50` is free (it was `lda`; `mov` took `0x51`), and `0xF4`–`0xFD` belonged to a
-retired control-flow layout, so a stale image fails instead of executing as something else.
+`0xFE`. `0x50` is free (it was `lda`; `mov` took `0x51`), `0x6C`–`0xDF` is the gap between
+the arithmetic and the LR ops, and `0xF4`–`0xFD` belonged to a retired control-flow layout, so
+a stale image fails instead of executing as something else.
 
-### 6.10 Semantics that bite
+### 6.11 Semantics that bite
 
-- **Signedness is per instruction.** `jgz`, `jlz`, `shrs`, `shrsi`, `muls`, `divs` and
-  `divi` read the same bits as `i64`; everything else is unsigned or wrapping. `ldi r1, #-1`
+- **Signedness is per instruction.** `jgz`, `jlz`, `shrs`, `shrsi`, `muls`, `divs`, `divi`
+  and `cmps` read the same bits as `i64`; everything else is unsigned or wrapping. `ldi r1, #-1`
   then `sub r1, r2` leaves bits that `jgz` calls negative.
-- **There is no compare instruction.** Equality is a subtraction and a zero test, which is
-  exact under wrapping. Ordering is not: `mov t, a; sub t, b; jlz t` answers wrongly when the
-  difference crosses the sign bit — unsigned `0 < 0x8000_0000_0000_0001` and signed
-  `i64::MIN < 1` both compute a positive difference.
+- **Ordering has an instruction; equality does not need one.** `cmp`/`cmps`/`fcmp` write
+  −1/0/+1 (§6.7), and `−1` doubles as a mask. `sub` plus `jez` is still exact for equality
+  under wrapping, which is why the bundled examples never missed a compare. `fcmp` is not
+  IEEE: it orders NaNs instead of answering 0 for them.
 - **Arithmetic wraps, silently.** No flags, no overflow trap. Detect overflow by comparing
   before and after, or widen with `mul` before truncating.
 - **Immediates alias past their signed maximum.** `ldi r1, #0x40000` is −262,144. Only above
@@ -1097,9 +1148,8 @@ Things that are not there, so you do not go looking:
   arithmetic beyond the two-word products of `mul`/`muls`. A float constant is a `#d64`
   in ROM read with `rmd`.
 - **No 64-bit immediate and no pseudo-instructions.** Build wide constants by hand.
-- **No compare instruction.** Equality is a subtraction, which is exact; ordering is not,
-  because a wrapping subtraction can cross the sign bit (§6.10). `<` on unsigned values
-  needs a case analysis until `cmpu`/`cmps` land (`FUTURE.md` A2).
+- **No compare-with-immediate** (`cmpi`/`cmpsi`). The three compares are register-only, so a
+  constant costs an `ldi` into a scratch register first.
 - **No assembly-time alignment or jump-target checks.**
 - **No disassembler, no debugger, no breakpoints.** `-c` and the final dump are the surface.
 - **No programmatic cycle count.** `run` returns `()` and `Cpu::cycles` is private, so a

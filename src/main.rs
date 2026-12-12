@@ -56,6 +56,17 @@ struct RunArgs {
     #[arg(value_name = "IMAGE")]
     image: PathBuf,
 
+    #[command(flatten)]
+    exec: ExecArgs,
+}
+
+/// The options a run needs, shared by `artvm run` and `artvm asm --run`.
+///
+/// Flattened into both, rather than repeated: `--max-cycles` was already
+/// duplicated between the two argument structs, and `--seed` and `-f` would have
+/// made three fields to keep in step by hand.
+#[derive(Debug, Args)]
+struct ExecArgs {
     /// Instruction budget for a single run; the VM faults once it is spent.
     #[arg(
         short = 'c',
@@ -139,14 +150,11 @@ struct AsmArgs {
     #[arg(short = 'o', long, value_name = "PATH")]
     output: Option<PathBuf>,
 
-    /// Instruction budget, used only by `--run`.
-    #[arg(
-        short = 'c',
-        long = "max-cycles",
-        value_name = "N",
-        default_value_t = DEFAULT_MAX_CYCLES
-    )]
-    max_cycles: u64,
+    // The run options are shared with `artvm run` itself, so `--seed` and `-f`
+    // mean the same thing on both paths. They are refused without `--run`,
+    // because an emitted image attaches nothing and seeds nothing.
+    #[command(flatten)]
+    exec: ExecArgs,
 }
 
 fn main() -> ExitCode {
@@ -186,7 +194,7 @@ fn run(args: RunArgs) -> ExitCode {
         rom.len()
     );
 
-    execute(rom, args.max_cycles, &args.files, args.seed)
+    execute(rom, &args.exec)
 }
 
 /// `artvm asm SOURCE [--emit | --run]`: assemble, then either pack to `.artim`
@@ -195,6 +203,16 @@ fn assemble_cmd(args: AsmArgs) -> ExitCode {
     // `--emit` is the default, so its only job is to be rejected next to `--run`;
     // clap enforces that and this records the invariant for the reader.
     debug_assert!(!(args.emit && args.run));
+
+    // clap cannot express this on a flattened field: `requires = "run"` would
+    // have to sit on the shared struct, where it would also constrain plain
+    // `artvm run`, which has no `--run` to require. So it is decided here,
+    // before the source is read rather than after the image is written.
+    if !args.run && (!args.exec.files.is_empty() || args.exec.seed.is_some()) {
+        eprintln!("--seed and -f only apply to --run; nothing is emitted with a seed or a device");
+        eprintln!("drop them, or pass --run to execute the image instead");
+        return ExitCode::FAILURE;
+    }
 
     let rom = match assemble::assemble(&args.source) {
         Ok(rom) => rom,
@@ -210,7 +228,7 @@ fn assemble_cmd(args: AsmArgs) -> ExitCode {
         // `--run` hands the assembler's output over directly: it is already a
         // flat ROM image, so packing and unpacking it first would only prove
         // that the packer works, not that the file on disk does.
-        return execute(&rom, args.max_cycles, &[], None);
+        return execute(&rom, &args.exec);
     }
 
     let packed = match image::pack(&rom) {
@@ -253,16 +271,11 @@ fn assemble_cmd(args: AsmArgs) -> ExitCode {
 /// region `0xFF` offset 8, and `None` draws a fresh one from the host. The
 /// host-entropy port at offset 0 bypasses the seed entirely, so a program that
 /// reads it is unreproducible whatever `--seed` says.
-fn execute(
-    rom: &[u8],
-    max_cycles: u64,
-    files: &[FileArg],
-    seed: Option<u64>,
-) -> ExitCode {
-    let mut devices: Vec<Box<dyn MmioDevice>> = Vec::with_capacity(1 + files.len());
+fn execute(rom: &[u8], exec: &ExecArgs) -> ExitCode {
+    let mut devices: Vec<Box<dyn MmioDevice>> = Vec::with_capacity(1 + exec.files.len());
     devices.push(Box::new(StdoutDevice::new()));
 
-    for spec in files {
+    for spec in &exec.files {
         match open_file(spec) {
             Ok(device) => devices.push(Box::new(device)),
             Err(err) => {
@@ -272,7 +285,7 @@ fn execute(
         }
     }
 
-    let seed = match seed {
+    let seed = match exec.seed {
         Some(seed) => seed,
         None => match host_seed() {
             Ok(seed) => seed,
@@ -294,7 +307,7 @@ fn execute(
     };
     let mut cpu = Cpu::new(&mut memory);
 
-    match cpu.run(max_cycles) {
+    match cpu.run(exec.max_cycles) {
         Ok(()) => {
             println!("{cpu}\n");
             ExitCode::SUCCESS
@@ -444,22 +457,41 @@ mod tests {
         assert!(nested.writable);
     }
 
+    /// `asm` carries the run options too, so a program that reads region `0xFF`
+    /// or needs a device can be executed straight from source.
+    #[test]
+    fn asm_accepts_the_run_flags() {
+        let cli = Cli::try_parse_from([
+            "artvm", "asm", "a.asm", "--run", "-f", "data.txt:rw", "--seed", "7", "-c", "99",
+        ])
+        .unwrap();
+        let Command::Asm(args) = cli.command else {
+            panic!("expected the asm subcommand")
+        };
+
+        assert!(args.run);
+        assert_eq!(args.exec.seed, Some(7));
+        assert_eq!(args.exec.max_cycles, 99);
+        assert_eq!(args.exec.files.len(), 1);
+        assert!(args.exec.files[0].writable);
+    }
+
     /// `--seed` is optional and, when given, is the decimal value `Memory` is
-    /// handed; `--run` on `asm` has no such flag, so it always draws from the
-    /// host.
+    /// handed. Omitting it is what asks for a host seed, so the two cases have
+    /// to stay distinguishable rather than collapsing into a default.
     #[test]
     fn run_seed_is_optional_and_parsed_as_decimal() {
         let cli = Cli::try_parse_from(["artvm", "run", "a.artim"]).unwrap();
         let Command::Run(args) = cli.command else {
             panic!("expected the run subcommand")
         };
-        assert_eq!(args.seed, None);
+        assert_eq!(args.exec.seed, None);
 
         let cli = Cli::try_parse_from(["artvm", "run", "a.artim", "--seed", "4321"]).unwrap();
         let Command::Run(args) = cli.command else {
             panic!("expected the run subcommand")
         };
-        assert_eq!(args.seed, Some(4321));
+        assert_eq!(args.exec.seed, Some(4321));
     }
 
     #[test]

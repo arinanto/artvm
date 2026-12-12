@@ -14,8 +14,9 @@ use std::process::Command;
 /// in one process, then read the result out of the state dump.
 ///
 /// The exit code is not the signal. Both a pass and a failure end in `hlt`, so
+/// Both a pass and a failure end in `hlt`, so
 /// both exit 0 and print nothing of their own; the protocol is `r30` in the
-/// dump, where `0x7FFF` means all twelve tests passed and `1..12` names the one
+/// dump, where `0x7FFF` means all thirteen tests passed and `1..13` names the one
 /// that failed. That is why this asserts the register and not just the status.
 #[test]
 fn validation_example_passes_through_asm_run() {

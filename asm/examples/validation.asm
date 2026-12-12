@@ -9,8 +9,8 @@
 ; number for the rest of it, so a halt that is not the pass marker says exactly
 ; where the run stopped:
 ;
-;     r30 = 1..12   the run reached fail, and test <r30> is the one that failed
-;     r30 = 0x7FFF  all twelve passed
+;     r30 = 1..13   the run reached fail, and test <r30> is the one that failed
+;     r30 = 0x7FFF  all thirteen passed
 ;
 ; Both exits are hlt, so nothing is printed and the exit code is 0 either way:
 ; read the dump. Every check computes actual - expected into r15 and branches on
@@ -82,6 +82,10 @@
 ;      see the new word, not the cached one
 ;  12  the random source at region 0xFF: two 64-bit draws that must differ (a
 ;      repeat is a 2^-64 event and a failure), then the scratch is cleared
+;  13  the seeded random source at offset 8: the same two-draw disagreement for
+;      the machine's own stream, then byte, half and word reads that must each
+;      be a zero-extended prefix of a draw of their own -- seed-agnostic by
+;      construction, since the guest cannot see what `--seed` was
 ;
 ; What a passing run looks like:
 ;
@@ -92,7 +96,7 @@
 ;     r21 = 0x0100000000000000   the same base, kept by test 10's offset check
 ;     r22 = 0x0100000000000100   the RAM code page test 11 used
 ;     r29 = 0x2B     the last expected value loaded (43, from test 11)
-;     r15 = a non-zero random difference   test 12's last comparison
+;     r15 = 0        test 13's last comparison, zeroed on the way out
 ;     r1  = 60       the last shift count the register forms used (test 3)
 ;     r13 = 0x7FF0000000000000   +inf, the last float operand
 ;     r12 = 0        the last fcdl saturated to u64::MAX, and `not` zeroed it
@@ -831,9 +835,10 @@ test_icache:
     ; -------------------------------------------------------------------------
     ; 12. The random source at region 0xFF (Test 12)
     ; -------------------------------------------------------------------------
-    ; Offset 0 is the only address and every read draws fresh bytes, so two
-    ; 64-bit reads must disagree. A repeat is a 2^-64 event, and treating it as
-    ; a failure is what keeps this test deterministic enough to read a dump from.
+    ; Offset 0 draws from the host and every read is fresh, so two 64-bit reads
+    ; must disagree. A repeat is a 2^-64 event, and treating it as a failure is
+    ; what keeps this test deterministic enough to read a dump from. Offset 8 is
+    ; a different source with a test of its own; this one is the host's.
 test_random:
     ldi r30, #12
 
@@ -851,6 +856,65 @@ test_random:
     zero r11
     zero r24
 
+    jmp test_seeded_prng
+
+    ; -------------------------------------------------------------------------
+    ; 13. The seeded random source, region 0xFF offset 8 (Test 13)
+    ; -------------------------------------------------------------------------
+    ; Offset 8 draws from the machine's own SplitMix64 instead of the host, so
+    ; the stream is a function of `--seed N`, or of a host seed when the flag is
+    ; absent. That is what constrains the test: the guest cannot know the seed,
+    ; so nothing here may compare a draw against an expected value -- a
+    ; hardcoded one would pass under one seed, and the default is random. The
+    ; shape of the port is what is checkable, and it is checkable under any
+    ; seed.
+    ;
+    ; First the 64-bit width, the one the flag exists for: the state advances on
+    ; every draw, so two reads at the same address must differ. A repeat is the
+    ; same 2^-64 event test 12 treats as failure, and it is the property that
+    ; makes `--seed` worth having -- pin the seed and this comparison sees the
+    ; same pair on every run.
+    ;
+    ; Then the narrower widths, which are a path of their own in `Memory`: each
+    ; draws a fresh 64-bit value and hands back a prefix of it, so a byte read
+    ; carries nothing above bit 7, a halfword nothing above 15, a word nothing
+    ; above 31. A whole draw leaking through a narrow read, or sign fill on it,
+    ; would show up here. Shifting right by the width is the discriminator, the
+    ; same one test 7 uses on `rmw`; it branches on the shifted value rather
+    ; than through r15 and r29 because the expected value is zero.
+test_seeded_prng:
+    ldi r30, #13
+
+    ldi r24, #-1
+    shli r24, #56       ; r24 = 0xFF00_0000_0000_0000, region 0xFF offset 0
+    addi r24, #8        ; ...and offset 8, the seeded port
+
+    rmd r10, [r24]
+    rmd r11, [r24]
+    mov r15, r10
+    sub r15, r11
+    jez r15, fail
+
+    rmb r10, [r24]
+    shri r10, #8        ; a byte draw carries nothing above bit 7
+    jnz r10, fail
+
+    rmh r10, [r24]
+    shri r10, #16       ; nor a halfword above bit 15
+    jnz r10, fail
+
+    rmw r10, [r24]
+    shri r10, #32       ; nor a word above bit 31
+    jnz r10, fail
+
+    ; Leave no draw in the dump, r15 included: the shift above already reduced
+    ; the last word read to zero, and a zero difference is what a reader of the
+    ; dump should see from a test that compares nothing against an expectation.
+    zero r10
+    zero r11
+    zero r24
+    zero r15
+
     jmp pass
 
     ; -------------------------------------------------------------------------
@@ -861,7 +925,7 @@ pass:
     hlt
 
 fail:
-    ; r30 contains the failing test number (1..12)
+    ; r30 contains the failing test number (1..13)
     hlt
 
 ; ----------------------------------------------------------------------------

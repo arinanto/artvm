@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use crate::error::{Trap, VmError};
+use crate::splitmix::SplitMix64;
 
 const ROM_SIZE: usize = 64 * 1024 * 1024;
 
@@ -61,6 +62,7 @@ pub struct Memory {
     rom: Box<[u8]>, // [0x0000_0000_0000_0000 .. 0x0000_0000_03FF_FFFF] 64 MiB read-only memory where the first program is loaded on VM start
     ram: Box<[u8]>, // [0x0100_0000_0000_0000 .. + ram.len()] Main memory configurable up to 64 PiB address wise (almost impossible on real machine) during startup
     mmio: Box<[Box<dyn MmioDevice>]>, // [0x02nn_0000_0000_0000 .. 0x02nn_FFFF_FFFF_FFFF] Attachable devices where [nn] is the slot index; main attaches StdoutDevice at slot 0
+    prng: SplitMix64,
 }
 
 impl Memory {
@@ -68,6 +70,7 @@ impl Memory {
         rom_image: &[u8],
         ram_size: usize,
         devices: Vec<Box<dyn MmioDevice>>,
+        prng_seed: u64,
     ) -> Result<Self, VmError> {
         if rom_image.len() > ROM_SIZE {
             return Err(VmError::InitializationFailure(format!(
@@ -85,6 +88,7 @@ impl Memory {
             rom: rom_init,
             ram: vec![0; ram_size].into_boxed_slice(),
             mmio: devices.into_boxed_slice(),
+            prng: SplitMix64::new(prng_seed),
         })
     }
 
@@ -195,7 +199,14 @@ impl Memory {
                     getrandom::fill(&mut buf).map_err(|_| Trap::IOFault)?;
                     Ok(buf)
                 }
-                // 8 => // Possible future seeded RNG or other flavors of byte stream generators
+                8 => {
+                    let rand = self.prng.next().to_le_bytes();
+                    let slice = rand
+                        .get(0..)
+                        .and_then(<[u8]>::first_chunk::<LEN_USIZE>)
+                        .ok_or(Trap::OutOfBoundAccess)?;
+                    Ok(*slice)
+                }
                 _ => Err(Trap::OutOfBoundAccess),
             },
             _ => Err(Trap::BusFault),

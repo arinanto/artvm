@@ -10,6 +10,7 @@ mod instruction;
 mod memory;
 mod opcode;
 mod register;
+mod splitmix;
 
 use std::fs::OpenOptions;
 use std::path::PathBuf;
@@ -63,6 +64,14 @@ struct RunArgs {
         default_value_t = DEFAULT_MAX_CYCLES
     )]
     max_cycles: u64,
+
+    /// Seed the PRNG behind region `0xFF` offset 8.
+    ///
+    /// When omitted, a seed is drawn from the host, so a program that reads that
+    /// port is not reproducible across runs. Passing `N` makes every such read
+    /// repeat exactly. The host-entropy port at offset 0 is never seeded.
+    #[arg(long = "seed", value_name = "N")]
+    seed: Option<u64>,
 
     /// Attach a host file as an MMIO slot, in the order given.
     ///
@@ -177,7 +186,7 @@ fn run(args: RunArgs) -> ExitCode {
         rom.len()
     );
 
-    execute(rom, args.max_cycles, &args.files)
+    execute(rom, args.max_cycles, &args.files, args.seed)
 }
 
 /// `artvm asm SOURCE [--emit | --run]`: assemble, then either pack to `.artim`
@@ -201,7 +210,7 @@ fn assemble_cmd(args: AsmArgs) -> ExitCode {
         // `--run` hands the assembler's output over directly: it is already a
         // flat ROM image, so packing and unpacking it first would only prove
         // that the packer works, not that the file on disk does.
-        return execute(&rom, args.max_cycles, &[]);
+        return execute(&rom, args.max_cycles, &[], None);
     }
 
     let packed = match image::pack(&rom) {
@@ -239,7 +248,17 @@ fn assemble_cmd(args: AsmArgs) -> ExitCode {
 /// 0 is the stdout device and the `-f` arguments fill the rest in command-line
 /// order. A program addresses a device by slot number, so reordering `-f`
 /// changes what the program sees; that is a property of the CLI, not of the VM.
-fn execute(rom: &[u8], max_cycles: u64, files: &[FileArg]) -> ExitCode {
+///
+/// `seed` is the one source of run-to-run variation: it seeds the PRNG behind
+/// region `0xFF` offset 8, and `None` draws a fresh one from the host. The
+/// host-entropy port at offset 0 bypasses the seed entirely, so a program that
+/// reads it is unreproducible whatever `--seed` says.
+fn execute(
+    rom: &[u8],
+    max_cycles: u64,
+    files: &[FileArg],
+    seed: Option<u64>,
+) -> ExitCode {
     let mut devices: Vec<Box<dyn MmioDevice>> = Vec::with_capacity(1 + files.len());
     devices.push(Box::new(StdoutDevice::new()));
 
@@ -253,8 +272,20 @@ fn execute(rom: &[u8], max_cycles: u64, files: &[FileArg]) -> ExitCode {
         }
     }
 
+    let seed = match seed {
+        Some(seed) => seed,
+        None => match host_seed() {
+            Ok(seed) => seed,
+            Err(err) => {
+                eprintln!("cannot seed the PRNG from the host: {err}");
+                eprintln!("pass --seed N to run with a fixed seed instead");
+                return ExitCode::FAILURE;
+            }
+        },
+    };
+
     let ram_size = 256 * 1024 * 1024; // 256 MiB
-    let mut memory = match Memory::new(rom, ram_size, devices) {
+    let mut memory = match Memory::new(rom, ram_size, devices, seed) {
         Ok(memory) => memory,
         Err(err) => {
             eprintln!("cannot boot: {err}");
@@ -274,6 +305,17 @@ fn execute(rom: &[u8], max_cycles: u64, files: &[FileArg]) -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// Draws the PRNG seed the host provides when `--seed` is absent.
+///
+/// A failed draw is fatal rather than quietly substituted with a constant: a
+/// fixed fallback would make runs reproducible by accident, which is the one
+/// property `--seed` exists to control on purpose.
+fn host_seed() -> Result<u64, getrandom::Error> {
+    let mut buf = [0u8; 8];
+    getrandom::fill(&mut buf)?;
+    Ok(u64::from_le_bytes(buf))
 }
 
 /// Opens one `-f` attachment with the options its suffix asks for.
@@ -400,6 +442,24 @@ mod tests {
         let nested = FileArg::from_str("a:rw:rw").unwrap();
         assert_eq!(nested.path, PathBuf::from("a:rw"));
         assert!(nested.writable);
+    }
+
+    /// `--seed` is optional and, when given, is the decimal value `Memory` is
+    /// handed; `--run` on `asm` has no such flag, so it always draws from the
+    /// host.
+    #[test]
+    fn run_seed_is_optional_and_parsed_as_decimal() {
+        let cli = Cli::try_parse_from(["artvm", "run", "a.artim"]).unwrap();
+        let Command::Run(args) = cli.command else {
+            panic!("expected the run subcommand")
+        };
+        assert_eq!(args.seed, None);
+
+        let cli = Cli::try_parse_from(["artvm", "run", "a.artim", "--seed", "4321"]).unwrap();
+        let Command::Run(args) = cli.command else {
+            panic!("expected the run subcommand")
+        };
+        assert_eq!(args.seed, Some(4321));
     }
 
     #[test]

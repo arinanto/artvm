@@ -832,7 +832,7 @@ start:
         let rom = crate::assemble::assemble(&path).unwrap();
         std::fs::remove_file(&path).unwrap();
 
-        let mut memory = Memory::new(&rom, 4096, Vec::new()).unwrap();
+        let mut memory = Memory::new(&rom, 4096, Vec::new(), 1234).unwrap();
         let mut cpu = Cpu::new(&mut memory);
         let result = cpu.run(max_cycle);
         (result, cpu.cycles, cpu.to_string())

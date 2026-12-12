@@ -99,7 +99,7 @@ The third image is correctness, not speed:
 
 ```sh
 $ARTVM asm "$ARTVM_REPO/asm/examples/validation.asm" --run | grep R30
-# R30: 0x0000000000007fff  means all twelve instruction-class tests passed
+# R30: 0x0000000000007fff  means all thirteen instruction-class tests passed
 ```
 
 ## 3. The measurement

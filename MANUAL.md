@@ -155,6 +155,7 @@ Arguments:
 
 Options:
   -c, --max-cycles <N>   Instruction budget for this run [default: 1073741824]
+      --seed <N>         Seed the PRNG behind region 0xFF offset 8
   -f, --file <PATH[:rw]> Attach a host file as an MMIO slot (repeatable)
 ```
 
@@ -175,6 +176,10 @@ Options:
   - The suffix is stripped from the right: `a:rw:rw` is the path `a:rw` with write access.
     A path that genuinely ends in `:rw` is therefore not addressable through `-f`, and an
     empty path (`""`, `":rw"`) is refused before anything is opened.
+- `--seed N` seeds the machine's PRNG, which is the source behind region `0xFF` **offset 8**
+  (§7.3). Omitting it draws a seed from the host, so the default is not reproducible: a run
+  that reads that port differs each time until one is passed. Offset 0 of the same region is
+  the OS pool and ignores the flag.
 
 ### 3.2 `artvm asm`
 
@@ -185,12 +190,16 @@ Options:
       --emit             Emit a packed `.artim` image (the default)
       --run              Assemble and run immediately, writing nothing
   -o, --output <PATH>    Where to write the image [default: SOURCE with .artim]
-  -c, --max-cycles <N>   Budget, used only by `--run` [default: 1073741824]
+  -c, --max-cycles <N>   Instruction budget for a run [default: 1073741824]
+      --seed <N>         Seed the PRNG behind region 0xFF offset 8
+  -f, --file <PATH[:rw]> Attach a host file as an MMIO slot (repeatable)
 ```
 
 - `--run` conflicts with `--emit` and `--output`. Nothing is written to disk.
-- `--run` **cannot attach files**: there is no `-f` here. A program that uses slot 1 or
-  above must be assembled first, then run with `artvm run ... -f ...`.
+- `--run` takes the same `-c`, `-f` and `--seed` as `artvm run` (§3.1), so a program that
+  needs a device or a pinned random stream runs straight from source:
+  `artvm asm fileprint.asm --run -f notes.txt`. Without `--run` those three are refused
+  rather than ignored, since an emitted image attaches nothing and seeds nothing.
 - The default output replaces the source's extension: `foo.asm` → `foo.artim`. The source is
   never touched.
 - Diagnostics from the assembler go to **stderr**, with the absolute source path, the
@@ -673,7 +682,7 @@ the offset inside it.
 | 0x00 | ROM    | 64 MiB                     | image at offset 0; **stores trap `BusFault`**           | yes        |
 | 0x01 | RAM    | 256 MiB                    | read/write                                              | yes        |
 | 0x02 | MMIO   | device slots               | slot in bits 55..48, device offset in the low 48 bits   | no         |
-| 0xFF | RNG    | one 64-bit port            | offset 0 only; reads are random; **stores trap**        | no         |
+| 0xFF | RNG    | two 64-bit ports           | offsets 0 (host) and 8 (seeded); **stores trap**        | no         |
 | else | —      | —                          | `BusFault` on any load or store                         | no         |
 
 Handy constants:
@@ -684,7 +693,8 @@ RAM  base   0x0100_0000_0000_0000
 RAM  last   0x0100_0000_0FFF_FFFF     (256 MiB)
 r31 initial 0x0100_0000_1000_0000     one past RAM: the empty-stack mark
 MMIO base   0x0200_0000_0000_0000     slot 0, offset 0 = stdout character register
-RNG  port   0xFF00_0000_0000_0000     offset 0 only: reads are entropy, stores trap
+RNG  host   0xFF00_0000_0000_0000     offset 0: host entropy, no seed
+RNG  prng   0xFF00_0000_0000_0008     offset 8: the machine's PRNG, `--seed N`
 ```
 
 - **Only ROM and RAM execute.** Executability is the region tag, not the contents: `PC` at
@@ -738,38 +748,60 @@ discipline (§9.4).
 
 ### 7.3 The random source
 
-Region `0xFF` is the one region that is not memory. It answers a single address,
-offset 0 — `0xFF00_0000_0000_0000` — and every read there returns fresh bytes from the
-host's OS entropy source (`getrandom`). The ISA's four read widths all work, and the width
-decides how many bytes come back:
+Region `0xFF` is the one region that is not memory. It answers two addresses, both of them
+64-bit ports, and both draw on every read:
 
-| Access at offset 0          | Result                                               |
-| --------------------------- | ---------------------------------------------------- |
-| `rmb rN, [r24]`             | 1 fresh byte, zero-extended into the register         |
-| `rmh`, `rmhs`               | 2 fresh bytes                                        |
-| `rmw`, `rmws`               | 4 fresh bytes                                        |
-| `rmd`                       | 8 fresh bytes                                        |
-| any store, any width        | `BusFault`                                           |
-| any load at offset ≠ 0      | `OutOfBoundAccess` (a misaligned load traps first)   |
-| a fetch (`jtr`/`jlw` there) | `NoExecuteAddress` — decided before anything is read |
+| Port     | Source                        | Seed                 |
+| -------- | ----------------------------- | -------------------- |
+| offset 0 | host OS entropy (`getrandom`) | none                 |
+| offset 8 | the machine's own SplitMix64  | `--seed N`, or host  |
 
-Reads **draw**, they do not address. Two reads of offset 0 never agree, and the low byte of a
-`rmd` shares nothing with an `rmb` taken at the same address — each access is its own draw
-from the OS. A random value worth keeping has to be moved into a register or RAM. There is
-no seeding and no repeatable sequence, so a program that reads `0xFF` cannot be reproduced
-run to run.
+The ISA's four read widths all work at either port, and the width decides how many bytes
+come back:
+
+| Access                       | Result                                               |
+| ---------------------------- | ---------------------------------------------------- |
+| `rmb rN, [r24]`              | 1 fresh byte, zero-extended into the register         |
+| `rmh`, `rmhs`                | 2 fresh bytes                                        |
+| `rmw`, `rmws`                | 4 fresh bytes                                        |
+| `rmd`                        | 8 fresh bytes                                        |
+| any store, any width         | `BusFault`                                           |
+| a load at offset ∉ {0, 8}    | `OutOfBoundAccess` (a misaligned load traps first)   |
+| a fetch (`jtr`/`jlw` there)  | `NoExecuteAddress` — decided before anything is read |
+
+Reads **draw**, they do not address. Two `rmd`s at the same port do not agree, and the low
+byte of a `rmd` shares nothing with an `rmb` taken at the same address — each access is its
+own draw. A random value worth keeping has to be moved into a register or RAM, and a value
+worth repeating has to come from offset 8 with the seed pinned.
+
+**Offset 0 has no seed.** It is the OS pool behind `getrandom`, so no program that reads it
+can be reproduced run to run. That is the port whose value is that it cannot be guessed.
+
+**Offset 8 is the machine's own stream.** `Memory` owns a SplitMix64, seeded when the VM boots
+and advanced by every read there. `--seed N` fixes that seed:
+
+```sh
+artvm run game.artim --seed 4321
+artvm asm game.asm --run --seed 4321
+```
+
+Without the flag the seed is drawn from the host, so the default is unreproducible until one
+is passed. Two runs with the same `--seed` draw the same sequence; nothing else in the VM
+varies between runs.
 
 Building the address is the usual two steps, since the tag byte is above `ldi`'s window
-(§9.3):
+(§9.3), plus an immediate to reach the second port:
 
 ```asm
     ldi r24, #-1                ; 0xFFFF_FFFF_FFFF_FFFF
-    shli r24, #56               ; r24 = 0xFF00_0000_0000_0000
+    shli r24, #56               ; r24 = 0xFF00_0000_0000_0000, offset 0
+    addi r24, #8                ; r24 = 0xFF00_0000_0000_0008, offset 8
 ```
 
 When the host call fails — a sandbox that filters `getrandom`, a kernel before the pool is
 initialised — the read traps `IOFault` instead of returning bytes. Nothing recovers, as
-with every other trap.
+with every other trap. A failure to draw the boot seed happens outside the VM, in `main`,
+and is an ordinary exit-1 message rather than a trap.
 
 ---
 
@@ -1158,8 +1190,10 @@ Things that are not there, so you do not go looking:
 - **One link register**, no stack instruction, no depth checking.
 - **RAM (256 MiB) and ROM (64 MiB) are fixed in `main`.** No flag changes them.
 - **Device set is fixed:** stdout plus file mappers. No timer, no network. The random
-  port in region `0xFF` is not a device — it needs no slot and holds no state.
-- **No seed for the random port**, so a program that reads it cannot be reproduced.
+  port in region `0xFF` is not a device — it needs no slot; offset 8 does hold state, a
+  PRNG seeded at boot.
+- **No seed for offset 0.** The host port in region `0xFF` cannot be reproduced and
+  `--seed` does not reach it; offset 8 is the seeded one (§7.3).
 - **A zero word is illegal on purpose**, so cleared memory is never executable.
 
 ---

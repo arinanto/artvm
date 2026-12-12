@@ -45,8 +45,9 @@ that is not basic ASCII.
 - `Memory` is a region-tagged 64-bit address space: 64 MiB read-only ROM at region `0x00`
   (the image is loaded at offset 0), RAM at `0x01` (256 MiB in `main`), MMIO at `0x02`
   (the `StdoutDevice` in slot 0, a `FileMapDevice` per `-f` after it), and a random source
-  at `0xFF` (one 64-bit port at offset 0: every read draws host entropy, a store traps
-  `BusFault`). ROM rejects stores with `BusFault`; only the two lowest tags execute —
+  at `0xFF` (two 64-bit ports: offset 0 draws host entropy on every read, offset 8 the
+  machine's own seeded PRNG, and a store traps `BusFault`). ROM rejects stores with
+  `BusFault`; only the two lowest tags execute —
   `Cpu::fetch_word` refuses a `PC` at or above `0x0200_0000_0000_0000` with
   `Trap::NoExecuteAddress` *before* it reads, so nothing is fetched, no device is called and
   no entropy is drawn, and MMIO and `0xFF` are data-only. Otherwise a fetch takes the same
@@ -63,9 +64,10 @@ that is not basic ASCII.
 - `image` packs and unpacks `.artim`: magic `ARTISAIM`, a 2-byte format version (currently
   2), a 4-byte image length and a SHA3-256 of the image, all big-endian, then the flat ROM
   image. The loader validates all four before returning a byte.
-- `main` is two subcommands. `artvm run IMAGE [-f PATH[:rw]] [-c N]` loads a packed image,
-  attaches devices, runs under the budget, then prints `Cpu`. `artvm asm SOURCE
-  [-o PATH] [--run]` assembles and either writes the image or runs it immediately. A
+- `main` is two subcommands. `artvm run IMAGE [-f PATH[:rw]] [-c N] [--seed N]` loads a
+  packed image, attaches devices, runs under the budget, then prints `Cpu`. `artvm asm
+  SOURCE [-o PATH] [--run]` assembles and either writes the image or runs it immediately,
+  with the same `-c`/`-f`/`--seed` when `--run` is given. A
   completed run prints the dump and exits 0; a trap prints the dump, then the `VmError`'s
   `Display` on stderr behind a `VM Error -> ` prefix, and exits 1; a usage error exits 2,
   reported by `clap` before the VM is constructed. See **Command line** below.
@@ -159,7 +161,7 @@ disk, because the ruleset is in the binary.
 
 Every example's header states what a run should produce: the bytes on stdout
 (`stdout.asm`, `fileprint.asm`), a marker in the state dump (`validation.asm`, whose `r30`
-reads `0x7FFF` only if all twelve tests passed), or a line of check letters (`call.asm`,
+reads `0x7FFF` only if all thirteen tests passed), or a line of check letters (`call.asm`,
 which checks itself and prints `123456789AB`). Diffing whichever of those a run prints is
 the only test the project has for the examples; `cargo test` covers the image container, the
 CLI's argument parsing and the examples' assembly, and runs `validation.asm` end to end
@@ -178,7 +180,7 @@ Commands:
   help  Print this message or the help of the given subcommand(s)
 ```
 
-**`artvm run IMAGE [-f PATH[:rw]] [-c N]`**
+**`artvm run IMAGE [-f PATH[:rw]] [-c N] [--seed N]`**
 
 - **`<IMAGE>` is required and has no default.** It is a `PathBuf`, so a non-UTF8 filename is
   legal, and `--` still ends option parsing if the file itself begins with a `-`.
@@ -191,11 +193,18 @@ Commands:
   `StdoutDevice`, so the first `-f` is slot 1. A bare path is opened read-only and must
   exist; `:rw` opens it read-write, creates it when missing and never truncates it. The
   suffix is the whole permission model, and a typo therefore fails safe.
+- **`--seed N` pins the PRNG** behind region `0xFF` offset 8. Without it the seed comes
+  from the host, so a program that reads that port differs on every run; with it, two runs
+  agree exactly. Offset 0 of the same region is the host's entropy pool and ignores the
+  flag, so offset 8 is the only reproducible port.
 - **Exit codes**: 0 completed, 1 trap or unreadable image, 2 usage error.
 
-**`artvm asm SOURCE [-o PATH] [--emit|--run] [-c N]`** — the default writes a `.artim` next
-to the source; `--run` assembles and runs without writing anything; `-o` names the output;
-`-c` is the budget for `--run` only. The instruction set is built in, so there is no
+**`artvm asm SOURCE [-o PATH] [--emit|--run] [-c N] [-f PATH[:rw]] [--seed N]`** — the
+default writes a `.artim` next to the source; `--run` assembles and runs without writing
+anything; `-o` names the output. `--run` takes the same `-c`, `-f` and `--seed` as
+`artvm run`, so a program that needs a file, a device or a pinned random stream runs
+straight from source; `-f` or `--seed` without `--run` is refused, because an emitted image
+attaches nothing and seeds nothing. The instruction set is built in, so there is no
 `--ruleset` flag and no include path to get wrong for the ISA file itself.
 
 ## ISA at a glance
@@ -316,10 +325,12 @@ Semantics that are decided now, and easy to get wrong:
   bytes it covers, which is what makes a rewritten word re-decode. Everything else is
   data-only: `Cpu::fetch_word` rejects a `PC` at or above `0x0200_0000_0000_0000` with
   `Trap::NoExecuteAddress` before the word is read.
-- **Region `0xFF` is a source, not storage.** Offset 0 is the only address it answers, at
-  any width, and every read draws fresh bytes from the host's OS entropy source. Reads do
-  not address: two reads of the same address never agree, and a `rmb` there is unrelated to
-  the `rmd` before it. There is no seed, so no program that reads `0xFF` is reproducible.
+- **Region `0xFF` is a source, not storage.** It answers two 64-bit ports, offset 0 and
+  offset 8, at any width, and every read draws. Offset 0 is the host's OS entropy source
+  and has no seed; offset 8 is the machine's own SplitMix64, seeded at boot, which
+  `--seed N` pins. Reads do not address: two `rmd`s at the same port do not agree, and a
+  `rmb` there is unrelated to the `rmd` before it. Without `--seed` nothing that reads
+  `0xFF` is reproducible; through offset 8 with a pinned seed, it is.
 - **A step advances, branches, or stops, never more than one.** `NextStep::Continue`
   adds 4 to `PC`, `NextStep::Jump(addr)` assigns it, `NextStep::Halt` adds 4 and ends the
   run, and nothing else writes `PC` — no `-4` compensation

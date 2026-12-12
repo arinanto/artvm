@@ -307,11 +307,12 @@
     ; nothing, and an access at or past a device's size() traps OutOfBoundAccess
     ; in Memory before the device is called.
     ;
-    ; Region 0xFF answers offset 0 only, at any width; every read of it draws
-    ; fresh bytes from the host's OS entropy source, and a store there traps
-    ; BusFault the way a store to ROM does. Reads draw rather than address, so
-    ; two reads of the same address never agree and a byte read is unrelated to
-    ; the double read before it.
+    ; Region 0xFF answers two offsets, 0 and 8, at any width. Offset 0 draws
+    ; fresh bytes from the host's OS entropy source on every read, and offset 8
+    ; from the machine's own PRNG, seeded at boot (--seed N pins it). A store to
+    ; either port traps BusFault the way a store to ROM does. Reads draw rather
+    ; than address, so two reads of the same port do not agree and a byte read is
+    ; unrelated to the double read before it.
     ;
     ; Only ROM and RAM can be executed from. A fetch whose PC is at or above
     ; 0x0200_0000_0000_0000 (MMIO, 0xFF, or an unassigned tag) traps

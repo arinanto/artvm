@@ -557,7 +557,7 @@ bits are the offset inside it.
 | 0x00 | ROM    | 64 MiB          | the image is loaded at offset 0; **stores trap `BusFault`** |
 | 0x01 | RAM    | 256 MiB (`main`) | read/write — `PC` may point into it |
 | 0x02 | MMIO   | device slots    | slot = bits 55..48, device offset = low 48 bits |
-| 0xFF | RNG    | one port        | offset 0 only: every read draws host entropy, stores trap |
+| 0xFF | RNG    | two ports       | offsets 0 (host entropy) and 8 (seeded PRNG); stores trap |
 | else | —      | —               | `BusFault` |
 
 - **Only ROM and RAM are executable.** A fetch whose `PC` is at or above
@@ -588,11 +588,11 @@ bits are the offset inside it.
 - **ROM is immutable, RAM is not**, which is the only reason self-modifying code works:
   stage instructions into RAM, `jlr` into it, and rewriting the word invalidates the
   instruction cache for that address range.
-- **Region `0xFF` is a source, not storage.** Offset 0 is the only address it answers, at any
-  width; each read draws fresh bytes from the host's OS entropy source, and a store there
-  traps `BusFault` the way a store to ROM does. Reads draw rather than address, so two reads
-  of the same address never agree and no sequence is reproducible. FUTURE.md A5 is the seed
-  that would fix the second half.
+- **Region `0xFF` is a source, not storage.** It answers two offsets, 0 and 8, at any
+  width; each read draws, and a store there traps `BusFault` the way a store to ROM does.
+  Offset 0 is the host's OS entropy source and repeats under no seed; offset 8 is the
+  machine's own PRNG, which `--seed N` pins. Reads draw rather than address, so two reads of
+  the same port do not agree and only offset 8 with a pinned seed is reproducible.
 
 ---
 

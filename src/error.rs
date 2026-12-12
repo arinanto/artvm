@@ -43,8 +43,8 @@ pub enum Trap {
     /// which covers MMIO (`0x02`), the random source (`0xFF`) and every unassigned
     /// tag. Raised by `Cpu::fetch_word` before `Memory` is consulted, so
     /// nothing is read and no device or entropy source is touched. Data access is
-    /// unaffected: `0xFF` still answers reads at offset 0, and a store there is
-    /// `BusFault`.
+    /// unaffected: `0xFF` still answers reads at offsets 0 and 8, and a store
+    /// there is `BusFault`.
     NoExecuteAddress,
 }
 

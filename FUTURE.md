@@ -89,7 +89,7 @@ the SP. Stage 4 is where that stops being folklore.
 
 ## 4. The additive backlog, updated
 
-A1, A2, A3 and A4 have landed; A5 has not. The order below is the one they landed
+A1, A2, A3, A4 and A5 have landed. The order below is the one they landed
 in, which is also the order a compiler needed them: the address first, then the
 condition, then the bitwise conveniences.
 
@@ -99,7 +99,7 @@ condition, then the bitwise conveniences.
 | A2 | `cmp` / `cmps` / `fcmp rd, rs1, rs2` | **done**, as −1/0/+1 at `0x69`–`0x6B` | The mask form won the 0/1-versus-0/−1 question: `−1` is all ones, so `cmp; shrsi #63` is the branchless condition, and `jez`/`jgz`/`jlz` each test one outcome of the value the compare already produced. Signedness is per instruction and there are no flags, so it took three mnemonics rather than the planned two: `cmp` reads u64, `cmps` i64 and `fcmp` f64. `fcmp` is not IEEE — it orders by `total_cmp`, so a positive NaN is greater than `+inf` instead of unordered, which makes `fcmp; jgz` true for NaN where `flt`/`fle`/`feq` answer 0. |
 | A3 | `andi` / `ori` / `xori rd, #imm19` | **done**, at `0x09`–`0x0B` | The old README reserved `0x06` for this and the shift immediates took it, so these took the first free opcodes above them. Constant construction and mask tests now cost one instruction each. Sign extension is the trap the row did not anticipate: `#0xFF` is +255, but `0x40000`–`0x7FFFF` has bit 18 set and arrives negative, so `#0x7FFFF` is AND with all ones rather than a 524,287 mask. |
 | A4 | `shli` / `shri` / `shrai rd, #imm` | **done**, at `imm19` rather than the planned `imm6` | — |
-| A5 | Seeded RNG | **open** | Test 12 of `validation.asm` treats a repeat as failure because there is no seed to make the stream reproducible. `memory.rs` draws from the OS and leaves a comment where the seeded stream goes. |
+| A5 | Seeded RNG | **done**, as a second port at offset 8 plus `--seed N` | `0xFF` answers two offsets now. Offset 0 still goes to the OS on every read and repeats under no seed; offset 8 draws from the machine's own SplitMix64, seeded at boot, which `--seed N` pins on both `artvm run` and `artvm asm --run` (a host seed when the flag is absent). The state sits behind a `Cell` so a read advances it without `read` taking `&mut self`. `validation.asm` test 13 covers the new port seed-agnostically — the guest cannot see the seed, so it asserts that two draws differ and that a narrow read is a zero-extended prefix of its own draw, not an expected value. Test 12 keeps offset 0, which stays probabilistic by design. |
 
 ---
 
@@ -123,7 +123,7 @@ bought nothing that merging has now lost.
 | `asm/examples/stdout.asm`, `fileprint.asm` | stdout text | **passes** |
 | AES-128 harness | published test vectors | **not in this repo** |
 | ChaCha20 harness | published test vectors | **not in this repo** |
-| RSA-2048 keygen | nothing reliable; needs a seed | **not in this repo** |
+| RSA-2048 keygen | nothing reliable; needs a pinned seed, which `--seed` now gives | **not in this repo** |
 
 The three crypto harnesses were moved out by `3a44c71` ("cleanup examples by moving
 other programs outside of this project") on 09-12-2026, along with `matmul`,
@@ -141,9 +141,7 @@ program":
 1. **Report spent cycles.** `run()` still returns `Ok(())` and drops `it`, so nothing
    can assert an instruction count. D6's measurement has no instrument. This is the
    smallest item here and it unblocks all the others in this list.
-2. **Seed the RNG.** Required before the RSA harness can be verified by output, and
-   it makes `validation.asm` test 12 reproducible instead of probabilistic.
-3. **A retained v0 decoder.** `VERSION` is 2 and this build reads only v2, so the
+2. **A retained v0 decoder.** `VERSION` is 2 and this build reads only v2, so the
    v0 images cannot be run side by side. Without that, every parity claim above is
    argued from the source and the expected output, never demonstrated by two
    machines on one input.
@@ -174,18 +172,18 @@ asks for; the write-up is what is missing.
 
 | Stage | Deliverable | State |
 | ----- | ----------- | ----- |
-| 0 | §5 prerequisites: cycle reporting, seeded RNG, `isa_version` + dual decoder | **open** |
+| 0 | §5 prerequisites: cycle reporting, `isa_version` + dual decoder (seeded RNG landed with A5) | **open** |
 | 1 | v2 encoding: ruleset, decoder, `step`, examples | **done** |
 | 2 | Port the three crypto harnesses | **blocked** — files are not in this repo |
-| 3 | A1–A5 | **partial** — A1–A4 done, A5 open |
+| 3 | A1–A5 | **done** |
 | 4 | ABI written down; a hand-written 3-function call chain as its test | **open** — the chain exists (`call.asm`), the write-up does not |
 | 5 | Scalars-only backend: `fn(u64,u64)->u64`, `if`, `loop`, calls | untouched |
 | 6 | `core` builds | untouched |
 | 7 | `f64` | untouched |
 | 8 | `alloc`, `Vec`, `String` | untouched |
 
-Order for what is left: **cycle reporting → ABI → A5 → dual decoder and seeded RNG
-when the harnesses return → stage 5.** A1–A3 have landed, which retires the three
+Order for what is left: **cycle reporting → ABI → dual decoder when the harnesses
+return → stage 5.** A1–A3 have landed, which retires the three
 items a scalar backend needed on its first instruction: an address, a condition and
 a mask are one instruction each now, so the backend work is no longer blocked on the
 encoding.
@@ -315,8 +313,8 @@ PC-relative problem, not an immediate-width problem.
 1. **Cycle reporting** (§5.1). Smallest change with the widest effect: it is what
    D6 measures, and without it no port can be compared, only admired.
 2. **The ABI** (§6). Cheap, reviewable without a compiler, and stage 5 inherits it.
-3. **A5 seeded RNG**, then the **v0 decoder** and the harnesses, which unblock stage 2
-   and the side-by-side comparison together.
+3. **The v0 decoder** and the harnesses, which unblock stage 2 and the side-by-side
+   comparison together, now that A5's seed is not in the way.
 4. **Docs**: done, and kept done. `README.md`, `MANUAL.md`, `asm/README.md` and the
    module docs in `src/` describe v2, all three prose files state that v0 is at
    `v0-frozen` rather than that v2 is a branch, and A1/A2/A3 now appear in the
@@ -324,7 +322,7 @@ PC-relative problem, not an immediate-width problem.
 
 A1, A2 and A3 landed together, which retires the compiler blockers that filled the
 top of this list: an address, a condition and a mask are now one instruction each.
-What is left is A5 and the tooling around it.
+A5's seed landed after them, so what is left is the tooling around the list.
 
 ---
 
@@ -356,7 +354,7 @@ What is left is A5 and the tooling around it.
   is. Note that `mul`/`div`/`feq`/`flt`/`fle` *do* spend three register fields —
   they can, because they carry no immediate. A three-address `add rd, ra, rb` would
   fit at a free opcode if the copy it saves ever matters; it is a shape change, not
-  a new capability, so it still waits behind A5 and the tooling.
+  a new capability, so it still waits behind the tooling.
 - **An LLVM target.** §8.
 - **Variable-length instructions or multi-word immediates** (MSP430/x86 style). They
   solve the immediate problem by giving up fixed width, one of v0's genuinely good

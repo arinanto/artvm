@@ -55,14 +55,15 @@ pub trait MmioDevice {
 /// device sees only the low 48 bits. An access at or past the slot's `size()` is
 /// decided here, before the device is called.
 ///
-/// Region `0xFF` is not a device and holds nothing: offset 0 is the only address
-/// it answers, at any width, and every read of it draws fresh bytes from the host
-/// (see [`Self::read`]). A store there is `BusFault`, the way a store to ROM is.
+/// Region `0xFF` is not a device and holds nothing. It answers two offsets at
+/// any width: offset 0 draws fresh bytes from the host, offset 8 from the
+/// machine's own PRNG, seeded when this type is built (see [`Self::read`]). A
+/// store there is `BusFault`, the way a store to ROM is.
 pub struct Memory {
     rom: Box<[u8]>, // [0x0000_0000_0000_0000 .. 0x0000_0000_03FF_FFFF] 64 MiB read-only memory where the first program is loaded on VM start
     ram: Box<[u8]>, // [0x0100_0000_0000_0000 .. + ram.len()] Main memory configurable up to 64 PiB address wise (almost impossible on real machine) during startup
     mmio: Box<[Box<dyn MmioDevice>]>, // [0x02nn_0000_0000_0000 .. 0x02nn_FFFF_FFFF_FFFF] Attachable devices where [nn] is the slot index; main attaches StdoutDevice at slot 0
-    prng: SplitMix64,
+    prng: SplitMix64, // region 0xFF offset 8: seeded at boot, advanced by every read there
 }
 
 impl Memory {
@@ -143,14 +144,17 @@ impl Memory {
     /// `MisalignedAccess` first, before the region gets a say. Then, per region:
     /// `UnsupportedHost` (a ROM or RAM offset that does not fit a `usize`),
     /// `OutOfBoundAccess` (past the end of ROM or RAM, past the last device slot,
-    /// at or past the device's `size()`, or any `0xFF` offset other than 0),
+    /// at or past the device's `size()`, or any `0xFF` offset that is neither 0
+    /// nor 8),
     /// `BusFault` (unassigned region, or a device that refuses the read), and
     /// `IOFault` (the host entropy source refused).
     ///
-    /// Region `0xFF` draws, it does not store: each successful read consumes host
-    /// entropy, so a byte read and the low byte of a double read at the same
-    /// address are unrelated, and no two reads agree. A value worth keeping has to
-    /// be moved into a register or RAM.
+    /// Region `0xFF` draws, it does not store. Offset 0 goes to the host and
+    /// offset 8 advances the machine's PRNG, so in both cases a byte read and the
+    /// low byte of a double read at the same address are unrelated. Only offset 8
+    /// is a function of the seed `Memory` was built with: equal seeds repeat the
+    /// same stream, while no seed makes a host read repeat. A value worth keeping
+    /// has to be moved into a register or RAM.
     fn read<const LEN_USIZE: usize>(&self, addr: u64) -> Result<[u8; LEN_USIZE], Trap> {
         // Per-width alignment, decided before the region gets a say.
         if (addr & (LEN_USIZE as u64 - 1)) != 0 {

@@ -39,10 +39,14 @@
 ;
 ;   1  immediate arithmetic, including a negative immediate: (100+25-30)*3/5-7
 ;      = 50, where `addi #-7` only lands on 50 if the 19-bit field sign-extends
-;   2  lpc yields its own address -- two of them with a nop between, 8 bytes
-;      apart, which pins the word size at 4 and proves nop really is one word
-;      (v0 read 12 here only because an `sta` sat between the two lpc) -- then
-;      zero/not/and/or/xor on one value
+;   2  lpc: two plain ones with a nop between, 8 bytes apart, which pins the word
+;      size at 4 and proves nop really is one word (v0 read 12 here only because
+;      an `sta` sat between the two lpc); then the immediate form in both
+;      directions, checked against `ldi rd, #label` rather than another lpc, so
+;      a base off by a word cannot cancel itself out; then
+;      zero/not and and/or/xor on one value, and the same three bitwise results
+;      again through andi/ori/xori, plus the sign-extended edges where the
+;      immediate is really a 64-bit mask
 ;   3  all six shifts. shl, shr (logical) and shrs (arithmetic) take their count
 ;      from a register, and the last two run on the same negative value so the
 ;      difference between them shows; then shli, shri and shrsi on the same
@@ -140,8 +144,8 @@ test_pc_and_logic:
     ldi r30, #2
 
     lpc r10         ; r10 = address of this instruction
-    nop             ; one word for nothing, so the next lpc is 12 bytes on
-    lpc r11         ; r11 = address of this instruction (r10 + 12)
+    nop             ; one word for nothing, so the next lpc is 8 bytes on
+    lpc r11         ; r11 = address of this instruction (r10 + 8)
     mov r12, r11
     sub r12, r10    ; r12 should be 8: 2 words of 4 bytes
 
@@ -149,6 +153,26 @@ test_pc_and_logic:
     mov r15, r12
     sub r15, r29
     jnz r15, fail
+
+    ; The immediate form, both directions, and deliberately *not* compared
+    ; against another lpc: two of them would cancel any constant error in the
+    ; base, and the base -- this word, not the next -- is the thing being pinned.
+    ; So the reference is the assembler's own label arithmetic, `ldi rd, #label`.
+    ; Backwards first: `$` is this lpc's address, so `label - $` is negative here.
+lpc_back:
+    ldi r10, #lpc_back          ; A, straight from the assembler
+    lpc r11, #(lpc_back - $)    ; (A + 4) + (A - (A + 4)) = A
+    sub r11, r10
+    jnz r11, fail
+
+    ; ...then forwards onto a label, the idiom the form exists for. The nop keeps
+    ; the offset longer than a word, so a PC + 4 base would be off by eight.
+    lpc r11, #(lpc_target - $)
+    nop
+lpc_target:
+    ldi r10, #lpc_target
+    sub r11, r10
+    jnz r11, fail
 
     zero r10        ; r10 = 0
     jnz r10, fail
@@ -164,7 +188,47 @@ test_pc_and_logic:
     ldi r29, #15
     mov r15, r12
     sub r15, r29
-    jez r15, test_shifts
+    jnz r15, fail
+
+    ; The same three results from the immediate forms, one instruction and no
+    ; operand register each -- the same contrast test 3 draws for the shifts.
+    ldi r10, #-1
+    andi r10, #0x0F0F   ; 0x0F0F: a positive mask keeps only those bits
+    ori r10, #0x00FF    ; 0x0FFF
+    xori r10, #0x0FF0   ; 0x000F
+
+    ldi r29, #15
+    mov r15, r10
+    sub r15, r29
+    jnz r15, fail
+
+    ; Sign extension is where the immediate forms differ from a mask, so both
+    ; ends are pinned. A negative immediate is a 64-bit mask: andi #-8 clears
+    ; the low three bits and nothing else, so adding 8 back gives 0 again.
+    ldi r10, #-1
+    andi r10, #-8       ; 0xFFFF_FFFF_FFFF_FFF8
+    addi r10, #8
+    jnz r10, fail
+
+    ; ori with a negative immediate sets everything but the low bits.
+    zero r10
+    ori r10, #-8        ; 0xFFFF_FFFF_FFFF_FFF8
+    addi r10, #8
+    jnz r10, fail
+
+    ; The raw-pattern edge: 0x40000..0x7FFFF has bit 18 set, so #0x7FFFF is -1.
+    ; Reading it as +524,287 would leave r10 = 0x7FFFF and the addi would miss.
+    ldi r10, #-1
+    andi r10, #0x7FFFF  ; -1 & -1 = -1, the identity
+    addi r10, #1
+    jnz r10, fail
+
+    ldi r10, #-1
+    xori r10, #0x7FFFF  ; -1 ^ -1 = 0
+    jnz r10, fail
+
+    zero r10
+    jez r10, test_shifts
     jmp fail
 
     ; -------------------------------------------------------------------------

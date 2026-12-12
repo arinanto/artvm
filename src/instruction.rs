@@ -283,17 +283,20 @@ pub enum Instruction {
     // against everything, itself included, and only 1/0 is produced -- no
     // unordered result and no fne/fge. fdiv by zero yields +/-infinity (NaN for
     // 0/0), unlike the integer divi, which yields 0.
-    fcld(R1R2),  // [0x5E] Rd = f64(unsigned rs)
-    fclsd(R1R2), // [0x5F] Rd = f64(signed rs)
-    fcdl(R1R2),  // [0x60] Rd = u64(f64 bits in rs), truncated, saturating
-    fcdls(R1R2), // [0x61] Rd = i64(f64 bits in rs), truncated, saturating
-    feq(R1R2R3), // [0x62] Rd = (f64(rs1) == f64(rs2)) as 1/0
-    flt(R1R2R3), // [0x63] Rd = (f64(rs1) <  f64(rs2)) as 1/0
-    fle(R1R2R3), // [0x64] Rd = (f64(rs1) <= f64(rs2)) as 1/0
-    fadd(R1R2),  // [0x65] Rd = f64(rd) + f64(rs)
-    fsub(R1R2),  // [0x66] Rd = f64(rd) - f64(rs)
-    fmul(R1R2),  // [0x67] Rd = f64(rd) * f64(rs)
-    fdiv(R1R2),  // [0x68] Rd = f64(rd) / f64(rs)
+    fcld(R1R2),   // [0x5E] Rd = f64(unsigned rs)
+    fclsd(R1R2),  // [0x5F] Rd = f64(signed rs)
+    fcdl(R1R2),   // [0x60] Rd = u64(f64 bits in rs), truncated, saturating
+    fcdls(R1R2),  // [0x61] Rd = i64(f64 bits in rs), truncated, saturating
+    feq(R1R2R3),  // [0x62] Rd = (f64(rs1) == f64(rs2)) as 1/0
+    flt(R1R2R3),  // [0x63] Rd = (f64(rs1) <  f64(rs2)) as 1/0
+    fle(R1R2R3),  // [0x64] Rd = (f64(rs1) <= f64(rs2)) as 1/0
+    fadd(R1R2),   // [0x65] Rd = f64(rd) + f64(rs)
+    fsub(R1R2),   // [0x66] Rd = f64(rd) - f64(rs)
+    fmul(R1R2),   // [0x67] Rd = f64(rd) * f64(rs)
+    fdiv(R1R2),   // [0x68] Rd = f64(rd) / f64(rs)
+    cmp(R1R2R3),  // [0x69] (u64) rd = -1 if rs1 < rs2; rd =  0 if rs1 == rs2; rd =  1 if rs1 > rs2
+    cmps(R1R2R3), // [0x6A] (i64) rd = -1 if rs1 < rs2; rd =  0 if rs1 == rs2; rd =  1 if rs1 > rs2
+    fcmp(R1R2R3), // [0x6B] (f64) rd = -1 if rs1 < rs2; rd =  0 if rs1 == rs2; rd =  1 if rs1 > rs2
 
     // LR specific ops. rlr/wlr take {rs, pre, wb, imm17} and adjust rs the same
     // way the memory ops do; they have no destination field because LR is the
@@ -456,6 +459,9 @@ impl Instruction {
             0x66 => Ok(Self::fsub(Self::decode_r1r2(word))),
             0x67 => Ok(Self::fmul(Self::decode_r1r2(word))),
             0x68 => Ok(Self::fdiv(Self::decode_r1r2(word))),
+            0x69 => Ok(Self::cmp(Self::decode_r1r2r3(word))),
+            0x6A => Ok(Self::cmps(Self::decode_r1r2r3(word))),
+            0x6B => Ok(Self::fcmp(Self::decode_r1r2r3(word))),
 
             // LR specific ops
             0xE0 => Ok(Self::llr(Self::decode_r1(word))),
@@ -516,16 +522,16 @@ const R0: RegId = RegId::new(0);
 
 #[repr(transparent)]
 #[derive(Clone, Copy)]
-pub(crate) struct Inst(u64);
+pub(crate) struct PackedInstruction(u64);
 
-impl Inst {
-    pub const NOP: Inst = Inst(0xFEu64 << OP_SHIFT);
+impl PackedInstruction {
+    pub const NOP: PackedInstruction = PackedInstruction(0xFEu64 << OP_SHIFT);
 
     // --- constructors, used once per icache fill ---
 
     #[inline]
-    fn i(op: u8, rd: RegId, imm: i32) -> Inst {
-        Inst(
+    fn i(op: u8, rd: RegId, imm: i32) -> PackedInstruction {
+        PackedInstruction(
             ((op as u64) << OP_SHIFT)
                 | (((rd.raw() & 0x1F) as u64) << RD_SHIFT)
                 | (imm as u32 as u64),
@@ -533,8 +539,8 @@ impl Inst {
     }
 
     #[inline]
-    fn rr(op: u8, rd: RegId, rs: RegId) -> Inst {
-        Inst(
+    fn rr(op: u8, rd: RegId, rs: RegId) -> PackedInstruction {
+        PackedInstruction(
             ((op as u64) << OP_SHIFT)
                 | (((rd.raw() & 0x1F) as u64) << RD_SHIFT)
                 | (((rs.raw() & 0x1F) as u64) << RS_SHIFT),
@@ -542,8 +548,8 @@ impl Inst {
     }
 
     #[inline]
-    fn rrr(op: u8, rd: RegId, rs: RegId, rs2: RegId) -> Inst {
-        Inst(
+    fn rrr(op: u8, rd: RegId, rs: RegId, rs2: RegId) -> PackedInstruction {
+        PackedInstruction(
             ((op as u64) << OP_SHIFT)
                 | (((rd.raw() & 0x1F) as u64) << RD_SHIFT)
                 | (((rs.raw() & 0x1F) as u64) << RS_SHIFT)
@@ -552,8 +558,8 @@ impl Inst {
     }
 
     #[inline]
-    fn mem(op: u8, rd: RegId, rs: RegId, pre: bool, wb: bool, imm: i32) -> Inst {
-        Inst(
+    fn mem(op: u8, rd: RegId, rs: RegId, pre: bool, wb: bool, imm: i32) -> PackedInstruction {
+        PackedInstruction(
             ((op as u64) << OP_SHIFT)
                 | (((rd.raw() & 0x1F) as u64) << RD_SHIFT)
                 | (((rs.raw() & 0x1F) as u64) << RS_SHIFT)
@@ -565,14 +571,14 @@ impl Inst {
 
     /// One register, no second operand (single-register ops, jtr/jlr, llr/slr).
     #[inline]
-    fn r(op: u8, rd: RegId) -> Inst {
-        Inst::rr(op, rd, R0)
+    fn r(op: u8, rd: RegId) -> PackedInstruction {
+        PackedInstruction::rr(op, rd, R0)
     }
 
     /// Opcode only (rtl, nop, hlt).
     #[inline]
-    fn bare(op: u8) -> Inst {
-        Inst((op as u64) << OP_SHIFT)
+    fn bare(op: u8) -> PackedInstruction {
+        PackedInstruction((op as u64) << OP_SHIFT)
     }
 
     // --- accessors, used on every hit ---
@@ -615,87 +621,112 @@ impl Inst {
 
 /// Conversion from the semantic type. Runs once per icache fill; the opcode is
 /// recovered from the variant, which is the one place the two types meet.
-impl From<Instruction> for Inst {
+impl From<Instruction> for PackedInstruction {
     fn from(i: Instruction) -> Self {
         use Instruction::*;
         match i {
             // Immediate ALU: rd, imm19
-            ldi((rd, imm)) => Inst::i(0x01, rd, imm),
-            addi((rd, imm)) => Inst::i(0x02, rd, imm),
-            subi((rd, imm)) => Inst::i(0x03, rd, imm),
-            muli((rd, imm)) => Inst::i(0x04, rd, imm),
-            divi((rd, imm)) => Inst::i(0x05, rd, imm),
-            shli((rd, imm)) => Inst::i(0x06, rd, imm),
-            shri((rd, imm)) => Inst::i(0x07, rd, imm),
-            shrsi((rd, imm)) => Inst::i(0x08, rd, imm),
+            ldi((rd, imm)) => PackedInstruction::i(0x01, rd, imm),
+            addi((rd, imm)) => PackedInstruction::i(0x02, rd, imm),
+            subi((rd, imm)) => PackedInstruction::i(0x03, rd, imm),
+            muli((rd, imm)) => PackedInstruction::i(0x04, rd, imm),
+            divi((rd, imm)) => PackedInstruction::i(0x05, rd, imm),
+            shli((rd, imm)) => PackedInstruction::i(0x06, rd, imm),
+            shri((rd, imm)) => PackedInstruction::i(0x07, rd, imm),
+            shrsi((rd, imm)) => PackedInstruction::i(0x08, rd, imm),
 
             // Conditional jumps: register in the r1 field, imm19 word offset
-            jez((rd, imm)) => Inst::i(0x20, rd, imm),
-            jnz((rd, imm)) => Inst::i(0x21, rd, imm),
-            jgz((rd, imm)) => Inst::i(0x22, rd, imm),
-            jlz((rd, imm)) => Inst::i(0x23, rd, imm),
-            jmp(imm) => Inst::i(0x24, R0, imm),
-            jlw(imm) => Inst::i(0x25, R0, imm),
+            jez((rd, imm)) => PackedInstruction::i(0x20, rd, imm),
+            jnz((rd, imm)) => PackedInstruction::i(0x21, rd, imm),
+            jgz((rd, imm)) => PackedInstruction::i(0x22, rd, imm),
+            jlz((rd, imm)) => PackedInstruction::i(0x23, rd, imm),
+            jmp(imm) => PackedInstruction::i(0x24, R0, imm),
+            jlw(imm) => PackedInstruction::i(0x25, R0, imm),
 
             // Memory: rd/src, rs, pre, wb, imm12
-            rmb((rd, rs, pre, wb, imm)) => Inst::mem(0x30, rd, rs, pre, wb, imm as i32),
-            rmbs((rd, rs, pre, wb, imm)) => Inst::mem(0x31, rd, rs, pre, wb, imm as i32),
-            rmh((rd, rs, pre, wb, imm)) => Inst::mem(0x32, rd, rs, pre, wb, imm as i32),
-            rmhs((rd, rs, pre, wb, imm)) => Inst::mem(0x33, rd, rs, pre, wb, imm as i32),
-            rmw((rd, rs, pre, wb, imm)) => Inst::mem(0x34, rd, rs, pre, wb, imm as i32),
-            rmws((rd, rs, pre, wb, imm)) => Inst::mem(0x35, rd, rs, pre, wb, imm as i32),
-            rmd((rd, rs, pre, wb, imm)) => Inst::mem(0x36, rd, rs, pre, wb, imm as i32),
-            wmb((rd, rs, pre, wb, imm)) => Inst::mem(0x37, rd, rs, pre, wb, imm as i32),
-            wmh((rd, rs, pre, wb, imm)) => Inst::mem(0x38, rd, rs, pre, wb, imm as i32),
-            wmw((rd, rs, pre, wb, imm)) => Inst::mem(0x39, rd, rs, pre, wb, imm as i32),
-            wmd((rd, rs, pre, wb, imm)) => Inst::mem(0x3A, rd, rs, pre, wb, imm as i32),
+            rmb((rd, rs, pre, wb, imm)) => {
+                PackedInstruction::mem(0x30, rd, rs, pre, wb, imm as i32)
+            }
+            rmbs((rd, rs, pre, wb, imm)) => {
+                PackedInstruction::mem(0x31, rd, rs, pre, wb, imm as i32)
+            }
+            rmh((rd, rs, pre, wb, imm)) => {
+                PackedInstruction::mem(0x32, rd, rs, pre, wb, imm as i32)
+            }
+            rmhs((rd, rs, pre, wb, imm)) => {
+                PackedInstruction::mem(0x33, rd, rs, pre, wb, imm as i32)
+            }
+            rmw((rd, rs, pre, wb, imm)) => {
+                PackedInstruction::mem(0x34, rd, rs, pre, wb, imm as i32)
+            }
+            rmws((rd, rs, pre, wb, imm)) => {
+                PackedInstruction::mem(0x35, rd, rs, pre, wb, imm as i32)
+            }
+            rmd((rd, rs, pre, wb, imm)) => {
+                PackedInstruction::mem(0x36, rd, rs, pre, wb, imm as i32)
+            }
+            wmb((rd, rs, pre, wb, imm)) => {
+                PackedInstruction::mem(0x37, rd, rs, pre, wb, imm as i32)
+            }
+            wmh((rd, rs, pre, wb, imm)) => {
+                PackedInstruction::mem(0x38, rd, rs, pre, wb, imm as i32)
+            }
+            wmw((rd, rs, pre, wb, imm)) => {
+                PackedInstruction::mem(0x39, rd, rs, pre, wb, imm as i32)
+            }
+            wmd((rd, rs, pre, wb, imm)) => {
+                PackedInstruction::mem(0x3A, rd, rs, pre, wb, imm as i32)
+            }
 
             // Register-based control flow
-            jtr(rd) => Inst::r(0x40, rd),
-            jlr(rd) => Inst::r(0x41, rd),
+            jtr(rd) => PackedInstruction::r(0x40, rd),
+            jlr(rd) => PackedInstruction::r(0x41, rd),
 
             // Register ALU: rd, rs
-            mov((rd, rs)) => Inst::rr(0x51, rd, rs),
-            and((rd, rs)) => Inst::rr(0x52, rd, rs),
-            or((rd, rs)) => Inst::rr(0x53, rd, rs),
-            xor((rd, rs)) => Inst::rr(0x54, rd, rs),
-            shl((rd, rs)) => Inst::rr(0x55, rd, rs),
-            shr((rd, rs)) => Inst::rr(0x56, rd, rs),
-            shrs((rd, rs)) => Inst::rr(0x57, rd, rs),
-            add((rd, rs)) => Inst::rr(0x58, rd, rs),
-            sub((rd, rs)) => Inst::rr(0x59, rd, rs),
+            mov((rd, rs)) => PackedInstruction::rr(0x51, rd, rs),
+            and((rd, rs)) => PackedInstruction::rr(0x52, rd, rs),
+            or((rd, rs)) => PackedInstruction::rr(0x53, rd, rs),
+            xor((rd, rs)) => PackedInstruction::rr(0x54, rd, rs),
+            shl((rd, rs)) => PackedInstruction::rr(0x55, rd, rs),
+            shr((rd, rs)) => PackedInstruction::rr(0x56, rd, rs),
+            shrs((rd, rs)) => PackedInstruction::rr(0x57, rd, rs),
+            add((rd, rs)) => PackedInstruction::rr(0x58, rd, rs),
+            sub((rd, rs)) => PackedInstruction::rr(0x59, rd, rs),
             // two-result ops: rd, rs, rs2
-            mul((rd, rs, rs2)) => Inst::rrr(0x5A, rd, rs, rs2),
-            muls((rd, rs, rs2)) => Inst::rrr(0x5B, rd, rs, rs2),
-            div((rd, rs, rs2)) => Inst::rrr(0x5C, rd, rs, rs2),
-            divs((rd, rs, rs2)) => Inst::rrr(0x5D, rd, rs, rs2),
-            fcld((rd, rs)) => Inst::rr(0x5E, rd, rs),
-            fclsd((rd, rs)) => Inst::rr(0x5F, rd, rs),
-            fcdl((rd, rs)) => Inst::rr(0x60, rd, rs),
-            fcdls((rd, rs)) => Inst::rr(0x61, rd, rs),
-            feq((rd, rs, rs2)) => Inst::rrr(0x62, rd, rs, rs2),
-            flt((rd, rs, rs2)) => Inst::rrr(0x63, rd, rs, rs2),
-            fle((rd, rs, rs2)) => Inst::rrr(0x64, rd, rs, rs2),
-            fadd((rd, rs)) => Inst::rr(0x65, rd, rs),
-            fsub((rd, rs)) => Inst::rr(0x66, rd, rs),
-            fmul((rd, rs)) => Inst::rr(0x67, rd, rs),
-            fdiv((rd, rs)) => Inst::rr(0x68, rd, rs),
+            mul((rd, rs, rs2)) => PackedInstruction::rrr(0x5A, rd, rs, rs2),
+            muls((rd, rs, rs2)) => PackedInstruction::rrr(0x5B, rd, rs, rs2),
+            div((rd, rs, rs2)) => PackedInstruction::rrr(0x5C, rd, rs, rs2),
+            divs((rd, rs, rs2)) => PackedInstruction::rrr(0x5D, rd, rs, rs2),
+            fcld((rd, rs)) => PackedInstruction::rr(0x5E, rd, rs),
+            fclsd((rd, rs)) => PackedInstruction::rr(0x5F, rd, rs),
+            fcdl((rd, rs)) => PackedInstruction::rr(0x60, rd, rs),
+            fcdls((rd, rs)) => PackedInstruction::rr(0x61, rd, rs),
+            feq((rd, rs, rs2)) => PackedInstruction::rrr(0x62, rd, rs, rs2),
+            flt((rd, rs, rs2)) => PackedInstruction::rrr(0x63, rd, rs, rs2),
+            fle((rd, rs, rs2)) => PackedInstruction::rrr(0x64, rd, rs, rs2),
+            fadd((rd, rs)) => PackedInstruction::rr(0x65, rd, rs),
+            fsub((rd, rs)) => PackedInstruction::rr(0x66, rd, rs),
+            fmul((rd, rs)) => PackedInstruction::rr(0x67, rd, rs),
+            fdiv((rd, rs)) => PackedInstruction::rr(0x68, rd, rs),
+            cmp((rd, rs, rs2)) => PackedInstruction::rrr(0x69, rd, rs, rs2),
+            cmps((rd, rs, rs2)) => PackedInstruction::rrr(0x6A, rd, rs, rs2),
+            fcmp((rd, rs, rs2)) => PackedInstruction::rrr(0x6B, rd, rs, rs2),
 
             // LR ops
-            llr(rd) => Inst::r(0xE0, rd),
-            slr(rd) => Inst::r(0xE1, rd),
-            rlr((rd, pre, wb, imm)) => Inst::mem(0xE2, rd, R0, pre, wb, imm),
-            wlr((rd, pre, wb, imm)) => Inst::mem(0xE3, rd, R0, pre, wb, imm),
+            llr(rd) => PackedInstruction::r(0xE0, rd),
+            slr(rd) => PackedInstruction::r(0xE1, rd),
+            rlr((rd, pre, wb, imm)) => PackedInstruction::mem(0xE2, rd, R0, pre, wb, imm),
+            wlr((rd, pre, wb, imm)) => PackedInstruction::mem(0xE3, rd, R0, pre, wb, imm),
 
             // Single register
-            zero(rd) => Inst::r(0xF0, rd),
-            not(rd) => Inst::r(0xF1, rd),
-            lpc(rd) => Inst::r(0xF2, rd),
+            zero(rd) => PackedInstruction::r(0xF0, rd),
+            not(rd) => PackedInstruction::r(0xF1, rd),
+            lpc(rd) => PackedInstruction::r(0xF2, rd),
 
             // Zero-operand
-            rtl => Inst::bare(0xF3),
-            nop => Inst::bare(0xFE),
-            hlt => Inst::bare(0xFF),
+            rtl => PackedInstruction::bare(0xF3),
+            nop => PackedInstruction::bare(0xFE),
+            hlt => PackedInstruction::bare(0xFF),
         }
     }
 }

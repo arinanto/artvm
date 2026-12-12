@@ -88,10 +88,11 @@ macro_rules! write_mem {
     }};
 }
 
+use std::cmp::Ordering;
 use std::fmt;
 
 use crate::error::{Trap, VmError};
-use crate::instruction::{Inst, Instruction};
+use crate::instruction::{Instruction, PackedInstruction};
 use crate::memory::Memory;
 use crate::register::{RegFile, RegId};
 
@@ -106,7 +107,7 @@ use crate::register::{RegFile, RegId};
 const ICACHE_LEN: usize = 1024;
 const EMPTY_ICACHE_ENTRY: ICacheEntry = ICacheEntry {
     addr: u64::MAX,
-    inst: Inst::NOP,
+    inst: PackedInstruction::NOP,
 };
 
 /// What the loop should do after an instruction ran. Nothing in `step` writes
@@ -125,7 +126,7 @@ enum NextStep {
 /// it with a single register load.
 struct ICacheEntry {
     addr: u64,
-    inst: Inst,
+    inst: PackedInstruction,
 }
 
 // Everything is plain unsigned on the CPU, only instructions have signess.
@@ -277,7 +278,7 @@ impl<'a> Cpu<'a> {
         let inst = if self.icache[idx].addr == self.pc {
             self.icache[idx].inst
         } else {
-            let decoded = Inst::from(Instruction::decode(self.fetch_word()?)?);
+            let decoded = PackedInstruction::from(Instruction::decode(self.fetch_word()?)?);
             self.icache[idx] = ICacheEntry {
                 addr: self.pc,
                 inst: decoded,
@@ -591,6 +592,44 @@ impl<'a> Cpu<'a> {
                 let rhs = f64::from_bits(self.registers[inst.rs()]);
                 let res = lhs / rhs;
                 self.registers[inst.rd()] = Self::f64_to_canon_bits(res);
+                Ok(NextStep::Continue)
+            }
+            // cmp rd, rs1, rs2
+            0x69 => {
+                let a = self.registers[inst.rs()];
+                let b = self.registers[inst.rs2()];
+                self.registers[inst.rd()] = match a.cmp(&b) {
+                    Ordering::Less => u64::MAX,
+                    Ordering::Equal => 0,
+                    Ordering::Greater => 1,
+                };
+                Ok(NextStep::Continue)
+            }
+            // cmps rd, rs1, rs2
+            0x6A => {
+                let a = self.register_i64(inst.rs());
+                let b = self.register_i64(inst.rs2());
+                self.registers[inst.rd()] = match a.cmp(&b) {
+                    Ordering::Less => u64::MAX,
+                    Ordering::Equal => 0,
+                    Ordering::Greater => 1,
+                };
+                Ok(NextStep::Continue)
+            }
+            // fcmp rd, rs1, rs2
+            0x6B => {
+                let a = f64::from_bits(self.registers[inst.rs()]);
+                let b = f64::from_bits(self.registers[inst.rs2()]);
+                let ord = if a == b {
+                    Ordering::Equal
+                } else {
+                    a.total_cmp(&b)
+                };
+                self.registers[inst.rd()] = match ord {
+                    Ordering::Less => u64::MAX,
+                    Ordering::Equal => 0,
+                    Ordering::Greater => 1,
+                };
                 Ok(NextStep::Continue)
             }
 

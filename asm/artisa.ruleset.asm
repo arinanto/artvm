@@ -454,7 +454,8 @@
     ;
     ; There is no float immediate and no pseudo-instruction for one: a literal
     ; constant is a #d64 in ROM read with rmd, or bits built up in a register.
-    ; 0x69 is the next free opcode after this block, before the LR ops at 0xE0.
+    ; 0x6C is the next free opcode after the compare block below, before the LR
+    ; ops at 0xE0.
     fcld {rd: reg}, {rs: reg}             => $le(0x5E`8 @ rd @ rs @ 0`14)
     fclsd {rd: reg}, {rs: reg}            => $le(0x5F`8 @ rd @ rs @ 0`14)
     fcdl {rd: reg}, {rs: reg}             => $le(0x60`8 @ rd @ rs @ 0`14)
@@ -466,6 +467,49 @@
     fsub {rd: reg}, {rs: reg}             => $le(0x66`8 @ rd @ rs @ 0`14)
     fmul {rd: reg}, {rs: reg}             => $le(0x67`8 @ rd @ rs @ 0`14)
     fdiv {rd: reg}, {rs: reg}             => $le(0x68`8 @ rd @ rs @ 0`14)
+
+    ; --- Compare (0x69 .. 0x6B) ---
+    ; Two sources and one destination, with both sources left alone: `cmp rd, rs1,
+    ; rs2` reads rs1 and rs2, writes rd, and may name the same register for rd and
+    ; either source -- the VM reads both into locals before it writes anything. The
+    ; word is the mul shape (rd, rs1, rs2, nine unused bits), which is also what feq,
+    ; flt and fle use: three registers, and no room left for anything else.
+    ;
+    ; The result is a full-width -1, 0 or +1 in rd: all sixty-four bits set for
+    ; less, zero for equal, one for greater. -1 is the part that matters, because it
+    ; doubles as a mask -- `cmp r1, r2, r3` then `shrsi r1, #63` leaves all ones
+    ; exactly when r2 < r3 and zero otherwise, which is how a branchless select is
+    ; written with no cmov. +1 rather than a second -1 for greater keeps the three
+    ; outcomes distinguishable, so each has a one-instruction test on the value the
+    ; compare already produced -- jlz for less, jez for equal, jgz for greater --
+    ; instead of needing the comparison twice.
+    ;
+    ; Three mnemonics because signedness is per instruction and this machine has no
+    ; flags: cmp reads the bits as u64, cmps as i64, fcmp as f64. This is the case a
+    ; `sub` plus jlz gets *wrong* rather than merely long -- 0 minus
+    ; 0x8000_0000_0000_0001 wraps to a positive number, and i64::MIN - 1 wraps too,
+    ; so both branch as if the left side were the larger one. Equality was always
+    ; safe under wrapping, which is why these are worth having for the ordering only
+    ; and why the four ported examples never seemed to need them.
+    ;
+    ; No compare-with-immediate, matching the rest of the table: a constant costs an
+    ; ldi into a scratch register, or one register held for the length of a loop.
+    ; None of the three can trap; they answer for every input.
+    ;
+    ; fcmp is the odd one, worth reading its row before trusting it. Float equality
+    ; is tested first, so +0.0 and -0.0 compare equal (0) even though the total
+    ; order separates them; anything else falls through to the host's total_cmp.
+    ; That order is not IEEE's partial order, and the difference lands on
+    ; NaN: flt, fle and feq answer 0 for a NaN against anything, while fcmp answers
+    ; +1, because a positive NaN sorts above +infinity -- and -1 for a NaN whose sign
+    ; bit is set, which puts that one below -infinity. It is also the only float
+    ; instruction that can tell NaNs apart at all: the arithmetic canonicalises to
+    ; 0x7FF8_0000_0000_0000 and the three compares fold their answer to 0, while
+    ; total_cmp orders the raw bits, so two NaN payloads are not equal to fcmp. Read
+    ; `fcmp; jgz` as "greater or unordered" and jlz/jez as false for a NaN.
+    cmp {rd: reg}, {rs1: reg}, {rs2: reg}  => $le(0x69`8 @ rd @ rs1 @ rs2 @ 0`9)
+    cmps {rd: reg}, {rs1: reg}, {rs2: reg} => $le(0x6A`8 @ rd @ rs1 @ rs2 @ 0`9)
+    fcmp {rd: reg}, {rs1: reg}, {rs2: reg} => $le(0x6B`8 @ rd @ rs1 @ rs2 @ 0`9)
 
     ; --- Link Register Ops (0xE0 .. 0xE3) ---
     ; LR is a single 64-bit slot, seeded to 0, written by jlr and jlw with
@@ -530,7 +574,7 @@
     ; IllegalInstruction rather than a silent no-op -- a whole ROM or RAM page of
     ; zeros is a bug, and this machine says so. Every opcode with no mnemonic here
     ; is unassigned for that reason (0x00, 0x09..0x1F, 0x26..0x2F, 0x3B..0x3F,
-    ; 0x42..0x4F, 0x50, 0x69, 0xF4..0xFD): no rule here and no arm in
+    ; 0x42..0x4F, 0x50, 0x6C..0xDF, 0xF4..0xFD): no rule here and no arm in
     ; Instruction::decode, so a word there is IllegalInstruction rather than
     ; something invented.
     rtl => $le(0xF3`8 @ 0`24)

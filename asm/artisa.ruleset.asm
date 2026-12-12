@@ -46,9 +46,13 @@
 ; this file follows the code: no destination, 17-bit count.)
 ;
 ; This file is customasm's copy of the opcode table in src/instruction.rs: same
-; mnemonics, same opcodes, same encoding. When one side changes, the other
-; changes with it -- Instruction::decode() is the referee, and a mismatch turns
-; into a Trap::IllegalInstruction rather than a wrong answer. src/cpu.rs is the
+; mnemonics, same opcodes, same encoding. The numbers themselves are written in
+; src/opcode.rs, one lower-case const per mnemonic, and a test in
+; src/instruction.rs compares the two tables mnemonic by mnemonic -- so a rule
+; whose opcode disagrees with `opcode::<mnemonic>` fails `cargo test` rather
+; than waiting to be noticed. When one side changes, the other changes with it --
+; Instruction::decode() is the referee, and a mismatch turns into a
+; Trap::IllegalInstruction rather than a wrong answer. src/cpu.rs is the
 ; authority on what a word *does*; the comments there and here describe it, and
 ; the code wins if they ever disagree.
 ;

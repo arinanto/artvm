@@ -122,7 +122,9 @@ work the ordering reverses.
 ## Layout
 
 ```
-src/instruction.rs    ISA spec (module docs), Instruction enum, decode
+src/instruction.rs    ISA spec (module docs), Instruction enum, decode, opcode()
+src/opcode.rs         The opcode table: one lower-case const per mnemonic, the only
+                      place an opcode number is written in Rust
 src/cpu.rs            Machine state, NextStep, step, run, indexed_addr, icache, budget, dump
 src/register.rs       RegId and the 32-register file, a no-bounds-check indexer
 src/memory.rs         Region-tagged address space, ROM/RAM/MMIO/random, alignment, bounds

@@ -14,8 +14,12 @@
 //! This module is the ground truth for the encoding. `asm/artisa.ruleset.asm`
 //! is transcribed from it and `Instruction::decode()` is the referee between
 //! the two: a mismatch surfaces as `Trap::IllegalInstruction` at run time, never
-//! as a wrong answer. `src/cpu.rs` is the ground truth for behaviour -- what a
-//! word does rather than how it is spelled.
+//! as a wrong answer. The opcode *numbers* live in [`crate::opcode`], so this
+//! module spells them by name -- `decode` matches `opcode::cmp`, and
+//! `Instruction::opcode` maps the variant back to the same constant -- and the
+//! tests at the bottom of the file compare those constants with the ruleset,
+//! mnemonic by mnemonic. `src/cpu.rs` is the ground truth for behaviour -- what
+//! a word does rather than how it is spelled.
 //!
 //! Registers and memory values are 64-bit (i64/u64); memory is byte-addressable.
 //! Instructions are 32-bit words: an 8-bit opcode and 24 operand bits, filled as
@@ -120,6 +124,7 @@
 //! instead of a register. They are A4 from FUTURE.md §7, landed early, and the
 //! count must still be 0..=63 at run time or the VM traps `IllegalOperand`.
 use crate::error::Trap;
+use crate::opcode as op;
 use crate::register::RegId;
 
 type Imm24 = i32;
@@ -154,14 +159,14 @@ pub enum Instruction {
     // instead of a register. The count must be 0..=63 at run time or the VM
     // traps IllegalOperand -- the assembler will happily encode one that cannot
     // run.
-    ldi(R1Imm19),   // [0x01] Rd = sign-extended immediate
-    addi(R1Imm19),  // [0x02] Rd = Rd wrapping_add immediate
-    subi(R1Imm19),  // [0x03] Rd = Rd wrapping_sub immediate
-    muli(R1Imm19),  // [0x04] Rd = Rd wrapping_mul immediate
-    divi(R1Imm19),  // [0x05] Rd = Rd / immediate, signed; 0 divisor -> 0
-    shli(R1Imm19),  // [0x06] Rd <<= immediate, 0..=63
-    shri(R1Imm19),  // [0x07] Rd >>= immediate, logical
-    shrsi(R1Imm19), // [0x08] Rd >>= immediate, arithmetic
+    ldi(R1Imm19),   // Rd = sign-extended immediate
+    addi(R1Imm19),  // Rd = Rd wrapping_add immediate
+    subi(R1Imm19),  // Rd = Rd wrapping_sub immediate
+    muli(R1Imm19),  // Rd = Rd wrapping_mul immediate
+    divi(R1Imm19),  // Rd = Rd / immediate, signed; 0 divisor -> 0
+    shli(R1Imm19),  // Rd <<= immediate, 0..=63
+    shri(R1Imm19),  // Rd >>= immediate, logical
+    shrsi(R1Imm19), // Rd >>= immediate, arithmetic
 
     // --- Conditional relative jumps (8-bit opcode, 5-bit rs, 19-bit offset) ---
     // The value tested is the one named: jez/jnz test the 64 bits for zero,
@@ -169,16 +174,16 @@ pub enum Instruction {
     // signed WORD count relative to the jump's own address, so the assembler
     // divides by four and -262,144..262,143 words is about +-1 MiB of reach.
     // Untaken is a fall-through; a taken jump is not a Trap.
-    jez(R1Imm19), // [0x20] Jump relative if rs == 0
-    jnz(R1Imm19), // [0x21] Jump relative if rs != 0
-    jgz(R1Imm19), // [0x22] Jump relative if rs > 0, signed
-    jlz(R1Imm19), // [0x23] Jump relative if rs < 0, signed
+    jez(R1Imm19), // Jump relative if rs == 0
+    jnz(R1Imm19), // Jump relative if rs != 0
+    jgz(R1Imm19), // Jump relative if rs > 0, signed
+    jlz(R1Imm19), // Jump relative if rs < 0, signed
 
     // --- Unconditional relative jumps (24-bit word offset) ---
     // Same base and scaling as the four above, with the whole field -- about
     // +-32 MiB. jlw links: it writes PC + 4 into LR before branching.
-    jmp(Imm24), // [0x24] Unconditional jump relative
-    jlw(Imm24), // [0x25] Unconditional jump relative, LR = PC + 4
+    jmp(Imm24), // Unconditional jump relative
+    jlw(Imm24), // Unconditional jump relative, LR = PC + 4
 
     // Memory operations. The first field is the destination for a load and the
     // source for a store; the address is rs, either named by the opcode's
@@ -194,17 +199,17 @@ pub enum Instruction {
     // the opcode, so the matching alignment is the programmer's to keep. In
     // post and pre the register is written before the access is attempted, so a
     // fault leaves it already moved; offset is the exception.
-    rmb(R1R2PreWbImm12),  // [0x30] Rd = mem[rs] byte, zero-extended
-    rmbs(R1R2PreWbImm12), // [0x31] Rd = mem[rs] byte, sign-extended
-    rmh(R1R2PreWbImm12),  // [0x32] Rd = mem[rs] half, zero-extended
-    rmhs(R1R2PreWbImm12), // [0x33] Rd = mem[rs] half, sign-extended
-    rmw(R1R2PreWbImm12),  // [0x34] Rd = mem[rs] word, zero-extended
-    rmws(R1R2PreWbImm12), // [0x35] Rd = mem[rs] word, sign-extended
-    rmd(R1R2PreWbImm12),  // [0x36] Rd = mem[rs] double
-    wmb(R1R2PreWbImm12),  // [0x37] mem[rs] = low 8 bits of src
-    wmh(R1R2PreWbImm12),  // [0x38] mem[rs] = low 16 bits of src
-    wmw(R1R2PreWbImm12),  // [0x39] mem[rs] = low 32 bits of src
-    wmd(R1R2PreWbImm12),  // [0x3A] mem[rs] = src (double)
+    rmb(R1R2PreWbImm12),  // Rd = mem[rs] byte, zero-extended
+    rmbs(R1R2PreWbImm12), // Rd = mem[rs] byte, sign-extended
+    rmh(R1R2PreWbImm12),  // Rd = mem[rs] half, zero-extended
+    rmhs(R1R2PreWbImm12), // Rd = mem[rs] half, sign-extended
+    rmw(R1R2PreWbImm12),  // Rd = mem[rs] word, zero-extended
+    rmws(R1R2PreWbImm12), // Rd = mem[rs] word, sign-extended
+    rmd(R1R2PreWbImm12),  // Rd = mem[rs] double
+    wmb(R1R2PreWbImm12),  // mem[rs] = low 8 bits of src
+    wmh(R1R2PreWbImm12),  // mem[rs] = low 16 bits of src
+    wmw(R1R2PreWbImm12),  // mem[rs] = low 32 bits of src
+    wmd(R1R2PreWbImm12),  // mem[rs] = src (double)
 
     // Register-based control flow. The target is read out of rs, so no register
     // is consumed and a call can carry its arguments through untouched. jlr
@@ -212,8 +217,8 @@ pub enum Instruction {
     // complaint, which is why a routine entered this way that calls again has to
     // save LR first; jtr links nothing at all. Nothing checks the target: an
     // unaligned, unmapped or non-executable one is the next fetch's problem.
-    jtr(R1), // [0x40] Jump to the byte address in rs
-    jlr(R1), // [0x41] Jump to the byte address in rs, LR = PC + 4
+    jtr(R1), // Jump to the byte address in rs
+    jlr(R1), // Jump to the byte address in rs, LR = PC + 4
 
     // --- Register ALU & transfer (8-bit opcode, rd, rs, 14 free bits) ---
     // Two-address in the register file: `add rd, rs` is rd += rs, and rd == rs
@@ -225,15 +230,15 @@ pub enum Instruction {
     // (the u32 conversion and checked_shl both refuse; a value with the top bit
     // set is not masked down to six bits). shl is logical left, shr fills with
     // zeros, shrs replicates the sign bit.
-    mov(R1R2),  // [0x51] Rd = Rs
-    and(R1R2),  // [0x52] Rd &= Rs
-    or(R1R2),   // [0x53] Rd |= Rs
-    xor(R1R2),  // [0x54] Rd ^= Rs
-    shl(R1R2),  // [0x55] Rd <<= Rs, 0..=63
-    shr(R1R2),  // [0x56] Rd >>= Rs, logical
-    shrs(R1R2), // [0x57] Rd >>= Rs, arithmetic
-    add(R1R2),  // [0x58] Rd = Rd wrapping_add Rs
-    sub(R1R2),  // [0x59] Rd = Rd wrapping_sub Rs
+    mov(R1R2),  // Rd = Rs
+    and(R1R2),  // Rd &= Rs
+    or(R1R2),   // Rd |= Rs
+    xor(R1R2),  // Rd ^= Rs
+    shl(R1R2),  // Rd <<= Rs, 0..=63
+    shr(R1R2),  // Rd >>= Rs, logical
+    shrs(R1R2), // Rd >>= Rs, arithmetic
+    add(R1R2),  // Rd = Rd wrapping_add Rs
+    sub(R1R2),  // Rd = Rd wrapping_sub Rs
 
     // --- Multiply & divide (8-bit opcode, rd, rs1, rs2, 9 free bits) ---
     // The only three-register shape, because these produce two values: rd gets
@@ -250,12 +255,12 @@ pub enum Instruction {
     // traps nothing: rd and rs2 both become 0, which divi does to its single
     // destination. divs uses i64 wrapping_div/wrapping_rem, so it truncates
     // toward zero and `i64::MIN / -1` wraps.
-    mul(R1R2R3),  // [0x5A] Unsigned multiply (low -> rd, high -> rs2)
-    muls(R1R2R3), // [0x5B] Signed multiply (low -> rd, high -> rs2)
-    div(R1R2R3),  // [0x5C] Unsigned divide (quotient -> rd, remainder -> rs2)
-    divs(R1R2R3), // [0x5D] Signed divide (quotient -> rd, remainder -> rs2)
+    mul(R1R2R3),  // Unsigned multiply (low -> rd, high -> rs2)
+    muls(R1R2R3), // Signed multiply (low -> rd, high -> rs2)
+    div(R1R2R3),  // Unsigned divide (quotient -> rd, remainder -> rs2)
+    divs(R1R2R3), // Signed divide (quotient -> rd, remainder -> rs2)
 
-    // --- Floating point (f64 only, 0x5E .. 0x68) ---
+    // --- Floating point (f64 only) ---
     // A float is not a new storage class: it is an f64 bit pattern in one of
     // the same 64-bit registers, and `f64::from_bits`/`to_bits` is the whole of
     // the conversion between the two views. There is no FP register file, no
@@ -278,48 +283,59 @@ pub enum Instruction {
     //
     // Arithmetic rounds to nearest, ties to even, with no way to ask otherwise.
     // A NaN result is written in one canonical pattern instead of carrying a
-    // payload, so NaN payloads are not observable and a hand-written NaN does
-    // not survive an operation. Comparisons follow IEEE: NaN compares false
-    // against everything, itself included, and only 1/0 is produced -- no
-    // unordered result and no fne/fge. fdiv by zero yields +/-infinity (NaN for
-    // 0/0), unlike the integer divi, which yields 0.
-    fcld(R1R2),   // [0x5E] Rd = f64(unsigned rs)
-    fclsd(R1R2),  // [0x5F] Rd = f64(signed rs)
-    fcdl(R1R2),   // [0x60] Rd = u64(f64 bits in rs), truncated, saturating
-    fcdls(R1R2),  // [0x61] Rd = i64(f64 bits in rs), truncated, saturating
-    feq(R1R2R3),  // [0x62] Rd = (f64(rs1) == f64(rs2)) as 1/0
-    flt(R1R2R3),  // [0x63] Rd = (f64(rs1) <  f64(rs2)) as 1/0
-    fle(R1R2R3),  // [0x64] Rd = (f64(rs1) <= f64(rs2)) as 1/0
-    fadd(R1R2),   // [0x65] Rd = f64(rd) + f64(rs)
-    fsub(R1R2),   // [0x66] Rd = f64(rd) - f64(rs)
-    fmul(R1R2),   // [0x67] Rd = f64(rd) * f64(rs)
-    fdiv(R1R2),   // [0x68] Rd = f64(rd) / f64(rs)
-    cmp(R1R2R3),  // [0x69] (u64) rd = -1 if rs1 < rs2; rd =  0 if rs1 == rs2; rd =  1 if rs1 > rs2
-    cmps(R1R2R3), // [0x6A] (i64) rd = -1 if rs1 < rs2; rd =  0 if rs1 == rs2; rd =  1 if rs1 > rs2
-    fcmp(R1R2R3), // [0x6B] (f64) rd = -1 if rs1 < rs2; rd =  0 if rs1 == rs2; rd =  1 if rs1 > rs2
+    // payload, so a NaN payload is not observable in an arithmetic result and a
+    // hand-written NaN does not survive one. feq/flt/fle follow IEEE: NaN
+    // compares false against everything, itself included, and only 1/0 is
+    // produced -- no unordered result and no fne/fge. fdiv by zero yields
+    // +/-infinity (NaN for 0/0), unlike the integer divi, which yields 0.
+    fcld(R1R2),  // Rd = f64(unsigned rs)
+    fclsd(R1R2), // Rd = f64(signed rs)
+    fcdl(R1R2),  // Rd = u64(f64 bits in rs), truncated, saturating
+    fcdls(R1R2), // Rd = i64(f64 bits in rs), truncated, saturating
+    feq(R1R2R3), // Rd = (f64(rs1) == f64(rs2)) as 1/0
+    flt(R1R2R3), // Rd = (f64(rs1) <  f64(rs2)) as 1/0
+    fle(R1R2R3), // Rd = (f64(rs1) <= f64(rs2)) as 1/0
+    fadd(R1R2),  // Rd = f64(rd) + f64(rs)
+    fsub(R1R2),  // Rd = f64(rd) - f64(rs)
+    fmul(R1R2),  // Rd = f64(rd) * f64(rs)
+    fdiv(R1R2),  // Rd = f64(rd) / f64(rs)
+    // --- Compare ---
+    // The same word shape as feq and the two-result multiplies: two sources read
+    // and left alone, rd written, aliasing legal. The result is a full-width
+    // -1, 0 or +1, so less, equal and greater each get a one-instruction test on
+    // the value the compare produced, and -1 doubles as a mask for a branchless
+    // select. cmp reads the bits as u64, cmps as i64 and fcmp as f64.
+    //
+    // fcmp is the exception to the IEEE paragraph above. It tests float
+    // equality first, so +/-0.0 fold to 0, and orders by `total_cmp` otherwise:
+    // a positive NaN sorts above +infinity and one with the sign bit set below
+    // -infinity. It is the one float instruction a NaN payload is visible to.
+    cmp(R1R2R3),  // Rd = -1/0/+1 as u64(rs1) <=> u64(rs2)
+    cmps(R1R2R3), // Rd = -1/0/+1 as i64(rs1) <=> i64(rs2)
+    fcmp(R1R2R3), // Rd = -1/0/+1 as f64(rs1) <=> f64(rs2), NaN sorts last
 
     // LR specific ops. rlr/wlr take {rs, pre, wb, imm17} and adjust rs the same
     // way the memory ops do; they have no destination field because LR is the
     // destination, which is why they keep all 17 bits of the byte count.
-    llr(R1),           // [0xE0] LR = rs
-    slr(R1),           // [0xE1] Rd = LR
-    rlr(R1PreWbImm17), // [0xE2] LR = mem[rs], with the same three modes
-    wlr(R1PreWbImm17), // [0xE3] mem[rs] = LR, with the same three modes
+    llr(R1),           // LR = rs
+    slr(R1),           // Rd = LR
+    rlr(R1PreWbImm17), // LR = mem[rs], with the same three modes
+    wlr(R1PreWbImm17), // mem[rs] = LR, with the same three modes
 
     // Single register (8-bit opcode, rd, 19 free bits). Each writes rd and
     // reads nothing, except lpc which reads PC.
-    zero(R1), // [0xF0] Rd = 0
-    not(R1),  // [0xF1] Rd = !Rd
-    lpc(R1),  // [0xF2] Rd = address of this lpc (PC while it executes)
+    zero(R1), // Rd = 0
+    not(R1),  // Rd = !Rd
+    lpc(R1),  // Rd = address of this lpc (PC while it executes)
 
     // --- Zero-operand (the word is the opcode alone) ---
     // rtl is the only return and the only branch that can fail as a branch; the
     // module docs cover what it tests and what LR holding 0 means. nop is one
     // word of PC and nothing else. hlt stops the run and lets PC fall through
     // one word, which is why a dump ends just past the halt.
-    rtl, // [0xF3] Jump to LR and clear it; LR == 0 traps JumpLinkEmpty
-    nop, // [0xFE] PC += 4 and nothing else
-    hlt, // [0xFF] Halt
+    rtl, // Jump to LR and clear it; LR == 0 traps JumpLinkEmpty
+    nop, // PC += 4 and nothing else
+    hlt, // Halt
 }
 
 impl Instruction {
@@ -392,6 +408,80 @@ impl Instruction {
         (r1, r2, pre, writeback, imm12)
     }
 
+    /// The opcode of this variant, read from `opcode` so that no number is
+    /// written twice in the crate. `PackedInstruction::from` is the only
+    /// caller and runs once per icache fill; the hot path matches
+    /// `PackedInstruction::op` instead, which is a shift on the packed word.
+    #[inline]
+    pub fn opcode(&self) -> u8 {
+        match self {
+            Self::ldi(_) => op::ldi,
+            Self::addi(_) => op::addi,
+            Self::subi(_) => op::subi,
+            Self::muli(_) => op::muli,
+            Self::divi(_) => op::divi,
+            Self::shli(_) => op::shli,
+            Self::shri(_) => op::shri,
+            Self::shrsi(_) => op::shrsi,
+            Self::jez(_) => op::jez,
+            Self::jnz(_) => op::jnz,
+            Self::jgz(_) => op::jgz,
+            Self::jlz(_) => op::jlz,
+            Self::jmp(_) => op::jmp,
+            Self::jlw(_) => op::jlw,
+            Self::rmb(_) => op::rmb,
+            Self::rmbs(_) => op::rmbs,
+            Self::rmh(_) => op::rmh,
+            Self::rmhs(_) => op::rmhs,
+            Self::rmw(_) => op::rmw,
+            Self::rmws(_) => op::rmws,
+            Self::rmd(_) => op::rmd,
+            Self::wmb(_) => op::wmb,
+            Self::wmh(_) => op::wmh,
+            Self::wmw(_) => op::wmw,
+            Self::wmd(_) => op::wmd,
+            Self::jtr(_) => op::jtr,
+            Self::jlr(_) => op::jlr,
+            Self::mov(_) => op::mov,
+            Self::and(_) => op::and,
+            Self::or(_) => op::or,
+            Self::xor(_) => op::xor,
+            Self::shl(_) => op::shl,
+            Self::shr(_) => op::shr,
+            Self::shrs(_) => op::shrs,
+            Self::add(_) => op::add,
+            Self::sub(_) => op::sub,
+            Self::mul(_) => op::mul,
+            Self::muls(_) => op::muls,
+            Self::div(_) => op::div,
+            Self::divs(_) => op::divs,
+            Self::fcld(_) => op::fcld,
+            Self::fclsd(_) => op::fclsd,
+            Self::fcdl(_) => op::fcdl,
+            Self::fcdls(_) => op::fcdls,
+            Self::feq(_) => op::feq,
+            Self::flt(_) => op::flt,
+            Self::fle(_) => op::fle,
+            Self::fadd(_) => op::fadd,
+            Self::fsub(_) => op::fsub,
+            Self::fmul(_) => op::fmul,
+            Self::fdiv(_) => op::fdiv,
+            Self::cmp(_) => op::cmp,
+            Self::cmps(_) => op::cmps,
+            Self::fcmp(_) => op::fcmp,
+            Self::llr(_) => op::llr,
+            Self::slr(_) => op::slr,
+            Self::rlr(_) => op::rlr,
+            Self::wlr(_) => op::wlr,
+            Self::zero(_) => op::zero,
+            Self::not(_) => op::not,
+            Self::lpc(_) => op::lpc,
+            Self::rtl => op::rtl,
+            Self::nop => op::nop,
+            Self::hlt => op::hlt,
+        }
+    }
+
     /// Decodes a raw 32-bit word from memory into an Instruction.
     #[inline]
     pub fn decode(word: u32) -> Result<Self, Trap> {
@@ -400,84 +490,84 @@ impl Instruction {
 
         match opcode {
             // --- Immediate ALU (8-bit opcode, rd, 19-bit immediate) ---
-            0x01 => Ok(Self::ldi(Self::decode_r1_imm19(word))),
-            0x02 => Ok(Self::addi(Self::decode_r1_imm19(word))),
-            0x03 => Ok(Self::subi(Self::decode_r1_imm19(word))),
-            0x04 => Ok(Self::muli(Self::decode_r1_imm19(word))),
-            0x05 => Ok(Self::divi(Self::decode_r1_imm19(word))),
-            0x06 => Ok(Self::shli(Self::decode_r1_imm19(word))),
-            0x07 => Ok(Self::shri(Self::decode_r1_imm19(word))),
-            0x08 => Ok(Self::shrsi(Self::decode_r1_imm19(word))),
+            op::ldi => Ok(Self::ldi(Self::decode_r1_imm19(word))),
+            op::addi => Ok(Self::addi(Self::decode_r1_imm19(word))),
+            op::subi => Ok(Self::subi(Self::decode_r1_imm19(word))),
+            op::muli => Ok(Self::muli(Self::decode_r1_imm19(word))),
+            op::divi => Ok(Self::divi(Self::decode_r1_imm19(word))),
+            op::shli => Ok(Self::shli(Self::decode_r1_imm19(word))),
+            op::shri => Ok(Self::shri(Self::decode_r1_imm19(word))),
+            op::shrsi => Ok(Self::shrsi(Self::decode_r1_imm19(word))),
 
             // --- Conditional jumps (8-bit opcode, rs, 19-bit word offset) ---
-            0x20 => Ok(Self::jez(Self::decode_r1_imm19(word))),
-            0x21 => Ok(Self::jnz(Self::decode_r1_imm19(word))),
-            0x22 => Ok(Self::jgz(Self::decode_r1_imm19(word))),
-            0x23 => Ok(Self::jlz(Self::decode_r1_imm19(word))),
-            0x24 => Ok(Self::jmp(Self::decode_imm24(word))),
-            0x25 => Ok(Self::jlw(Self::decode_imm24(word))),
+            op::jez => Ok(Self::jez(Self::decode_r1_imm19(word))),
+            op::jnz => Ok(Self::jnz(Self::decode_r1_imm19(word))),
+            op::jgz => Ok(Self::jgz(Self::decode_r1_imm19(word))),
+            op::jlz => Ok(Self::jlz(Self::decode_r1_imm19(word))),
+            op::jmp => Ok(Self::jmp(Self::decode_imm24(word))),
+            op::jlw => Ok(Self::jlw(Self::decode_imm24(word))),
 
             // --- Memory operations (8-bit opcode, rd/src, rs, pre, wb, 12-bit imm) ---
-            0x30 => Ok(Self::rmb(Self::decode_r1r2_pre_wb_imm12(word))),
-            0x31 => Ok(Self::rmbs(Self::decode_r1r2_pre_wb_imm12(word))),
-            0x32 => Ok(Self::rmh(Self::decode_r1r2_pre_wb_imm12(word))),
-            0x33 => Ok(Self::rmhs(Self::decode_r1r2_pre_wb_imm12(word))),
-            0x34 => Ok(Self::rmw(Self::decode_r1r2_pre_wb_imm12(word))),
-            0x35 => Ok(Self::rmws(Self::decode_r1r2_pre_wb_imm12(word))),
-            0x36 => Ok(Self::rmd(Self::decode_r1r2_pre_wb_imm12(word))),
-            0x37 => Ok(Self::wmb(Self::decode_r1r2_pre_wb_imm12(word))),
-            0x38 => Ok(Self::wmh(Self::decode_r1r2_pre_wb_imm12(word))),
-            0x39 => Ok(Self::wmw(Self::decode_r1r2_pre_wb_imm12(word))),
-            0x3A => Ok(Self::wmd(Self::decode_r1r2_pre_wb_imm12(word))),
+            op::rmb => Ok(Self::rmb(Self::decode_r1r2_pre_wb_imm12(word))),
+            op::rmbs => Ok(Self::rmbs(Self::decode_r1r2_pre_wb_imm12(word))),
+            op::rmh => Ok(Self::rmh(Self::decode_r1r2_pre_wb_imm12(word))),
+            op::rmhs => Ok(Self::rmhs(Self::decode_r1r2_pre_wb_imm12(word))),
+            op::rmw => Ok(Self::rmw(Self::decode_r1r2_pre_wb_imm12(word))),
+            op::rmws => Ok(Self::rmws(Self::decode_r1r2_pre_wb_imm12(word))),
+            op::rmd => Ok(Self::rmd(Self::decode_r1r2_pre_wb_imm12(word))),
+            op::wmb => Ok(Self::wmb(Self::decode_r1r2_pre_wb_imm12(word))),
+            op::wmh => Ok(Self::wmh(Self::decode_r1r2_pre_wb_imm12(word))),
+            op::wmw => Ok(Self::wmw(Self::decode_r1r2_pre_wb_imm12(word))),
+            op::wmd => Ok(Self::wmd(Self::decode_r1r2_pre_wb_imm12(word))),
 
             // Register-based control flow (reads a register, writes none but LR)
-            0x40 => Ok(Self::jtr(Self::decode_r1(word))),
-            0x41 => Ok(Self::jlr(Self::decode_r1(word))),
+            op::jtr => Ok(Self::jtr(Self::decode_r1(word))),
+            op::jlr => Ok(Self::jlr(Self::decode_r1(word))),
 
             // --- Register ALU (rd, rs; the two-result ops add rs2) ---
-            0x51 => Ok(Self::mov(Self::decode_r1r2(word))),
-            0x52 => Ok(Self::and(Self::decode_r1r2(word))),
-            0x53 => Ok(Self::or(Self::decode_r1r2(word))),
-            0x54 => Ok(Self::xor(Self::decode_r1r2(word))),
-            0x55 => Ok(Self::shl(Self::decode_r1r2(word))),
-            0x56 => Ok(Self::shr(Self::decode_r1r2(word))),
-            0x57 => Ok(Self::shrs(Self::decode_r1r2(word))),
-            0x58 => Ok(Self::add(Self::decode_r1r2(word))),
-            0x59 => Ok(Self::sub(Self::decode_r1r2(word))),
-            0x5A => Ok(Self::mul(Self::decode_r1r2r3(word))),
-            0x5B => Ok(Self::muls(Self::decode_r1r2r3(word))),
-            0x5C => Ok(Self::div(Self::decode_r1r2r3(word))),
-            0x5D => Ok(Self::divs(Self::decode_r1r2r3(word))),
-            0x5E => Ok(Self::fcld(Self::decode_r1r2(word))),
-            0x5F => Ok(Self::fclsd(Self::decode_r1r2(word))),
-            0x60 => Ok(Self::fcdl(Self::decode_r1r2(word))),
-            0x61 => Ok(Self::fcdls(Self::decode_r1r2(word))),
-            0x62 => Ok(Self::feq(Self::decode_r1r2r3(word))),
-            0x63 => Ok(Self::flt(Self::decode_r1r2r3(word))),
-            0x64 => Ok(Self::fle(Self::decode_r1r2r3(word))),
-            0x65 => Ok(Self::fadd(Self::decode_r1r2(word))),
-            0x66 => Ok(Self::fsub(Self::decode_r1r2(word))),
-            0x67 => Ok(Self::fmul(Self::decode_r1r2(word))),
-            0x68 => Ok(Self::fdiv(Self::decode_r1r2(word))),
-            0x69 => Ok(Self::cmp(Self::decode_r1r2r3(word))),
-            0x6A => Ok(Self::cmps(Self::decode_r1r2r3(word))),
-            0x6B => Ok(Self::fcmp(Self::decode_r1r2r3(word))),
+            op::mov => Ok(Self::mov(Self::decode_r1r2(word))),
+            op::and => Ok(Self::and(Self::decode_r1r2(word))),
+            op::or => Ok(Self::or(Self::decode_r1r2(word))),
+            op::xor => Ok(Self::xor(Self::decode_r1r2(word))),
+            op::shl => Ok(Self::shl(Self::decode_r1r2(word))),
+            op::shr => Ok(Self::shr(Self::decode_r1r2(word))),
+            op::shrs => Ok(Self::shrs(Self::decode_r1r2(word))),
+            op::add => Ok(Self::add(Self::decode_r1r2(word))),
+            op::sub => Ok(Self::sub(Self::decode_r1r2(word))),
+            op::mul => Ok(Self::mul(Self::decode_r1r2r3(word))),
+            op::muls => Ok(Self::muls(Self::decode_r1r2r3(word))),
+            op::div => Ok(Self::div(Self::decode_r1r2r3(word))),
+            op::divs => Ok(Self::divs(Self::decode_r1r2r3(word))),
+            op::fcld => Ok(Self::fcld(Self::decode_r1r2(word))),
+            op::fclsd => Ok(Self::fclsd(Self::decode_r1r2(word))),
+            op::fcdl => Ok(Self::fcdl(Self::decode_r1r2(word))),
+            op::fcdls => Ok(Self::fcdls(Self::decode_r1r2(word))),
+            op::feq => Ok(Self::feq(Self::decode_r1r2r3(word))),
+            op::flt => Ok(Self::flt(Self::decode_r1r2r3(word))),
+            op::fle => Ok(Self::fle(Self::decode_r1r2r3(word))),
+            op::fadd => Ok(Self::fadd(Self::decode_r1r2(word))),
+            op::fsub => Ok(Self::fsub(Self::decode_r1r2(word))),
+            op::fmul => Ok(Self::fmul(Self::decode_r1r2(word))),
+            op::fdiv => Ok(Self::fdiv(Self::decode_r1r2(word))),
+            op::cmp => Ok(Self::cmp(Self::decode_r1r2r3(word))),
+            op::cmps => Ok(Self::cmps(Self::decode_r1r2r3(word))),
+            op::fcmp => Ok(Self::fcmp(Self::decode_r1r2r3(word))),
 
             // LR specific ops
-            0xE0 => Ok(Self::llr(Self::decode_r1(word))),
-            0xE1 => Ok(Self::slr(Self::decode_r1(word))),
-            0xE2 => Ok(Self::rlr(Self::decode_r1_pre_wb_imm17(word))),
-            0xE3 => Ok(Self::wlr(Self::decode_r1_pre_wb_imm17(word))),
+            op::llr => Ok(Self::llr(Self::decode_r1(word))),
+            op::slr => Ok(Self::slr(Self::decode_r1(word))),
+            op::rlr => Ok(Self::rlr(Self::decode_r1_pre_wb_imm17(word))),
+            op::wlr => Ok(Self::wlr(Self::decode_r1_pre_wb_imm17(word))),
 
             // Single register
-            0xF0 => Ok(Self::zero(Self::decode_r1(word))),
-            0xF1 => Ok(Self::not(Self::decode_r1(word))),
-            0xF2 => Ok(Self::lpc(Self::decode_r1(word))),
+            op::zero => Ok(Self::zero(Self::decode_r1(word))),
+            op::not => Ok(Self::not(Self::decode_r1(word))),
+            op::lpc => Ok(Self::lpc(Self::decode_r1(word))),
 
             // --- Zero-Operand ---
-            0xF3 => Ok(Self::rtl),
-            0xFE => Ok(Self::nop),
-            0xFF => Ok(Self::hlt),
+            op::rtl => Ok(Self::rtl),
+            op::nop => Ok(Self::nop),
+            op::hlt => Ok(Self::hlt),
 
             // Fallback for unimplemented or invalid opcodes
             _ => Err(Trap::IllegalInstruction),
@@ -525,7 +615,7 @@ const R0: RegId = RegId::new(0);
 pub(crate) struct PackedInstruction(u64);
 
 impl PackedInstruction {
-    pub const NOP: PackedInstruction = PackedInstruction(0xFEu64 << OP_SHIFT);
+    pub const NOP: PackedInstruction = PackedInstruction((op::nop as u64) << OP_SHIFT);
 
     // --- constructors, used once per icache fill ---
 
@@ -620,113 +710,186 @@ impl PackedInstruction {
 }
 
 /// Conversion from the semantic type. Runs once per icache fill; the opcode is
-/// recovered from the variant, which is the one place the two types meet.
+/// recovered from the variant through `Instruction::opcode`, which reads it out
+/// of `opcode`, so the arms below carry the operand shape and nothing else.
 impl From<Instruction> for PackedInstruction {
     fn from(i: Instruction) -> Self {
         use Instruction::*;
+        let op = i.opcode();
         match i {
             // Immediate ALU: rd, imm19
-            ldi((rd, imm)) => PackedInstruction::i(0x01, rd, imm),
-            addi((rd, imm)) => PackedInstruction::i(0x02, rd, imm),
-            subi((rd, imm)) => PackedInstruction::i(0x03, rd, imm),
-            muli((rd, imm)) => PackedInstruction::i(0x04, rd, imm),
-            divi((rd, imm)) => PackedInstruction::i(0x05, rd, imm),
-            shli((rd, imm)) => PackedInstruction::i(0x06, rd, imm),
-            shri((rd, imm)) => PackedInstruction::i(0x07, rd, imm),
-            shrsi((rd, imm)) => PackedInstruction::i(0x08, rd, imm),
+            ldi((rd, imm)) => PackedInstruction::i(op, rd, imm),
+            addi((rd, imm)) => PackedInstruction::i(op, rd, imm),
+            subi((rd, imm)) => PackedInstruction::i(op, rd, imm),
+            muli((rd, imm)) => PackedInstruction::i(op, rd, imm),
+            divi((rd, imm)) => PackedInstruction::i(op, rd, imm),
+            shli((rd, imm)) => PackedInstruction::i(op, rd, imm),
+            shri((rd, imm)) => PackedInstruction::i(op, rd, imm),
+            shrsi((rd, imm)) => PackedInstruction::i(op, rd, imm),
 
             // Conditional jumps: register in the r1 field, imm19 word offset
-            jez((rd, imm)) => PackedInstruction::i(0x20, rd, imm),
-            jnz((rd, imm)) => PackedInstruction::i(0x21, rd, imm),
-            jgz((rd, imm)) => PackedInstruction::i(0x22, rd, imm),
-            jlz((rd, imm)) => PackedInstruction::i(0x23, rd, imm),
-            jmp(imm) => PackedInstruction::i(0x24, R0, imm),
-            jlw(imm) => PackedInstruction::i(0x25, R0, imm),
+            jez((rd, imm)) => PackedInstruction::i(op, rd, imm),
+            jnz((rd, imm)) => PackedInstruction::i(op, rd, imm),
+            jgz((rd, imm)) => PackedInstruction::i(op, rd, imm),
+            jlz((rd, imm)) => PackedInstruction::i(op, rd, imm),
+            jmp(imm) => PackedInstruction::i(op, R0, imm),
+            jlw(imm) => PackedInstruction::i(op, R0, imm),
 
             // Memory: rd/src, rs, pre, wb, imm12
-            rmb((rd, rs, pre, wb, imm)) => {
-                PackedInstruction::mem(0x30, rd, rs, pre, wb, imm as i32)
-            }
-            rmbs((rd, rs, pre, wb, imm)) => {
-                PackedInstruction::mem(0x31, rd, rs, pre, wb, imm as i32)
-            }
-            rmh((rd, rs, pre, wb, imm)) => {
-                PackedInstruction::mem(0x32, rd, rs, pre, wb, imm as i32)
-            }
-            rmhs((rd, rs, pre, wb, imm)) => {
-                PackedInstruction::mem(0x33, rd, rs, pre, wb, imm as i32)
-            }
-            rmw((rd, rs, pre, wb, imm)) => {
-                PackedInstruction::mem(0x34, rd, rs, pre, wb, imm as i32)
-            }
-            rmws((rd, rs, pre, wb, imm)) => {
-                PackedInstruction::mem(0x35, rd, rs, pre, wb, imm as i32)
-            }
-            rmd((rd, rs, pre, wb, imm)) => {
-                PackedInstruction::mem(0x36, rd, rs, pre, wb, imm as i32)
-            }
-            wmb((rd, rs, pre, wb, imm)) => {
-                PackedInstruction::mem(0x37, rd, rs, pre, wb, imm as i32)
-            }
-            wmh((rd, rs, pre, wb, imm)) => {
-                PackedInstruction::mem(0x38, rd, rs, pre, wb, imm as i32)
-            }
-            wmw((rd, rs, pre, wb, imm)) => {
-                PackedInstruction::mem(0x39, rd, rs, pre, wb, imm as i32)
-            }
-            wmd((rd, rs, pre, wb, imm)) => {
-                PackedInstruction::mem(0x3A, rd, rs, pre, wb, imm as i32)
-            }
+            rmb((rd, rs, pre, wb, imm)) => PackedInstruction::mem(op, rd, rs, pre, wb, imm as i32),
+            rmbs((rd, rs, pre, wb, imm)) => PackedInstruction::mem(op, rd, rs, pre, wb, imm as i32),
+            rmh((rd, rs, pre, wb, imm)) => PackedInstruction::mem(op, rd, rs, pre, wb, imm as i32),
+            rmhs((rd, rs, pre, wb, imm)) => PackedInstruction::mem(op, rd, rs, pre, wb, imm as i32),
+            rmw((rd, rs, pre, wb, imm)) => PackedInstruction::mem(op, rd, rs, pre, wb, imm as i32),
+            rmws((rd, rs, pre, wb, imm)) => PackedInstruction::mem(op, rd, rs, pre, wb, imm as i32),
+            rmd((rd, rs, pre, wb, imm)) => PackedInstruction::mem(op, rd, rs, pre, wb, imm as i32),
+            wmb((rd, rs, pre, wb, imm)) => PackedInstruction::mem(op, rd, rs, pre, wb, imm as i32),
+            wmh((rd, rs, pre, wb, imm)) => PackedInstruction::mem(op, rd, rs, pre, wb, imm as i32),
+            wmw((rd, rs, pre, wb, imm)) => PackedInstruction::mem(op, rd, rs, pre, wb, imm as i32),
+            wmd((rd, rs, pre, wb, imm)) => PackedInstruction::mem(op, rd, rs, pre, wb, imm as i32),
 
             // Register-based control flow
-            jtr(rd) => PackedInstruction::r(0x40, rd),
-            jlr(rd) => PackedInstruction::r(0x41, rd),
+            jtr(rd) => PackedInstruction::r(op, rd),
+            jlr(rd) => PackedInstruction::r(op, rd),
 
             // Register ALU: rd, rs
-            mov((rd, rs)) => PackedInstruction::rr(0x51, rd, rs),
-            and((rd, rs)) => PackedInstruction::rr(0x52, rd, rs),
-            or((rd, rs)) => PackedInstruction::rr(0x53, rd, rs),
-            xor((rd, rs)) => PackedInstruction::rr(0x54, rd, rs),
-            shl((rd, rs)) => PackedInstruction::rr(0x55, rd, rs),
-            shr((rd, rs)) => PackedInstruction::rr(0x56, rd, rs),
-            shrs((rd, rs)) => PackedInstruction::rr(0x57, rd, rs),
-            add((rd, rs)) => PackedInstruction::rr(0x58, rd, rs),
-            sub((rd, rs)) => PackedInstruction::rr(0x59, rd, rs),
+            mov((rd, rs)) => PackedInstruction::rr(op, rd, rs),
+            and((rd, rs)) => PackedInstruction::rr(op, rd, rs),
+            or((rd, rs)) => PackedInstruction::rr(op, rd, rs),
+            xor((rd, rs)) => PackedInstruction::rr(op, rd, rs),
+            shl((rd, rs)) => PackedInstruction::rr(op, rd, rs),
+            shr((rd, rs)) => PackedInstruction::rr(op, rd, rs),
+            shrs((rd, rs)) => PackedInstruction::rr(op, rd, rs),
+            add((rd, rs)) => PackedInstruction::rr(op, rd, rs),
+            sub((rd, rs)) => PackedInstruction::rr(op, rd, rs),
             // two-result ops: rd, rs, rs2
-            mul((rd, rs, rs2)) => PackedInstruction::rrr(0x5A, rd, rs, rs2),
-            muls((rd, rs, rs2)) => PackedInstruction::rrr(0x5B, rd, rs, rs2),
-            div((rd, rs, rs2)) => PackedInstruction::rrr(0x5C, rd, rs, rs2),
-            divs((rd, rs, rs2)) => PackedInstruction::rrr(0x5D, rd, rs, rs2),
-            fcld((rd, rs)) => PackedInstruction::rr(0x5E, rd, rs),
-            fclsd((rd, rs)) => PackedInstruction::rr(0x5F, rd, rs),
-            fcdl((rd, rs)) => PackedInstruction::rr(0x60, rd, rs),
-            fcdls((rd, rs)) => PackedInstruction::rr(0x61, rd, rs),
-            feq((rd, rs, rs2)) => PackedInstruction::rrr(0x62, rd, rs, rs2),
-            flt((rd, rs, rs2)) => PackedInstruction::rrr(0x63, rd, rs, rs2),
-            fle((rd, rs, rs2)) => PackedInstruction::rrr(0x64, rd, rs, rs2),
-            fadd((rd, rs)) => PackedInstruction::rr(0x65, rd, rs),
-            fsub((rd, rs)) => PackedInstruction::rr(0x66, rd, rs),
-            fmul((rd, rs)) => PackedInstruction::rr(0x67, rd, rs),
-            fdiv((rd, rs)) => PackedInstruction::rr(0x68, rd, rs),
-            cmp((rd, rs, rs2)) => PackedInstruction::rrr(0x69, rd, rs, rs2),
-            cmps((rd, rs, rs2)) => PackedInstruction::rrr(0x6A, rd, rs, rs2),
-            fcmp((rd, rs, rs2)) => PackedInstruction::rrr(0x6B, rd, rs, rs2),
+            mul((rd, rs, rs2)) => PackedInstruction::rrr(op, rd, rs, rs2),
+            muls((rd, rs, rs2)) => PackedInstruction::rrr(op, rd, rs, rs2),
+            div((rd, rs, rs2)) => PackedInstruction::rrr(op, rd, rs, rs2),
+            divs((rd, rs, rs2)) => PackedInstruction::rrr(op, rd, rs, rs2),
+            fcld((rd, rs)) => PackedInstruction::rr(op, rd, rs),
+            fclsd((rd, rs)) => PackedInstruction::rr(op, rd, rs),
+            fcdl((rd, rs)) => PackedInstruction::rr(op, rd, rs),
+            fcdls((rd, rs)) => PackedInstruction::rr(op, rd, rs),
+            feq((rd, rs, rs2)) => PackedInstruction::rrr(op, rd, rs, rs2),
+            flt((rd, rs, rs2)) => PackedInstruction::rrr(op, rd, rs, rs2),
+            fle((rd, rs, rs2)) => PackedInstruction::rrr(op, rd, rs, rs2),
+            fadd((rd, rs)) => PackedInstruction::rr(op, rd, rs),
+            fsub((rd, rs)) => PackedInstruction::rr(op, rd, rs),
+            fmul((rd, rs)) => PackedInstruction::rr(op, rd, rs),
+            fdiv((rd, rs)) => PackedInstruction::rr(op, rd, rs),
+            cmp((rd, rs, rs2)) => PackedInstruction::rrr(op, rd, rs, rs2),
+            cmps((rd, rs, rs2)) => PackedInstruction::rrr(op, rd, rs, rs2),
+            fcmp((rd, rs, rs2)) => PackedInstruction::rrr(op, rd, rs, rs2),
 
             // LR ops
-            llr(rd) => PackedInstruction::r(0xE0, rd),
-            slr(rd) => PackedInstruction::r(0xE1, rd),
-            rlr((rd, pre, wb, imm)) => PackedInstruction::mem(0xE2, rd, R0, pre, wb, imm),
-            wlr((rd, pre, wb, imm)) => PackedInstruction::mem(0xE3, rd, R0, pre, wb, imm),
+            llr(rd) => PackedInstruction::r(op, rd),
+            slr(rd) => PackedInstruction::r(op, rd),
+            rlr((rd, pre, wb, imm)) => PackedInstruction::mem(op, rd, R0, pre, wb, imm),
+            wlr((rd, pre, wb, imm)) => PackedInstruction::mem(op, rd, R0, pre, wb, imm),
 
             // Single register
-            zero(rd) => PackedInstruction::r(0xF0, rd),
-            not(rd) => PackedInstruction::r(0xF1, rd),
-            lpc(rd) => PackedInstruction::r(0xF2, rd),
+            zero(rd) => PackedInstruction::r(op, rd),
+            not(rd) => PackedInstruction::r(op, rd),
+            lpc(rd) => PackedInstruction::r(op, rd),
 
             // Zero-operand
-            rtl => PackedInstruction::bare(0xF3),
-            nop => PackedInstruction::bare(0xFE),
-            hlt => PackedInstruction::bare(0xFF),
+            rtl => PackedInstruction::bare(op),
+            nop => PackedInstruction::bare(op),
+            hlt => PackedInstruction::bare(op),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::assemble::RULESET;
+
+    /// The number now lives in one place, so the thing left to get wrong is a
+    /// name: `opcode()` could hand `PackedInstruction::from` a constant that is
+    /// not the one `decode` matched on, and the word would then say a different
+    /// instruction from the variant that ran. This catches that, because the
+    /// packed opcode is compared with the byte the word was built from. A
+    /// *transposed* pair of constants (`cmp` and `cmps` swapped, say) decodes
+    /// and encodes consistently and survives this test -- that is what the
+    /// ruleset comparison below is for.
+    #[test]
+    fn every_decodable_opcode_encodes_under_its_own_number() {
+        let mut decoded = Vec::new();
+        for byte in 0x00u16..=0xFF {
+            let word = (byte as u32) << 24;
+            let Ok(inst) = Instruction::decode(word) else {
+                continue;
+            };
+            decoded.push(byte as u8);
+            assert_eq!(inst.opcode(), byte as u8, "{inst:?} names another constant");
+            assert_eq!(
+                PackedInstruction::from(inst).op(),
+                byte as u8,
+                "{inst:?} encoded under a different opcode than it decoded from"
+            );
+        }
+        assert_eq!(decoded.len(), 64, "the count moved: {decoded:02X?}");
+    }
+
+    /// The ruleset is the third copy of the table, in a language Rust cannot
+    /// check, so the check is textual and both sides are read as source: the
+    /// constants here, the rules in the embedded `.asm`. Matching on the
+    /// mnemonic is the point of the lower-case names -- `opcode::cmps` and the
+    /// `cmps` rule are the same spelling, so a disagreement is a real one.
+    #[test]
+    fn ruleset_matches_the_opcode_table() {
+        assert_eq!(ruleset_rules(), table_constants());
+    }
+
+    /// `(mnemonic, opcode)` for every rule in `asm/artisa.ruleset.asm`. The
+    /// opcode is on the rule's own line for a one-line rule and on a later line
+    /// for the block form (`jez` and the other asserted jumps), so the mnemonic
+    /// is remembered until the `$le(0x..)` it belongs to turns up.
+    fn ruleset_rules() -> Vec<(String, u8)> {
+        let mut rules = Vec::new();
+        let mut mnemonic: Option<String> = None;
+        for line in RULESET.lines() {
+            let line = line.trim_start();
+            if line.starts_with(';') || line.starts_with('#') {
+                continue;
+            }
+            // A rule opens with its mnemonic and a space. The operand subrules
+            // open with `{rs: reg}` or `[{rs: reg}]`, so they are skipped here
+            // and inherit nothing.
+            if line.contains("=>")
+                && let Some(first) = line.split_whitespace().next()
+                && first
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+            {
+                mnemonic = Some(first.to_string());
+            }
+            if let Some(at) = line.find("$le(0x") {
+                let opcode = u8::from_str_radix(&line[at + 6..at + 8], 16).expect("hex opcode");
+                let mnemonic = mnemonic.as_ref().expect("opcode before any rule");
+                rules.push((mnemonic.clone(), opcode));
+            }
+        }
+        rules.sort_by_key(|(_, opcode)| *opcode);
+        rules
+    }
+
+    /// `(mnemonic, opcode)` from `opcode.rs`, parsed out of its own source so
+    /// that the names are compared and not only the numbers: a constant is a
+    /// value, and its spelling is the only thing tying it to a mnemonic.
+    fn table_constants() -> Vec<(String, u8)> {
+        let mut table: Vec<(String, u8)> = include_str!("opcode.rs")
+            .lines()
+            .filter_map(|line| {
+                let rest = line.strip_prefix("pub(crate) const ")?;
+                let (name, value) = rest.split_once(": u8 = 0x")?;
+                let opcode = u8::from_str_radix(value.trim_end_matches(';'), 16).ok()?;
+                Some((name.to_string(), opcode))
+            })
+            .collect();
+        table.sort_by_key(|(_, opcode)| *opcode);
+        table
     }
 }

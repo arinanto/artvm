@@ -68,7 +68,7 @@ macro_rules! read_mem {
         let inst = $rpi;
         let addr = $vm.indexed_addr(inst.rs(), inst.pre(), inst.wb(), inst.imm())?;
         let data = $vm.memory.$read_fn(addr)?;
-        $vm.registers[inst.rd()] = $extend(data);
+        $vm.gprs[inst.rd()] = $extend(data);
         Ok(NextStep::Continue)
     }};
 }
@@ -76,8 +76,7 @@ macro_rules! write_mem {
     ($vm:expr, $rpi:expr, $write_fn:ident, $ty:ty) => {{
         let inst = $rpi;
         let addr = $vm.indexed_addr(inst.rs(), inst.pre(), inst.wb(), inst.imm())?;
-        $vm.memory
-            .$write_fn(addr, $vm.registers[inst.rd()] as $ty)?;
+        $vm.memory.$write_fn(addr, $vm.gprs[inst.rd()] as $ty)?;
 
         // Only invalidate if the write landed in executable RAM (0x01...)
         if (addr >> 56) == 0x01 {
@@ -95,7 +94,7 @@ use crate::error::{Trap, VmError};
 use crate::instruction::{Instruction, PackedInstruction};
 use crate::memory::Memory;
 use crate::opcode as op;
-use crate::register::{RegFile, RegId};
+use crate::register::{FPRegister, GPRegister, RegId};
 
 /// Direct-mapped decoded-instruction cache. The index is
 /// `(pc >> 2) & (LEN - 1)`, so it distinguishes guest addresses only within a
@@ -132,7 +131,8 @@ struct ICacheEntry {
 
 // Everything is plain unsigned on the CPU, only instructions have signess.
 pub struct Cpu<'a> {
-    registers: RegFile,                // R0 to R31
+    gprs: GPRegister,                  // r0 to r31
+    fprs: FPRegister,                  // f0 to f31
     icache: [ICacheEntry; ICACHE_LEN], // direct-mapped decoded-instruction cache
     memory: &'a mut Memory, // Byte-addressable main memory (e.g., initialized to a fixed size like 65536)
     pc: u64,                // Program Counter: address of the instruction being executed
@@ -142,9 +142,9 @@ pub struct Cpu<'a> {
 
 impl<'a> Cpu<'a> {
     pub fn new(memory: &'a mut Memory) -> Self {
-        let registers = RegFile::new(memory.top_of_ram());
         Cpu {
-            registers, // R0 to R31
+            gprs: GPRegister::new(memory.top_of_ram()), // r0 to r31
+            fprs: FPRegister::new(),                    // f0 to f31
             icache: [EMPTY_ICACHE_ENTRY; ICACHE_LEN],
             memory, // Byte-addressable main memory (e.g., initialized to a fixed size like 65536)
             pc: 0,  // Program Counter: address of the instruction being executed
@@ -191,7 +191,7 @@ impl<'a> Cpu<'a> {
     /// through this; every other path treats the same bits as `u64`.
     #[inline]
     fn register_i64(&self, index: RegId) -> i64 {
-        self.registers[index] as i64
+        self.gprs[index] as i64
     }
 
     /// Computes the target of a `jez..jmp`: a 24-bit signed *word* offset added
@@ -226,9 +226,9 @@ impl<'a> Cpu<'a> {
     /// old value, so a fault leaves the register exactly as it was.
     #[inline]
     fn indexed_addr(&mut self, reg: RegId, pre: bool, wb: bool, imm: i32) -> Result<u64, Trap> {
-        let base = self.registers[reg];
+        let base = self.gprs[reg];
         let updated = base.wrapping_add_signed(imm as i64);
-        self.registers[reg] = if wb { updated } else { base };
+        self.gprs[reg] = if wb { updated } else { base };
 
         Ok(match pre {
             false => base,
@@ -260,11 +260,11 @@ impl<'a> Cpu<'a> {
     /// the standard quiet NaN: sign 0, all exponent bits set, quiet bit set,
     /// payload 0. Non-NaN values pass through untouched.
     #[inline]
-    fn f64_to_canon_bits(val: f64) -> u64 {
+    fn f64_to_canon_bits(val: f64) -> f64 {
         if val.is_nan() {
-            0x7FF8_0000_0000_0000 // Canonical quiet NaN
+            f64::from_bits(0x7FF8_0000_0000_0000) // Canonical quiet NaN
         } else {
-            val.to_bits()
+            val
         }
     }
 
@@ -291,33 +291,30 @@ impl<'a> Cpu<'a> {
             // --- Immediate ALU: rd, imm19 ---
             // ldi rd, #imm                     rd = sign-extended immediate
             op::ldi => {
-                self.registers[inst.rd()] = inst.imm() as u64;
+                self.gprs[inst.rd()] = inst.imm() as u64;
                 Ok(NextStep::Continue)
             }
             // addi rd, #imm                    rd wrapping_add imm
             op::addi => {
-                self.registers[inst.rd()] =
-                    self.registers[inst.rd()].wrapping_add(inst.imm() as u64);
+                self.gprs[inst.rd()] = self.gprs[inst.rd()].wrapping_add(inst.imm() as u64);
                 Ok(NextStep::Continue)
             }
             // subi rd, #imm                    rd wrapping_sub imm
             op::subi => {
-                self.registers[inst.rd()] =
-                    self.registers[inst.rd()].wrapping_sub(inst.imm() as u64);
+                self.gprs[inst.rd()] = self.gprs[inst.rd()].wrapping_sub(inst.imm() as u64);
                 Ok(NextStep::Continue)
             }
             // muli rd, #imm                    rd wrapping_mul imm
             op::muli => {
-                self.registers[inst.rd()] =
-                    self.registers[inst.rd()].wrapping_mul(inst.imm() as u64);
+                self.gprs[inst.rd()] = self.gprs[inst.rd()].wrapping_mul(inst.imm() as u64);
                 Ok(NextStep::Continue)
             }
             // divi rd, #imm                    signed; 0 divisor -> 0
             op::divi => {
                 if inst.imm() == 0 {
-                    self.registers[inst.rd()] = 0 // AArch64 style zero on div by zero
+                    self.gprs[inst.rd()] = 0 // AArch64 style zero on div by zero
                 } else {
-                    self.registers[inst.rd()] =
+                    self.gprs[inst.rd()] =
                         self.register_i64(inst.rd()).wrapping_div(inst.imm() as i64) as u64;
                 }
                 Ok(NextStep::Continue)
@@ -325,7 +322,7 @@ impl<'a> Cpu<'a> {
             // shli rd, #imm                    rd <<= imm
             op::shli => {
                 let shift = u32::try_from(inst.imm()).map_err(|_| Trap::IllegalOperand)?;
-                self.registers[inst.rd()] = self.registers[inst.rd()]
+                self.gprs[inst.rd()] = self.gprs[inst.rd()]
                     .checked_shl(shift)
                     .ok_or(Trap::IllegalOperand)?;
                 Ok(NextStep::Continue)
@@ -333,7 +330,7 @@ impl<'a> Cpu<'a> {
             // shri rd, #imm                    rd >>= imm, logical
             op::shri => {
                 let shift = u32::try_from(inst.imm()).map_err(|_| Trap::IllegalOperand)?;
-                self.registers[inst.rd()] = self.registers[inst.rd()]
+                self.gprs[inst.rd()] = self.gprs[inst.rd()]
                     .checked_shr(shift)
                     .ok_or(Trap::IllegalOperand)?;
                 Ok(NextStep::Continue)
@@ -341,34 +338,33 @@ impl<'a> Cpu<'a> {
             // shrsi rd, #imm                   rd >>= imm, arithmetic
             op::shrsi => {
                 let shift = u32::try_from(inst.imm()).map_err(|_| Trap::IllegalOperand)?;
-                self.registers[inst.rd()] = (self.registers[inst.rd()] as i64)
+                self.gprs[inst.rd()] = (self.gprs[inst.rd()] as i64)
                     .checked_shr(shift)
-                    .ok_or(Trap::IllegalOperand)?
-                    as u64;
+                    .ok_or(Trap::IllegalOperand)? as u64;
                 Ok(NextStep::Continue)
             }
 
             // andi rd, #imm                    rd &= sign-extended immediate
             op::andi => {
-                self.registers[inst.rd()] &= inst.imm() as u64;
+                self.gprs[inst.rd()] &= inst.imm() as u64;
                 Ok(NextStep::Continue)
             }
             // ori rd, #imm                     rd |= sign-extended immediate
             op::ori => {
-                self.registers[inst.rd()] |= inst.imm() as u64;
+                self.gprs[inst.rd()] |= inst.imm() as u64;
                 Ok(NextStep::Continue)
             }
             // xori rd, #imm                    rd ^= sign-extended immediate
             op::xori => {
-                self.registers[inst.rd()] ^= inst.imm() as u64;
+                self.gprs[inst.rd()] ^= inst.imm() as u64;
                 Ok(NextStep::Continue)
             }
 
             // --- Conditional jumps: rs, imm19 word offset ---
             // jez rs, target                   if rs == 0
-            op::jez => self.jump_relative_if(self.registers[inst.rd()] == 0, inst.imm()),
+            op::jez => self.jump_relative_if(self.gprs[inst.rd()] == 0, inst.imm()),
             // jnz rs, target                   if rs != 0
-            op::jnz => self.jump_relative_if(self.registers[inst.rd()] != 0, inst.imm()),
+            op::jnz => self.jump_relative_if(self.gprs[inst.rd()] != 0, inst.imm()),
             // jgz rs, target                   if rs > 0, signed
             op::jgz => self.jump_relative_if(self.register_i64(inst.rd()) > 0, inst.imm()),
             // jlz rs, target                   if rs < 0, signed
@@ -407,15 +403,35 @@ impl<'a> Cpu<'a> {
             // wmd  [rs, ...], src              double
             op::wmd => write_mem!(self, inst, write_double, u64),
 
+            // --- Memory float ops
+            op::rmf => {
+                let addr = self.indexed_addr(inst.rs(), inst.pre(), inst.wb(), inst.imm())?;
+                let data = self.memory.read_double(addr)?;
+                self.fprs[inst.rd()] = f64::from_bits(data);
+                Ok(NextStep::Continue)
+            }
+            op::wmf => {
+                let addr = self.indexed_addr(inst.rs(), inst.pre(), inst.wb(), inst.imm())?;
+                let data = self.fprs[inst.rd()].to_bits();
+                self.memory.write_double(addr, data)?;
+
+                // Only invalidate if the write landed in executable RAM (0x01...)
+                if (addr >> 56) == 0x01 {
+                    self.invalidate_icache_range(addr, 8);
+                }
+
+                Ok(NextStep::Continue)
+            }
+
             // --- Register jumps: rs ---
             // jtr rs                           jump to byte address in rs
             op::jtr => {
-                let target = self.registers[inst.rd()];
+                let target = self.gprs[inst.rd()];
                 Ok(NextStep::Jump(target))
             }
             // jlr rs                           LR = PC + 4, jump to rs
             op::jlr => {
-                let target = self.registers[inst.rd()];
+                let target = self.gprs[inst.rd()];
                 self.lr = self.pc + 4; // Next instruction address before the jump
                 Ok(NextStep::Jump(target))
             }
@@ -423,29 +439,29 @@ impl<'a> Cpu<'a> {
             // --- Register ALU: rd, rs; the two-result ops add rs2 ---
             // mov rd, rs
             op::mov => {
-                self.registers[inst.rd()] = self.registers[inst.rs()];
+                self.gprs[inst.rd()] = self.gprs[inst.rs()];
                 Ok(NextStep::Continue)
             }
             // and rd, rs
             op::and => {
-                self.registers[inst.rd()] &= self.registers[inst.rs()];
+                self.gprs[inst.rd()] &= self.gprs[inst.rs()];
                 Ok(NextStep::Continue)
             }
             // or  rd, rs
             op::or => {
-                self.registers[inst.rd()] |= self.registers[inst.rs()];
+                self.gprs[inst.rd()] |= self.gprs[inst.rs()];
                 Ok(NextStep::Continue)
             }
             // xor rd, rs
             op::xor => {
-                self.registers[inst.rd()] ^= self.registers[inst.rs()];
+                self.gprs[inst.rd()] ^= self.gprs[inst.rs()];
                 Ok(NextStep::Continue)
             }
             // shl rd, rs                       rs is the count, 0..=63
             op::shl => {
                 let shift =
-                    u32::try_from(self.registers[inst.rs()]).map_err(|_| Trap::IllegalOperand)?;
-                self.registers[inst.rd()] = self.registers[inst.rd()]
+                    u32::try_from(self.gprs[inst.rs()]).map_err(|_| Trap::IllegalOperand)?;
+                self.gprs[inst.rd()] = self.gprs[inst.rd()]
                     .checked_shl(shift)
                     .ok_or(Trap::IllegalOperand)?;
                 Ok(NextStep::Continue)
@@ -453,8 +469,8 @@ impl<'a> Cpu<'a> {
             // shr rd, rs                       logical
             op::shr => {
                 let shift =
-                    u32::try_from(self.registers[inst.rs()]).map_err(|_| Trap::IllegalOperand)?;
-                self.registers[inst.rd()] = self.registers[inst.rd()]
+                    u32::try_from(self.gprs[inst.rs()]).map_err(|_| Trap::IllegalOperand)?;
+                self.gprs[inst.rd()] = self.gprs[inst.rd()]
                     .checked_shr(shift)
                     .ok_or(Trap::IllegalOperand)?;
                 Ok(NextStep::Continue)
@@ -462,23 +478,20 @@ impl<'a> Cpu<'a> {
             // shrs rd, rs                      arithmetic
             op::shrs => {
                 let shift =
-                    u32::try_from(self.registers[inst.rs()]).map_err(|_| Trap::IllegalOperand)?;
-                self.registers[inst.rd()] = (self.registers[inst.rd()] as i64)
+                    u32::try_from(self.gprs[inst.rs()]).map_err(|_| Trap::IllegalOperand)?;
+                self.gprs[inst.rd()] = (self.gprs[inst.rd()] as i64)
                     .checked_shr(shift)
-                    .ok_or(Trap::IllegalOperand)?
-                    as u64;
+                    .ok_or(Trap::IllegalOperand)? as u64;
                 Ok(NextStep::Continue)
             }
             // add rd, rs
             op::add => {
-                self.registers[inst.rd()] =
-                    self.registers[inst.rd()].wrapping_add(self.registers[inst.rs()]);
+                self.gprs[inst.rd()] = self.gprs[inst.rd()].wrapping_add(self.gprs[inst.rs()]);
                 Ok(NextStep::Continue)
             }
             // sub rd, rs
             op::sub => {
-                self.registers[inst.rd()] =
-                    self.registers[inst.rd()].wrapping_sub(self.registers[inst.rs()]);
+                self.gprs[inst.rd()] = self.gprs[inst.rd()].wrapping_sub(self.gprs[inst.rs()]);
                 Ok(NextStep::Continue)
             }
             // The four two-result ops: Rs1 is only ever read, Rs2 only ever
@@ -487,47 +500,47 @@ impl<'a> Cpu<'a> {
             // mul rd, rs1, rs2                 rd = low half, rs2 = high half
             op::mul => {
                 let rs2 = inst.rs2();
-                let rhs = self.registers[inst.rs()] as u128;
-                let prod: u128 = (self.registers[inst.rd()] as u128) * rhs;
-                self.registers[inst.rd()] = prod as u64;
-                self.registers[rs2] = (prod >> 64) as u64;
+                let rhs = self.gprs[inst.rs()] as u128;
+                let prod: u128 = (self.gprs[inst.rd()] as u128) * rhs;
+                self.gprs[inst.rd()] = prod as u64;
+                self.gprs[rs2] = (prod >> 64) as u64;
                 Ok(NextStep::Continue)
             }
             // muls rd, rs1, rs2                signed, two results
             op::muls => {
                 let rs2 = inst.rs2();
-                let lhs = (self.registers[inst.rd()] as i64) as i128;
-                let rhs = (self.registers[inst.rs()] as i64) as i128;
+                let lhs = (self.gprs[inst.rd()] as i64) as i128;
+                let rhs = (self.gprs[inst.rs()] as i64) as i128;
                 let bits = (lhs * rhs) as u128;
-                self.registers[inst.rd()] = bits as u64;
-                self.registers[rs2] = (bits >> 64) as u64;
+                self.gprs[inst.rd()] = bits as u64;
+                self.gprs[rs2] = (bits >> 64) as u64;
                 Ok(NextStep::Continue)
             }
             // div rd, rs1, rs2                 rd = quotient, rs2 = remainder
             op::div => {
                 let rs2 = inst.rs2();
-                let divisor = self.registers[inst.rs()];
+                let divisor = self.gprs[inst.rs()];
                 if divisor == 0 {
-                    self.registers[inst.rd()] = 0;
-                    self.registers[rs2] = 0;
+                    self.gprs[inst.rd()] = 0;
+                    self.gprs[rs2] = 0;
                 } else {
-                    let dividend = self.registers[inst.rd()];
-                    self.registers[inst.rd()] = dividend / divisor;
-                    self.registers[rs2] = dividend % divisor;
+                    let dividend = self.gprs[inst.rd()];
+                    self.gprs[inst.rd()] = dividend / divisor;
+                    self.gprs[rs2] = dividend % divisor;
                 }
                 Ok(NextStep::Continue)
             }
             // divs rd, rs1, rs2                signed, two results
             op::divs => {
                 let rs2 = inst.rs2();
-                let divisor = self.registers[inst.rs()] as i64;
+                let divisor = self.gprs[inst.rs()] as i64;
                 if divisor == 0 {
-                    self.registers[inst.rd()] = 0;
-                    self.registers[rs2] = 0;
+                    self.gprs[inst.rd()] = 0;
+                    self.gprs[rs2] = 0;
                 } else {
-                    let dividend = self.registers[inst.rd()] as i64;
-                    self.registers[inst.rd()] = dividend.wrapping_div(divisor) as u64;
-                    self.registers[rs2] = dividend.wrapping_rem(divisor) as u64;
+                    let dividend = self.gprs[inst.rd()] as i64;
+                    self.gprs[inst.rd()] = dividend.wrapping_div(divisor) as u64;
+                    self.gprs[rs2] = dividend.wrapping_rem(divisor) as u64;
                 }
                 Ok(NextStep::Continue)
             }
@@ -535,87 +548,93 @@ impl<'a> Cpu<'a> {
             // --- Float: rd, rs (the compares take rs2) ---
             // fcld  rd, rs                     int -> float bits
             op::fcld => {
-                let float_val = self.registers[inst.rs()] as f64;
-                self.registers[inst.rd()] = float_val.to_bits();
+                let float_val = self.gprs[inst.rs()] as f64;
+                self.fprs[inst.rd()] = float_val;
                 Ok(NextStep::Continue)
             }
             // fclsd rd, rs                     signed int -> float bits
             op::fclsd => {
-                let int_val = self.registers[inst.rs()] as i64;
+                let int_val = self.gprs[inst.rs()] as i64;
                 let float_val = int_val as f64;
-                self.registers[inst.rd()] = Self::f64_to_canon_bits(float_val);
+                self.fprs[inst.rd()] = Self::f64_to_canon_bits(float_val);
                 Ok(NextStep::Continue)
             }
             // fcdl  rd, rs                     float bits -> int
             op::fcdl => {
-                let float_val = f64::from_bits(self.registers[inst.rs()]);
-                self.registers[inst.rd()] = float_val as u64;
+                let float_val = self.fprs[inst.rs()];
+                self.gprs[inst.rd()] = float_val as u64;
                 Ok(NextStep::Continue)
             }
             // fcdls rd, rs                     float bits -> signed int
             op::fcdls => {
-                let float_val = f64::from_bits(self.registers[inst.rs()]);
-                self.registers[inst.rd()] = (float_val as i64) as u64;
+                let float_val = self.fprs[inst.rs()];
+                self.gprs[inst.rd()] = (float_val as i64) as u64;
                 Ok(NextStep::Continue)
             }
             // feq rd, rs1, rs2
             op::feq => {
-                let lhs = f64::from_bits(self.registers[inst.rs()]);
-                let rhs = f64::from_bits(self.registers[inst.rs2()]);
-                self.registers[inst.rd()] = u64::from(lhs == rhs);
+                let lhs = self.fprs[inst.rs()];
+                let rhs = self.fprs[inst.rs2()];
+                self.gprs[inst.rd()] = u64::from(lhs == rhs);
                 Ok(NextStep::Continue)
             }
             // flt rd, rs1, rs2
             op::flt => {
-                let lhs = f64::from_bits(self.registers[inst.rs()]);
-                let rhs = f64::from_bits(self.registers[inst.rs2()]);
-                self.registers[inst.rd()] = u64::from(lhs < rhs);
+                let lhs = self.fprs[inst.rs()];
+                let rhs = self.fprs[inst.rs2()];
+                self.gprs[inst.rd()] = u64::from(lhs < rhs);
                 Ok(NextStep::Continue)
             }
             // fle rd, rs1, rs2
             op::fle => {
-                let lhs = f64::from_bits(self.registers[inst.rs()]);
-                let rhs = f64::from_bits(self.registers[inst.rs2()]);
-                self.registers[inst.rd()] = u64::from(lhs <= rhs);
+                let lhs = self.fprs[inst.rs()];
+                let rhs = self.fprs[inst.rs2()];
+                self.gprs[inst.rd()] = u64::from(lhs <= rhs);
                 Ok(NextStep::Continue)
             }
             // fadd rd, rs
             op::fadd => {
-                let lhs = f64::from_bits(self.registers[inst.rd()]);
-                let rhs = f64::from_bits(self.registers[inst.rs()]);
+                let lhs = self.fprs[inst.rd()];
+                let rhs = self.fprs[inst.rs()];
                 let res = lhs + rhs;
-                self.registers[inst.rd()] = Self::f64_to_canon_bits(res);
+                self.fprs[inst.rd()] = Self::f64_to_canon_bits(res);
                 Ok(NextStep::Continue)
             }
             // fsub rd, rs
             op::fsub => {
-                let lhs = f64::from_bits(self.registers[inst.rd()]);
-                let rhs = f64::from_bits(self.registers[inst.rs()]);
+                let lhs = self.fprs[inst.rd()];
+                let rhs = self.fprs[inst.rs()];
                 let res = lhs - rhs;
-                self.registers[inst.rd()] = Self::f64_to_canon_bits(res);
+                self.fprs[inst.rd()] = Self::f64_to_canon_bits(res);
                 Ok(NextStep::Continue)
             }
             // fmul rd, rs
             op::fmul => {
-                let lhs = f64::from_bits(self.registers[inst.rd()]);
-                let rhs = f64::from_bits(self.registers[inst.rs()]);
+                let lhs = self.fprs[inst.rd()];
+                let rhs = self.fprs[inst.rs()];
                 let res = lhs * rhs;
-                self.registers[inst.rd()] = Self::f64_to_canon_bits(res);
+                self.fprs[inst.rd()] = Self::f64_to_canon_bits(res);
                 Ok(NextStep::Continue)
             }
             // fdiv rd, rs
             op::fdiv => {
-                let lhs = f64::from_bits(self.registers[inst.rd()]);
-                let rhs = f64::from_bits(self.registers[inst.rs()]);
+                let lhs = self.fprs[inst.rd()];
+                let rhs = self.fprs[inst.rs()];
                 let res = lhs / rhs;
-                self.registers[inst.rd()] = Self::f64_to_canon_bits(res);
+                self.fprs[inst.rd()] = Self::f64_to_canon_bits(res);
                 Ok(NextStep::Continue)
             }
+            op::fmov => {
+                self.fprs[inst.rd()] = self.fprs[inst.rs()];
+                Ok(NextStep::Continue)
+            }
+
+            // --- comparisons
             // cmp rd, rs1, rs2
             op::cmp => {
-                let a = self.registers[inst.rs()];
-                let b = self.registers[inst.rs2()];
-                self.registers[inst.rd()] = match a.cmp(&b) {
+                let a = self.gprs[inst.rs()];
+                let b = self.gprs[inst.rs2()];
+                self.gprs[inst.rd()] = match a.cmp(&b) {
                     Ordering::Less => u64::MAX,
                     Ordering::Equal => 0,
                     Ordering::Greater => 1,
@@ -626,7 +645,7 @@ impl<'a> Cpu<'a> {
             op::cmps => {
                 let a = self.register_i64(inst.rs());
                 let b = self.register_i64(inst.rs2());
-                self.registers[inst.rd()] = match a.cmp(&b) {
+                self.gprs[inst.rd()] = match a.cmp(&b) {
                     Ordering::Less => u64::MAX,
                     Ordering::Equal => 0,
                     Ordering::Greater => 1,
@@ -635,14 +654,14 @@ impl<'a> Cpu<'a> {
             }
             // fcmp rd, rs1, rs2
             op::fcmp => {
-                let a = f64::from_bits(self.registers[inst.rs()]);
-                let b = f64::from_bits(self.registers[inst.rs2()]);
+                let a = self.fprs[inst.rs()];
+                let b = self.fprs[inst.rs2()];
                 let ord = if a == b {
                     Ordering::Equal
                 } else {
                     a.total_cmp(&b)
                 };
-                self.registers[inst.rd()] = match ord {
+                self.gprs[inst.rd()] = match ord {
                     Ordering::Less => u64::MAX,
                     Ordering::Equal => 0,
                     Ordering::Greater => 1,
@@ -653,12 +672,12 @@ impl<'a> Cpu<'a> {
             // --- LR ops ---
             // llr rs                           LR = rs
             op::llr => {
-                self.lr = self.registers[inst.rd()];
+                self.lr = self.gprs[inst.rd()];
                 Ok(NextStep::Continue)
             }
             // slr rd                           rd = LR
             op::slr => {
-                self.registers[inst.rd()] = self.lr;
+                self.gprs[inst.rd()] = self.lr;
                 Ok(NextStep::Continue)
             }
             // rlr rd, [rs, ...]                LR = mem double
@@ -682,17 +701,17 @@ impl<'a> Cpu<'a> {
             // --- Single register ---
             // zero rd
             op::zero => {
-                self.registers[inst.rd()] = 0;
+                self.gprs[inst.rd()] = 0;
                 Ok(NextStep::Continue)
             }
             // not rd
             op::not => {
-                self.registers[inst.rd()] = !self.registers[inst.rd()];
+                self.gprs[inst.rd()] = !self.gprs[inst.rd()];
                 Ok(NextStep::Continue)
             }
             // lpc rd, #imm                     rd = PC + imm, wrapping
             op::lpc => {
-                self.registers[inst.rd()] = self.pc.wrapping_add_signed(inst.imm() as i64);
+                self.gprs[inst.rd()] = self.pc.wrapping_add_signed(inst.imm() as i64);
                 Ok(NextStep::Continue)
             }
 
@@ -780,18 +799,33 @@ impl<'a> fmt::Display for Cpu<'a> {
     /// is no `SP` column, because there is no `SP` -- a stack lives in a register
     /// of the program's choosing, and r31 is only a convention.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        println!("\n\n----- Final CPU State -----");
+        writeln!(f, "\n\n----- Final CPU State -----")?;
         writeln!(
             f,
             "CPU State | PC: {:#010x} ({}) | LR: {:#018x} | Cycles: {}",
             self.pc, self.pc, self.lr, self.cycles
         )?;
 
-        for (i, chunk) in self.registers.chunks(4).enumerate() {
+        writeln!(f, "--- General Purpose Registers ---")?;
+        for (i, chunk) in self.gprs.chunks(4).enumerate() {
             write!(f, " ")?;
             for (j, val) in chunk.iter().enumerate() {
                 let reg_idx = i * 4 + j;
                 write!(f, "R{reg_idx:<2}: {val:#018x}")?;
+                if j + 1 < chunk.len() {
+                    write!(f, " | ")?;
+                }
+            }
+            writeln!(f)?;
+        }
+
+        writeln!(f, "--- Floating Point Registers ---")?;
+        for (i, chunk) in self.fprs.chunks(4).enumerate() {
+            write!(f, " ")?;
+            for (j, fpval) in chunk.iter().enumerate() {
+                let reg_idx = i * 4 + j;
+                let val = fpval.to_bits();
+                write!(f, "F{reg_idx:<2}: {val:#018x}")?;
                 if j + 1 < chunk.len() {
                     write!(f, " | ")?;
                 }

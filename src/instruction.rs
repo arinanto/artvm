@@ -222,10 +222,12 @@ pub enum Instruction {
     rmw(R1R2PreWbImm12),  // Rd = mem[rs] word, zero-extended
     rmws(R1R2PreWbImm12), // Rd = mem[rs] word, sign-extended
     rmd(R1R2PreWbImm12),  // Rd = mem[rs] double
+    rmf(R1R2PreWbImm12),  // read memory float
     wmb(R1R2PreWbImm12),  // mem[rs] = low 8 bits of src
     wmh(R1R2PreWbImm12),  // mem[rs] = low 16 bits of src
     wmw(R1R2PreWbImm12),  // mem[rs] = low 32 bits of src
     wmd(R1R2PreWbImm12),  // mem[rs] = src (double)
+    wmf(R1R2PreWbImm12),  // write memory float
 
     // Register-based control flow. The target is read out of rs, so no register
     // is consumed and a call can carry its arguments through untouched. jlr
@@ -315,6 +317,7 @@ pub enum Instruction {
     fsub(R1R2),  // Rd = f64(rd) - f64(rs)
     fmul(R1R2),  // Rd = f64(rd) * f64(rs)
     fdiv(R1R2),  // Rd = f64(rd) / f64(rs)
+    fmov(R1R2),  // fd = fs, no conversion
     // --- Compare ---
     // The same word shape as feq and the two-result multiplies: two sources read
     // and left alone, rd written, aliasing legal. The result is a full-width
@@ -455,10 +458,12 @@ impl Instruction {
             Self::rmw(_) => op::rmw,
             Self::rmws(_) => op::rmws,
             Self::rmd(_) => op::rmd,
+            Self::rmf(_) => op::rmf,
             Self::wmb(_) => op::wmb,
             Self::wmh(_) => op::wmh,
             Self::wmw(_) => op::wmw,
             Self::wmd(_) => op::wmd,
+            Self::wmf(_) => op::wmf,
             Self::jtr(_) => op::jtr,
             Self::jlr(_) => op::jlr,
             Self::mov(_) => op::mov,
@@ -485,6 +490,7 @@ impl Instruction {
             Self::fsub(_) => op::fsub,
             Self::fmul(_) => op::fmul,
             Self::fdiv(_) => op::fdiv,
+            Self::fmov(_) => op::fmov,
             Self::cmp(_) => op::cmp,
             Self::cmps(_) => op::cmps,
             Self::fcmp(_) => op::fcmp,
@@ -537,10 +543,12 @@ impl Instruction {
             op::rmw => Ok(Self::rmw(Self::decode_r1r2_pre_wb_imm12(word))),
             op::rmws => Ok(Self::rmws(Self::decode_r1r2_pre_wb_imm12(word))),
             op::rmd => Ok(Self::rmd(Self::decode_r1r2_pre_wb_imm12(word))),
+            op::rmf => Ok(Self::rmf(Self::decode_r1r2_pre_wb_imm12(word))),
             op::wmb => Ok(Self::wmb(Self::decode_r1r2_pre_wb_imm12(word))),
             op::wmh => Ok(Self::wmh(Self::decode_r1r2_pre_wb_imm12(word))),
             op::wmw => Ok(Self::wmw(Self::decode_r1r2_pre_wb_imm12(word))),
             op::wmd => Ok(Self::wmd(Self::decode_r1r2_pre_wb_imm12(word))),
+            op::wmf => Ok(Self::wmf(Self::decode_r1r2_pre_wb_imm12(word))),
 
             // Register-based control flow (reads a register, writes none but LR)
             op::jtr => Ok(Self::jtr(Self::decode_r1(word))),
@@ -571,6 +579,7 @@ impl Instruction {
             op::fsub => Ok(Self::fsub(Self::decode_r1r2(word))),
             op::fmul => Ok(Self::fmul(Self::decode_r1r2(word))),
             op::fdiv => Ok(Self::fdiv(Self::decode_r1r2(word))),
+            op::fmov => Ok(Self::fmov(Self::decode_r1r2(word))),
             op::cmp => Ok(Self::cmp(Self::decode_r1r2r3(word))),
             op::cmps => Ok(Self::cmps(Self::decode_r1r2r3(word))),
             op::fcmp => Ok(Self::fcmp(Self::decode_r1r2r3(word))),
@@ -768,10 +777,12 @@ impl From<Instruction> for PackedInstruction {
             rmw((rd, rs, pre, wb, imm)) => PackedInstruction::mem(op, rd, rs, pre, wb, imm as i32),
             rmws((rd, rs, pre, wb, imm)) => PackedInstruction::mem(op, rd, rs, pre, wb, imm as i32),
             rmd((rd, rs, pre, wb, imm)) => PackedInstruction::mem(op, rd, rs, pre, wb, imm as i32),
+            rmf((rd, rs, pre, wb, imm)) => PackedInstruction::mem(op, rd, rs, pre, wb, imm as i32),
             wmb((rd, rs, pre, wb, imm)) => PackedInstruction::mem(op, rd, rs, pre, wb, imm as i32),
             wmh((rd, rs, pre, wb, imm)) => PackedInstruction::mem(op, rd, rs, pre, wb, imm as i32),
             wmw((rd, rs, pre, wb, imm)) => PackedInstruction::mem(op, rd, rs, pre, wb, imm as i32),
             wmd((rd, rs, pre, wb, imm)) => PackedInstruction::mem(op, rd, rs, pre, wb, imm as i32),
+            wmf((rd, rs, pre, wb, imm)) => PackedInstruction::mem(op, rd, rs, pre, wb, imm as i32),
 
             // Register-based control flow
             jtr(rd) => PackedInstruction::r(op, rd),
@@ -806,6 +817,7 @@ impl From<Instruction> for PackedInstruction {
             cmp((rd, rs, rs2)) => PackedInstruction::rrr(op, rd, rs, rs2),
             cmps((rd, rs, rs2)) => PackedInstruction::rrr(op, rd, rs, rs2),
             fcmp((rd, rs, rs2)) => PackedInstruction::rrr(op, rd, rs, rs2),
+            fmov((rd, rs)) => PackedInstruction::rr(op, rd, rs),
 
             // LR ops
             llr(rd) => PackedInstruction::r(op, rd),
@@ -855,7 +867,7 @@ mod tests {
                 "{inst:?} encoded under a different opcode than it decoded from"
             );
         }
-        assert_eq!(decoded.len(), 67, "the count moved: {decoded:02X?}");
+        assert_eq!(decoded.len(), 70, "the count moved: {decoded:02X?}");
     }
 
     /// The ruleset is the third copy of the table, in a language Rust cannot

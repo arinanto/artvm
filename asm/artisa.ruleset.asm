@@ -5,14 +5,17 @@
 ; Inspired by TIS-100 and RISC
 ;
 ; A prototype. ArtISA v2 removes the implicit accumulator: every instruction
-; names its destination, and there are 32 general-purpose 64-bit registers
-; r0..r31 and nothing else. No register is hardwired and nothing is implicit.
-; r31 is a stack pointer *by convention* only -- Cpu::new seeds it with one past
-; the end of RAM, and the ISA neither knows nor checks that anything is a
-; pointer. A frame is something a program builds out of r31, the memory ops and
-; the link register below.
+; names its destination, no register is hardwired and nothing is implicit.
+; There are two banks of 32 registers: r0..r31 hold 64-bit integers, f0..f31
+; hold 64-bit floats, and every operand field below names one of them. The five
+; bits of a field do not say which bank -- the opcode does -- so a word still
+; means one thing and one thing only, but which file a `rd`/`rs` refers to is a
+; property of the instruction. r31 is a stack pointer *by convention* only --
+; Cpu::new seeds it with one past the end of RAM, and the ISA neither knows nor
+; checks that anything is a pointer. A frame is something a program builds out
+; of r31, the memory ops and the link register below.
 ;
-; Registers and memory values are 64-bit wide (i64/u64), memory is
+; Register and memory values are 64-bit wide (i64/u64), memory is
 ; byte-addressable. Instructions are 32-bit words: an 8-bit opcode and 24
 ; operand bits, filled as one of
 ;
@@ -27,6 +30,9 @@
 ;     reg-reg-reg          op:8  rd:5  rs1:5 rs2:5  -:9
 ;     single register      op:8  rd:5  -:19
 ;     zero-operand         op:8
+;
+; Both banks use these shapes unchanged: `fmov` is the reg-reg one and
+; `rmf`/`wmf` are the load and store ones with the data register in the f-bank.
 ;
 ; Naming, and it is the whole of the convention: `rd` is written and `rs` is
 ; only read, unless an instruction says otherwise. `rd` is bits 23..19, the
@@ -75,14 +81,23 @@
     #outp 0
 }
 
-; Register operand r0..r31. `u5` is the 5-bit field Instruction::decode_r1()
-; masks out with 0x1F -- the first operand field of every rule below. Further
-; fields are Instruction::decode_r1r2() reading bits 18..14 and
-; Instruction::decode_r1r2r3() reading bits 13..9, both masked the same way.
-; r32 and above fail at assembly time instead of decoding to a garbage register
-; index at runtime.
+; Register operands. `u5` is the 5-bit field Instruction::decode_r1() masks out
+; with 0x1F -- the first operand field of every rule below -- and further fields
+; are Instruction::decode_r1r2() reading bits 18..14 and decode_r1r2r3() reading
+; bits 13..9, both masked the same way. r32 and above fail at assembly time
+; instead of decoding to a garbage register index at runtime.
+;
+; Two subrules, one per bank, because the bank is a property of the instruction
+; and not of the bits. The float rules name `freg` and everything else names
+; `reg`, so `fadd f1, r2` and `mov f1, f2` are match errors here instead of
+; words the VM would decode and act on. The field is five bits either way, which
+; is why one RegId indexes both files in the VM -- the opcode's arm decides.
 #subruledef reg {
     r{n: u5} => n`5
+}
+
+#subruledef freg {
+    f{n: u5} => n`5
 }
 
 ; The memory operand, address half only: the address register, then the two
@@ -375,6 +390,21 @@
     wmw {src: reg}, {op: memop} => $le(0x39`8 @ src @ op)
     wmd {src: reg}, {op: memop} => $le(0x3A`8 @ src @ op)
 
+    ; --- Floating-point memory (0x3B .. 0x3C) ---
+    ; rmf and wmf are the same load and store as rmd and wmd -- same operand,
+    ; same flags and spellings, same 8-byte alignment rule (MisalignedAccess
+    ; otherwise), same writeback-before-fault and BusFault -- with the data
+    ; register in the f-bank while the address register stays in the r-bank.
+    ; Address arithmetic is integer as always, so a float table walk is
+    ; `rmf f1, [r5], #8` all the same.
+    ;
+    ; Nothing is converted on the way, which is the point. rmf is the only
+    ; bit-transparent way into the f-bank -- how -0.0, a denormal or a
+    ; hand-written NaN gets in -- and wmf is how a result is inspected bit by
+    ; bit (rmd it back and sub it) where comparing with feq would be vacuous.
+    rmf {fd: freg}, {op: memop} => $le(0x3B`8 @ fd @ op)
+    wmf {fs: freg}, {op: memop} => $le(0x3C`8 @ fs @ op)
+
     ; --- Register ALU & Transfer (8-bit Opcode, rd, rs, 14-bit 0) ---
     ; Two-address in the register file: `add r5, r6` is r5 += r6. rd is both
     ; source and destination, rs is only read, and rd == rs is legal everywhere --
@@ -431,33 +461,45 @@
     divs {rd: reg}, {rs1: reg}, {rs2: reg} => $le(0x5D`8 @ rd @ rs1 @ rs2 @ 0`9)
 
     ; --- Floating Point (0x5E .. 0x68) ---
-    ; f64 values are raw bit patterns living in the ordinary 64-bit registers.
-    ; There is no FP register file, no FP status word, no rounding-mode control
-    ; and no floating-point trap: an instruction produces a number or a NaN.
-    ; Arithmetic rounds to nearest, ties to even -- the host's default -- and that
-    ; is the only rounding the machine has.
+    ; Two banks, one set of fields. f0..f31 hold f64 values and r0..r31 hold
+    ; integers; the five operand bits mean the same thing in both, and the opcode
+    ; decides which bank a field names. Here the fields are written `fd` and `fs`,
+    ; and the two instructions that cross name both: fcld and fclsd read a GP
+    ; register at rs and write an f register at fd, while fcdl and fcdls read fs
+    ; and write an integer at rd.
     ;
-    ; Two shapes, and the asymmetry is worth seeing before writing any code:
+    ; There is no FP status word, no rounding-mode control and no
+    ; floating-point trap: an instruction produces a number or a NaN. Arithmetic
+    ; rounds to nearest, ties to even -- the host's default -- and that is the
+    ; only rounding the machine has.
     ;
-    ;   fcld/fclsd, fadd/fsub/fmul/fdiv, fcdl/fcdls  -- one source register.
-    ;       rs is read and left alone; rd is the destination.
-    ;   feq/flt/fle                                  -- two source registers.
-    ;       The compare reads rs1 and rs2 and writes rd = 1 or 0. Neither source
-    ;       is destroyed, so `feq r7, r7, r7` is "is r7 equal to itself" and a
+    ; Two shapes, both inside the f-bank:
+    ;
+    ;   fadd/fsub/fmul/fdiv, fmov          -- one source register.
+    ;       fs is read and left alone; fd is the destination.
+    ;   feq/flt/fle                        -- two source registers.
+    ;       The compare reads fs1 and fs2 and writes rd = 1 or 0. Neither source
+    ;       is destroyed, so `feq r7, f7, f7` is "is f7 equal to itself" and a
     ;       NaN there still answers 0. Three registers cost nine unused bits, the
     ;       same word shape mul uses.
     ;
-    ; Conversions source from rs, never from rd, so a value already in a register
-    ; costs nothing extra. fcld reads rs as an *unsigned* integer and fclsd as a
-    ; signed one; both write the bits of the resulting f64 into rd, and neither
-    ; can fail or produce a NaN -- every integer converts, and above 2^53 the odd
-    ; ones round rather than trap. The reverse pair reads the f64 *bits* from rs,
-    ; truncating toward zero rather than rounding; out-of-range and NaN saturate
-    ; the way Rust's `as` does -- NaN to 0, negatives to 0 for fcdl, +/-infinity
-    ; and overflow to the end of the type -- so a bad conversion is a number,
-    ; never a trap. No conversion can produce a NaN, so canonicalisation never
-    ; comes up on this path: float -> integer maps a NaN to 0, and integer ->
-    ; float cannot be one.
+    ; The comparisons are the one intentional crossing: the result lands in a GP
+    ; register, because the conditional jumps test GP registers and there is no
+    ; float branch, and because a predicate is only useful as a mask when and,
+    ; shl and shr can reach it. A float result would cost an fcdl before every
+    ; branch. So `feq rd, fs1, fs2` names rd from the r-bank and both sources
+    ; from the f-bank.
+    ;
+    ; Conversions are the numeric crossing, and the only one. fcld reads rs as an
+    ; *unsigned* integer and fclsd as a signed one; both write the resulting f64
+    ; into fd, and neither can fail or produce a NaN -- every integer converts,
+    ; and above 2^53 the odd ones round rather than trap. The reverse pair reads
+    ; fs, truncating toward zero rather than rounding; out-of-range and NaN
+    ; saturate the way Rust's `as` does -- NaN to 0, negatives to 0 for fcdl,
+    ; +/-infinity and overflow to the end of the type -- so a bad conversion is a
+    ; number, never a trap. No conversion can produce a NaN, so canonicalisation
+    ; never comes up on this path: float -> integer maps a NaN to 0, and
+    ; integer -> float cannot be one.
     ;
     ; NaN. Every arithmetic result that is NaN is written as one canonical
     ; pattern, 0x7FF8_0000_0000_0000, rather than carrying a payload, so a NaN
@@ -467,28 +509,29 @@
     ; fne/fge: `feq rd, a, b` then a logical not is exactly IEEE `!=` -- true for
     ; a NaN, and unable to tell a NaN from a real difference -- while `flt` then
     ; not is a hand-rolled `>=` that answers 1 for a NaN where IEEE says false.
-    ; flt and fle are rs1 < rs2 and rs1 <= rs2 in that order.
+    ; flt and fle are fs1 < fs2 and fs1 <= fs2 in that order.
     ;
-    ; fadd/fsub/fmul/fdiv are two-address in rd: the left operand is the old rd,
-    ; reinterpreted from its bits -- an integer left there is not converted, it is
-    ; nonsense-as-a-float -- and rs is the right operand. A zero divisor is not a
-    ; trap: fdiv gives +/-infinity, or NaN for 0/0, where divi quietly yields 0.
+    ; fadd/fsub/fmul/fdiv are two-address in fd: the left operand is the old fd
+    ; and fs is the right one, so a value needed twice is copied with fmov first
+    ; -- there is no free source field. A zero divisor is not a trap: fdiv gives
+    ; +/-infinity, or NaN for 0/0, where divi quietly yields 0.
     ;
-    ; There is no float immediate and no pseudo-instruction for one: a literal
-    ; constant is a #d64 in ROM read with rmd, or bits built up in a register.
-    ; 0x6C is the next free opcode after the compare block below, before the LR
-    ; ops at 0xE0.
-    fcld {rd: reg}, {rs: reg}             => $le(0x5E`8 @ rd @ rs @ 0`14)
-    fclsd {rd: reg}, {rs: reg}            => $le(0x5F`8 @ rd @ rs @ 0`14)
-    fcdl {rd: reg}, {rs: reg}             => $le(0x60`8 @ rd @ rs @ 0`14)
-    fcdls {rd: reg}, {rs: reg}            => $le(0x61`8 @ rd @ rs @ 0`14)
-    feq {rd: reg}, {rs1: reg}, {rs2: reg} => $le(0x62`8 @ rd @ rs1 @ rs2 @ 0`9)
-    flt {rd: reg}, {rs1: reg}, {rs2: reg} => $le(0x63`8 @ rd @ rs1 @ rs2 @ 0`9)
-    fle {rd: reg}, {rs1: reg}, {rs2: reg} => $le(0x64`8 @ rd @ rs1 @ rs2 @ 0`9)
-    fadd {rd: reg}, {rs: reg}             => $le(0x65`8 @ rd @ rs @ 0`14)
-    fsub {rd: reg}, {rs: reg}             => $le(0x66`8 @ rd @ rs @ 0`14)
-    fmul {rd: reg}, {rs: reg}             => $le(0x67`8 @ rd @ rs @ 0`14)
-    fdiv {rd: reg}, {rs: reg}             => $le(0x68`8 @ rd @ rs @ 0`14)
+    ; There is no float immediate and no pseudo-instruction for one. An integer
+    ; constant is an ldi followed by fcld; a constant with no integer equivalent
+    ; -- -0.0, a denormal, a NaN payload -- is a #d64 in ROM read with rmf. That
+    ; is also the only bit-transparent way into the bank (0x3B below), so no
+    ; conversion ever sees such a pattern.
+    fcld {fd: freg}, {rs: reg}               => $le(0x5E`8 @ fd @ rs @ 0`14)
+    fclsd {fd: freg}, {rs: reg}              => $le(0x5F`8 @ fd @ rs @ 0`14)
+    fcdl {rd: reg}, {fs: freg}               => $le(0x60`8 @ rd @ fs @ 0`14)
+    fcdls {rd: reg}, {fs: freg}              => $le(0x61`8 @ rd @ fs @ 0`14)
+    feq {rd: reg}, {fs1: freg}, {fs2: freg}  => $le(0x62`8 @ rd @ fs1 @ fs2 @ 0`9)
+    flt {rd: reg}, {fs1: freg}, {fs2: freg}  => $le(0x63`8 @ rd @ fs1 @ fs2 @ 0`9)
+    fle {rd: reg}, {fs1: freg}, {fs2: freg}  => $le(0x64`8 @ rd @ fs1 @ fs2 @ 0`9)
+    fadd {fd: freg}, {fs: freg}              => $le(0x65`8 @ fd @ fs @ 0`14)
+    fsub {fd: freg}, {fs: freg}              => $le(0x66`8 @ fd @ fs @ 0`14)
+    fmul {fd: freg}, {fs: freg}              => $le(0x67`8 @ fd @ fs @ 0`14)
+    fdiv {fd: freg}, {fs: freg}              => $le(0x68`8 @ fd @ fs @ 0`14)
 
     ; --- Compare (0x69 .. 0x6B) ---
     ; Two sources and one destination, with both sources left alone: `cmp rd, rs1,
@@ -531,7 +574,21 @@
     ; `fcmp; jgz` as "greater or unordered" and jlz/jez as false for a NaN.
     cmp {rd: reg}, {rs1: reg}, {rs2: reg}  => $le(0x69`8 @ rd @ rs1 @ rs2 @ 0`9)
     cmps {rd: reg}, {rs1: reg}, {rs2: reg} => $le(0x6A`8 @ rd @ rs1 @ rs2 @ 0`9)
-    fcmp {rd: reg}, {rs1: reg}, {rs2: reg} => $le(0x6B`8 @ rd @ rs1 @ rs2 @ 0`9)
+    fcmp {rd: reg}, {fs1: freg}, {fs2: freg} => $le(0x6B`8 @ rd @ fs1 @ fs2 @ 0`9)
+
+    ; --- Floating-point copy (0x6C) ---
+    ; fmov copies inside the f-bank: fd = fs, no conversion and no
+    ; canonicalisation, so every pattern survives -- a NaN payload or a -0.0
+    ; moved this way is still that pattern. It exists because the arithmetic is
+    ; two-address: `fadd fd, fs` destroys fd, so a value needed twice is copied
+    ; first, and a result is parked the same way while another is computed.
+    ; fd == fs is legal and does nothing.
+    ;
+    ; There is no r <-> f bit move: conversions convert, fmov copies inside the
+    ; bank, and memory (rmf/wmf at 0x3B) is the bit-transparent crossing. Those
+    ; three are also the whole of the f-bank's reachability -- a value enters by
+    ; ldi + fcld, by rmf, or by arithmetic on one that did.
+    fmov {fd: freg}, {fs: freg} => $le(0x6C`8 @ fd @ fs @ 0`14)
 
     ; --- Link Register Ops (0xE0 .. 0xE3) ---
     ; LR is a single 64-bit slot, seeded to 0, written by jlr and jlw with
@@ -610,8 +667,8 @@
     ; at 0xFE next to hlt, leaving 0x00 unassigned on purpose, so a zero word is
     ; IllegalInstruction rather than a silent no-op -- a whole ROM or RAM page of
     ; zeros is a bug, and this machine says so. Every opcode with no mnemonic here
-    ; is unassigned for that reason (0x00, 0x0C..0x1F, 0x26..0x2F, 0x3B..0x3F,
-    ; 0x42..0x4F, 0x50, 0x6C..0xDF, 0xF4..0xFD): no rule here and no arm in
+    ; is unassigned for that reason (0x00, 0x0C..0x1F, 0x26..0x2F, 0x3D..0x3F,
+    ; 0x42..0x4F, 0x50, 0x6D..0xDF, 0xF4..0xFD): no rule here and no arm in
     ; Instruction::decode, so a word there is IllegalInstruction rather than
     ; something invented.
     rtl => $le(0xF3`8 @ 0`24)

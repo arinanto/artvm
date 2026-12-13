@@ -31,9 +31,11 @@
 ;     r13        the second result of a two-result op, or a float operand
 ;     r14        saved link (test 8), ROM pointer for float/code constants
 ;     r16        feq/flt/fle result: 1 or 0, where no comparison wants a copy
+;     r17        test 9's float scratch page, RAM base + 0x200
 ;     r1         shift counts, for the register forms of shl/shr/shrs
 ;     r20..r24   RAM base and addresses, save/restore scratch, random source
 ;     r31        untouched, except for test 6's frame, which restores it
+;     f10..f15   test 9's float operands: 1.5, 2.25, actual, operand, expected, +0.0
 ;
 ; Tests, in the order they run:
 ;
@@ -71,9 +73,12 @@
 ;      r20 on both sides of the access
 ;   8  slr/llr: a link saved in a register across a nested jlw call, then put
 ;      back and returned through -- the argument register rides across unchanged
-;   9  floats: fcld/fclsd/fcdl/fcdls including unsigned input, truncation and
-;      saturation; fadd/fsub/fmul/fdiv; feq/flt/fle both ways; a NaN staying
-;      false to itself and canonical through arithmetic; fdiv by zero
+;   9  floats, both banks: rmf brings the constants in bit-exactly, fmov copies
+;      inside the f-bank without converting, fadd/fsub/fmul/fdiv and the
+;      comparisons, fcld/fclsd/fcdl/fcdls including unsigned input, truncation
+;      and saturation, a NaN payload that survives rmf and fmov but not
+;      arithmetic, -0.0 kept bit-exact through memory, and wmf/rmd showing the
+;      f-bank's bits and reading them back
 ;  10  offset addressing, the third pre/writeback code: written as
 ;      `[r20, #8]` with no `!`, read and written at Rs1 + imm, and Rs1 has to
 ;      come through untouched
@@ -98,8 +103,15 @@
 ;     r29 = 0x2B     the last expected value loaded (43, from test 11)
 ;     r15 = 0        test 13's last comparison, zeroed on the way out
 ;     r1  = 60       the last shift count the register forms used (test 3)
-;     r13 = 0x7FF0000000000000   +inf, the last float operand
+;     r13 = 0xFFFFFFFFFFFFFFFF   -1, the last integer conversion input (test 9)
 ;     r12 = 0        the last fcdl saturated to u64::MAX, and `not` zeroed it
+;     r17 = 0x0100000000000200   test 9's float scratch page
+;     f10 = 0x3FF8000000000000   1.5, test 9's first operand
+;     f11 = 0x4002000000000000   2.25
+;     f12 = 0x43F0000000000000   2^64, the last fcld
+;     f13 = 0x7FF0000000000000   +inf, the last rmf
+;     f14 = 0x43F0000000000000   2^64, the last expected constant
+;     f15 = 0x0000000000000000   +0.0
 ;
 ; The contract is r30 and Halted. The rest are consequences of what the last
 ; tests happened to leave, so they move if a test is edited; PC and LR move if
@@ -586,82 +598,188 @@ lr_inner:
     rtl
 
     ; -------------------------------------------------------------------------
-    ; 9. Floating point: conversions, arithmetic, comparisons, NaN (Test 9)
+    ; 9. Floating point: two banks, conversions, arithmetic, comparisons (Test 9)
     ; -------------------------------------------------------------------------
-    ; Every check here compares raw f64 bits with an integer `sub`, not with
-    ; feq, so a NaN cannot make a comparison vacuous. The constants are at the
-    ; end of the file; r14 is the ROM pointer that reads one.
+    ; The float constants live in ROM and enter the f-bank with rmf, which is
+    ; bit-transparent. 1.5 has no integer equivalent, so fcld could not produce
+    ; it without a second conversion and a divide, and a NaN payload or a -0.0
+    ; could not be produced at all.
+    ;
+    ; The ordinary arithmetic checks use feq against an expected constant loaded
+    ; the same way. That is exact once both sides are normal numbers: equality on
+    ; f64 is bit equality there. The NaN and -0.0 checks cannot use it -- a NaN
+    ; is false against itself, which would make the check vacuous, and -0.0
+    ; equals +0.0, which would hide a lost sign bit. Those compare raw bits
+    ; instead: store the f register with wmf, read the double back into a GP
+    ; register with rmd, and subtract.
+    ;
+    ; r14 is the ROM pointer for a constant, r17 the RAM scratch page.
 test_floats:
     ldi r30, #9
 
-    ; r10 = 1.5, r11 = 2.25 -- the two operands most checks use
-    ldi r14, #f_1_5
-    rmd r10, [r14]
-    ldi r14, #f_2_25
-    rmd r11, [r14]
+    ; r17 = RAM base + 0x200: 8-aligned, clear of the offsets tests 7 and 11 use,
+    ; so the f-bank can be stored and reloaded without touching r31 (test 6's
+    ; frame owns the stack and restores it).
+    ldi r17, #1
+    shli r17, #56
+    addi r17, #0x200
 
-    ; fadd: 1.5 + 2.25 = 3.75. The arithmetic is two-address in rd, so the left
-    ; operand is copied into the destination first.
-    mov r12, r10
-    fadd r12, r11
+    ; f10 = 1.5, f11 = 2.25 -- the two operands most checks use
+    ldi r14, #f_1_5
+    rmf f10, [r14]
+    ldi r14, #f_2_25
+    rmf f11, [r14]
+
+    ; f15 = +0.0 without a constant: zero in a GP register, then convert
+    zero r13
+    fcld f15, r13
+
+    ; fadd: 1.5 + 2.25 = 3.75. The arithmetic is two-address in fd and there is
+    ; no free source field, so the left operand is copied with fmov first.
+    fmov f12, f10
+    fadd f12, f11
+    ldi r14, #f_3_75
+    rmf f14, [r14]
+    feq r16, f12, f14
+    subi r16, #1
+    jnz r16, fail
+
+    ; fsub: 1.5 - 2.25 = -0.75
+    fmov f12, f10
+    fsub f12, f11
+    ldi r14, #f_neg_0_75
+    rmf f14, [r14]
+    feq r16, f12, f14
+    subi r16, #1
+    jnz r16, fail
+
+    ; fmul: 1.5 * 2.25 = 3.375
+    fmov f12, f10
+    fmul f12, f11
+    ldi r14, #f_3_375
+    rmf f14, [r14]
+    feq r16, f12, f14
+    subi r16, #1
+    jnz r16, fail
+
+    ; fdiv: 3.0 / 1.5 = 2.0
+    ldi r14, #f_3
+    rmf f12, [r14]
+    fdiv f12, f10
+    ldi r14, #f_2
+    rmf f14, [r14]
+    feq r16, f12, f14
+    subi r16, #1
+    jnz r16, fail
+
+    ; fdiv by zero: 1.5 / 0.0 = +inf, where divi would say 0
+    fmov f12, f10
+    fdiv f12, f15
+    ldi r14, #f_inf
+    rmf f14, [r14]
+    feq r16, f12, f14
+    subi r16, #1
+    jnz r16, fail
+
+    ; 0.0 / 0.0 = NaN, and it lands canonical. Bits, not feq: a NaN is false
+    ; against everything, so feq could not tell it from a wrong answer.
+    fmov f12, f15
+    fdiv f12, f15
+    wmf f12, [r17]
+    rmd r12, [r17]
+    ldi r14, #f_nan
+    rmd r29, [r14]
+    mov r15, r12
+    sub r15, r29
+    jnz r15, fail
+
+    ; NaN + 1.5 stays the canonical NaN
+    ldi r14, #f_nan
+    rmf f12, [r14]
+    fadd f12, f10
+    wmf f12, [r17]
+    rmd r12, [r17]
+    ldi r14, #f_nan
+    rmd r29, [r14]
+    mov r15, r12
+    sub r15, r29
+    jnz r15, fail
+
+    ; A NaN with a payload reaches the f-bank through rmf unchanged, and fmov
+    ; keeps it unchanged too: a copy is not an operation, so nothing
+    ; canonicalises it. The arithmetic below does rewrite it. The payload,
+    ; 0x7FF8_0000_0000_0123, is built in a GP register and stored with wmd, so
+    ; the expectation does not come from the memory the f-bank read.
+    ldi r29, #0x7FF8
+    shli r29, #48
+    ldi r12, #0x123
+    or r29, r12             ; r29 = 0x7FF8_0000_0000_0123
+    wmd r29, [r17]          ; ... into RAM ...
+    rmf f13, [r17]          ; ... into the f-bank, unchanged ...
+    wmf f13, [r17]          ; ... and back out
+    rmd r12, [r17]
+    mov r15, r12
+    sub r15, r29
+    jnz r15, fail
+
+    fmov f14, f13           ; fmov copied those bits ...
+    wmf f14, [r17]
+    rmd r12, [r17]
+    mov r15, r12
+    sub r15, r29            ; r29 is still the payload
+    jnz r15, fail
+
+    fadd f14, f10           ; ... and arithmetic did not keep them
+    wmf f14, [r17]
+    rmd r12, [r17]
+    ldi r14, #f_nan
+    rmd r29, [r14]
+    mov r15, r12
+    sub r15, r29
+    jnz r15, fail
+
+    ; -0.0 is reachable only through memory, and its sign bit must survive rmf:
+    ; 0x8000_0000_0000_0000, not zero. feq still calls it equal to +0.0,
+    ; because IEEE equality does not separate the zeros.
+    ldi r14, #f_neg_zero
+    rmf f13, [r14]
+    wmf f13, [r17]
+    rmd r12, [r17]
+    ldi r29, #0x8000
+    shli r29, #48           ; 0x8000_0000_0000_0000: the sign bit alone, built
+    mov r15, r12            ; here so a wrong table entry cannot agree with it
+    sub r15, r29
+    jnz r15, fail
+
+    feq r16, f13, f15
+    subi r16, #1
+    jnz r16, fail
+
+    ; wmf writes the bits as they are, and rmf reloads a value feq agrees with.
+    ldi r14, #f_3_75
+    rmf f12, [r14]
+    wmf f12, [r17]
+    rmd r12, [r17]
     ldi r14, #f_3_75
     rmd r29, [r14]
     mov r15, r12
     sub r15, r29
     jnz r15, fail
 
-    ; fsub: 1.5 - 2.25 = -0.75
-    mov r12, r10
-    fsub r12, r11
-    ldi r14, #f_neg_0_75
-    rmd r29, [r14]
-    mov r15, r12
-    sub r15, r29
-    jnz r15, fail
+    rmf f14, [r17]
+    feq r16, f12, f14
+    subi r16, #1
+    jnz r16, fail
 
-    ; fmul: 1.5 * 2.25 = 3.375
-    mov r12, r10
-    fmul r12, r11
-    ldi r14, #f_3_375
-    rmd r29, [r14]
-    mov r15, r12
-    sub r15, r29
-    jnz r15, fail
-
-    ; fdiv: 3.0 / 1.5 = 2.0
-    ldi r14, #f_3
-    rmd r12, [r14]
-    fdiv r12, r10
-    ldi r14, #f_2
-    rmd r29, [r14]
-    mov r15, r12
-    sub r15, r29
-    jnz r15, fail
-
-    ; fdiv by zero: 1.5 / 0.0 = +inf, where divi would say 0
-    zero r13
-    mov r12, r10
-    fdiv r12, r13
-    ldi r14, #f_inf
-    rmd r29, [r14]
-    mov r15, r12
-    sub r15, r29
-    jnz r15, fail
-
-    ; 0.0 / 0.0 = NaN, and it lands canonical
-    zero r12
-    fdiv r12, r13       ; r13 is still 0.0
-    ldi r14, #f_nan
-    rmd r29, [r14]
-    mov r15, r12
-    sub r15, r29
-    jnz r15, fail
-
-    ; NaN + 1.5 stays the same canonical NaN
-    ldi r14, #f_nan
-    rmd r12, [r14]
-    fadd r12, r10
-    ldi r14, #f_nan
+    ; wmf takes the same flags as wmd, and the register it moves is the address
+    ; one in the r-bank: this stores at r17 + 8 and leaves r17 moved, which is
+    ; what `!` means on a store.
+    ldi r14, #f_3_75
+    rmf f12, [r14]
+    wmf f12, [r17, #8]!     ; r17 += 8, mem[r17] = 3.75
+    subi r17, #8            ; put the page pointer back
+    rmd r12, [r17, #8]      ; the double is at the old r17 + 8
+    ldi r14, #f_3_75
     rmd r29, [r14]
     mov r15, r12
     sub r15, r29
@@ -670,95 +788,95 @@ test_floats:
     ; feq: false for 1.5 vs 2.25, true for a value against itself. The result
     ; goes to r16: the compares name three registers, none of them a destination
     ; shared with the operands.
-    feq r16, r10, r11
+    feq r16, f10, f11
     jnz r16, fail
-    feq r16, r10, r10
+    feq r16, f10, f10
     subi r16, #1
     jnz r16, fail
 
     ; flt: true for 1.5 < 2.25, false the other way round
-    flt r16, r10, r11
+    flt r16, f10, f11
     subi r16, #1
     jnz r16, fail
-    flt r16, r11, r10
+    flt r16, f11, f10
     jnz r16, fail
 
     ; fle: true for 2.25 <= 2.25
-    fle r16, r11, r11
+    fle r16, f11, f11
     subi r16, #1
     jnz r16, fail
 
     ; a NaN is false against itself, even for feq
     ldi r14, #f_nan
-    rmd r13, [r14]
-    feq r16, r13, r13
+    rmf f13, [r14]
+    feq r16, f13, f13
     jnz r16, fail
 
-    ; fcld: unsigned 7 -> 7.0. The conversion writes rd directly, so no staging
-    ; register is needed: the source is named and the destination is another one.
+    ; fcld: unsigned 7 -> 7.0. The integer stays in the r-bank, the result lands
+    ; in fd, and neither is destroyed.
     ldi r13, #7
-    fcld r12, r13
+    fcld f12, r13
     ldi r14, #f_7
-    rmd r29, [r14]
-    mov r15, r12
-    sub r15, r29
-    jnz r15, fail
+    rmf f14, [r14]
+    feq r16, f12, f14
+    subi r16, #1
+    jnz r16, fail
 
     ; fclsd: signed -7 -> -7.0
     ldi r13, #-7
-    fclsd r12, r13
+    fclsd f12, r13
     ldi r14, #f_neg_7
-    rmd r29, [r14]
-    mov r15, r12
-    sub r15, r29
-    jnz r15, fail
+    rmf f14, [r14]
+    feq r16, f12, f14
+    subi r16, #1
+    jnz r16, fail
 
     ; fcld reads the bits unsigned: all ones is 2^64, not -1
     ldi r13, #-1
-    fcld r12, r13
+    fcld f12, r13
     ldi r14, #f_2p64
-    rmd r29, [r14]
-    mov r15, r12
-    sub r15, r29
-    jnz r15, fail
+    rmf f14, [r14]
+    feq r16, f12, f14
+    subi r16, #1
+    jnz r16, fail
 
     ; fcdl truncates toward zero: 2.9 -> 2
     ldi r14, #f_2_9
-    rmd r13, [r14]
-    fcdl r12, r13
+    rmf f13, [r14]
+    fcdl r12, f13
     subi r12, #2
     jnz r12, fail
 
     ; fcdls truncates toward zero too: -2.9 -> -2
     ldi r14, #f_neg_2_9
-    rmd r13, [r14]
-    fcdls r12, r13
+    rmf f13, [r14]
+    fcdls r12, f13
     subi r12, #-2
     jnz r12, fail
 
     ; fcdl saturates rather than trapping: -1.5 -> 0
     ldi r14, #f_neg_1_5
-    rmd r13, [r14]
-    fcdl r12, r13
+    rmf f13, [r14]
+    fcdl r12, f13
     jnz r12, fail
 
     ; fcdls keeps the sign and truncates: -1.5 -> -1
     ldi r14, #f_neg_1_5
-    rmd r13, [r14]
-    fcdls r12, r13
+    rmf f13, [r14]
+    fcdls r12, f13
     subi r12, #-1
     jnz r12, fail
 
     ; NaN converts to 0 rather than trapping
     ldi r14, #f_nan
-    rmd r13, [r14]
-    fcdl r12, r13
+    rmf f13, [r14]
+    fcdl r12, f13
     jnz r12, fail
 
     ; +inf saturates to u64::MAX, so `not` leaves 0
     ldi r14, #f_inf
-    rmd r13, [r14]
-    fcdl r12, r13
+    rmf f13, [r14]
+    fcdl r12, f13
     not r12
     jnz r12, fail
 
@@ -950,6 +1068,7 @@ f_neg_2_9:    #d64 $le(0xC007_3333_3333_3333)   ; -2.9
 f_neg_1_5:    #d64 $le(0xBFF8_0000_0000_0000)   ; -1.5
 f_inf:        #d64 $le(0x7FF0_0000_0000_0000)   ; +inf
 f_nan:        #d64 $le(0x7FF8_0000_0000_0000)   ; canonical NaN
+f_neg_zero:   #d64 $le(0x8000_0000_0000_0000)   ; -0.0
 
 ; ldi r10, #42 ; rtl, and the same pair with 43 -- low word first, as wmd
 ; stores it. The first word is op 0x01 | rd=10<<19 | 42 = 0x0150_002A; the

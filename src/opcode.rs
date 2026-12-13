@@ -74,6 +74,10 @@ pub(crate) const wmh: u8 = 0x38;
 pub(crate) const wmw: u8 = 0x39;
 pub(crate) const wmd: u8 = 0x3A;
 
+// --- Floating point memory
+pub(crate) const rmf: u8 = 0x3B;
+pub(crate) const wmf: u8 = 0x3C;
+
 // --- Register jumps: op | rs ---
 pub(crate) const jtr: u8 = 0x40;
 pub(crate) const jlr: u8 = 0x41;
@@ -112,6 +116,9 @@ pub(crate) const fdiv: u8 = 0x68;
 pub(crate) const cmp: u8 = 0x69;
 pub(crate) const cmps: u8 = 0x6A;
 pub(crate) const fcmp: u8 = 0x6B;
+
+// --- Floating point extensions
+pub(crate) const fmov: u8 = 0x6C;
 
 // --- Link register: op | rs/rd | 0:19, or the 17-bit memory operand ---
 pub(crate) const llr: u8 = 0xE0;

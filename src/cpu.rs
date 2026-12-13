@@ -800,7 +800,7 @@ impl<'a> Cpu<'a> {
 }
 
 impl<'a> fmt::Display for Cpu<'a> {
-    /// The dump order is PC, LR, cycles, then the register file. `LR`
+    /// The dump order is PC, LR, cycles, then both register banks, GP first. `LR`
     /// sits next to `PC` because it is the other pointer the machine owns, and
     /// reading the two together is what makes a control-flow fault legible: `LR`
     /// of 0 on a return names the missing link without decoding a single

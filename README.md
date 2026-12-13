@@ -3,8 +3,8 @@
 A toy ISA and its virtual machine, written in Rust as a hands-on study of instruction
 encoding, machine state, and the execution loop. Learning project, not a product.
 
-This is **ArtISA v2**, which is what `main` runs: 32 general-purpose registers, an
-explicit destination on every instruction, no accumulator. v0, the accumulator machine, is
+This is **ArtISA v2**, which is what `main` runs: two banks of 32 registers (`r0`–`r31` for
+integers, `f0`–`f31` for `f64`), an explicit destination on every instruction, no accumulator. v0, the accumulator machine, is
 tagged **`v0-frozen`** and takes critical fixes only; the design record for the fork and
 the list of what is left is [`FUTURE.md`](FUTURE.md).
 
@@ -94,6 +94,9 @@ CPU State | PC: 0x00000084 (132) | LR: 0x0000000000000000 | Cycles: 81
  R28: 0x0000000000000000 | R29: 0x0000000000000000 | R30: 0x0000000000000000 | R31: 0x0100000010000000
 ```
 
+The dump also prints the float bank, `F0`–`F31`; it is all zero here and trimmed from the
+excerpt.
+
 `PC` is one word past the `hlt` because `hlt` returns `NextStep::Halt` and the loop
 adds 4 to `PC` before stopping. `LR` is 0 because `rtl` spent the last link and cleared it. The
 frame arithmetic is visible in the registers: `r20` is the empty-stack mark exactly as
@@ -128,7 +131,8 @@ src/instruction.rs    ISA spec (module docs), Instruction enum, decode, opcode()
 src/opcode.rs         The opcode table: one lower-case const per mnemonic, the only
                       place an opcode number is written in Rust
 src/cpu.rs            Machine state, NextStep, step, run, indexed_addr, icache, budget, dump
-src/register.rs       RegId and the 32-register file, a no-bounds-check indexer
+src/register.rs       RegId, GPRegister and FPRegister: the two 32-register banks, indexed
+                      with no bounds check
 src/memory.rs         Region-tagged address space, ROM/RAM/MMIO/random, alignment, bounds
 src/image.rs          The `.artim` container: pack, unpack, header validation
 src/assemble.rs       customasm as a library, ruleset embedded, diagnostics rendered
@@ -289,15 +293,16 @@ Semantics that are decided now, and easy to get wrong:
   remainder to `rs2`, `mul`/`muls` the high half of the 128-bit product there, and `divi`
   throws the remainder away. `rs1` is the factor or divisor and is not written — that second
   register field exists so the operand survives.
-- **Floats are `f64` bit patterns in the same slots, not a second register file.** `fcld`/
-  `fclsd` convert a register from an integer into a register, `fcdl`/`fcdls` convert one back
-  (truncating toward zero, saturating on overflow and NaN → 0, so no conversion traps), and
-  `fadd`/`fsub`/`fmul`/`fdiv` are two-address in `rd`. `feq`/`flt`/`fle` read two registers
-  and write 1/0 to a third. Arithmetic rounds to nearest, ties to even; `fdiv` by zero gives
-  ±∞ (NaN for `0/0`) where integer division gives 0; every arithmetic NaN is canonicalised
-  to `0x7FF8_0000_0000_0000`; and IEEE comparisons make any NaN false against everything,
-  itself included. There is no float immediate, no rounding-mode control, no FP status and
-  no FP trap — an unrepresentable result is a number.
+- **Floats live in their own bank, `f0`–`f31`, and a value is still an `f64` bit pattern.** `fcld`/
+  `fclsd` convert a GP register in, `fcdl`/`fcdls` convert one out (truncating toward zero,
+  saturating on overflow and NaN → 0, so no conversion traps), `fmbrf`/`fmbfr` move the 64
+  bits without converting, and `fadd`/`fsub`/`fmul`/`fdiv` are two-address in `fd`. `feq`/
+  `flt`/`fle` read two f registers and write 1/0 to a GP register, because the conditional
+  jumps only test GP registers. Arithmetic rounds to nearest, ties to even; `fdiv` by zero
+  gives ±∞ (NaN for `0/0`) where integer division gives 0; every arithmetic NaN is
+  canonicalised to `0x7FF8_0000_0000_0000`; and IEEE comparisons make any NaN false against
+  everything, itself included. There is no float immediate, no rounding-mode control, no FP
+  status and no FP trap — an unrepresentable result is a number.
 - **`shr` is logical, `shrs` is arithmetic, `shl` is logical**, and the `i` forms take the
   count from the instruction word. A shift count above 63 is `Trap::IllegalOperand`, from a
   register or an immediate; counts are `u64`, so negative is unrepresentable.

@@ -255,7 +255,8 @@ label in the source is a byte offset into the image and also a valid address (§
 
 | State      | Width | Notes                                                              |
 | ---------- | ----- | ------------------------------------------------------------------ |
-| `r0`–`r31` | 64    | general-purpose registers; the only operands instructions can name  |
+| `r0`–`r31` | 64    | the integer bank; named by every non-float instruction              |
+| `f0`–`f31` | 64    | the float bank; named only by float instructions (`fd`/`fs`)        |
 | `PC`       | 64    | address of the instruction **being executed**, not the next one     |
 | `LR`       | 64    | one link slot: 0 means empty, linking jumps write `PC + 4`          |
 | budget     | 64    | instructions left in this run; no instruction can read or write it  |
@@ -264,6 +265,11 @@ There is no accumulator either: every instruction names its destination, so noth
 implicit. There are no flags, no status register, no privilege levels, no interrupts, and no
 stack pointer. Signedness is a property of individual instructions, not of a register. Arithmetic
 is 64-bit only and wraps silently.
+
+The two banks share the operand encoding: `r3` and `f3` are the same five bits in different
+files, and the instruction — not the field — says which file is read or written. A GP
+register never becomes a float value on its own; `fcld`/`fclsd` convert, `fmbrf`/`fmbfr`
+move bits, and `rmf`/`wmf` do the same through memory (§6.6).
 
 ### 5.2 `PC` is the current instruction
 
@@ -301,10 +307,15 @@ add r7, r5          ; r7 = r3 + r5      -- when it is not
 `mul`/`muls`/`div`/`divs` take a third register because they produce two results: `rd` gets
 the low half or the quotient, `rs2` the high half or the remainder, and `rs1` — the factor
 or the divisor — is read and left alone. The three-register forms that read two sources and
-write one are `feq`/`flt`/`fle` and `cmp`/`cmps`/`fcmp`. Everything else is `rd, rs`.
+write one are `feq`/`flt`/`fle` — two f registers in, one GP register out — and
+`cmp`/`cmps`/`fcmp`. Everything else is `rd, rs`, or `fd, fs` in the float arithmetic.
 
 Naming one register in both slots is legal and means what it reads as: `add r5, r5` doubles
 `r5`, `mov r5, r5` does nothing.
+
+The float arithmetic is two-address in `fd` for the same reason, and the copy it needs is a
+move rather than a conversion: `fmov fd, fs` copies inside the f-bank, `fmbrf` brings bits
+in from a GP register and `fmbfr` takes them out (§6.6).
 
 ### 5.4 `r31` and the stack convention
 
@@ -458,12 +469,18 @@ overlapping doubles and traps `MisalignedAccess` on the second one.
 | `0x38` | `wmh src, memop` | store low 16 bits                                  |
 | `0x39` | `wmw src, memop` | store low 32 bits                                  |
 | `0x3A` | `wmd src, memop` | store all 64 bits                                  |
+| `0x3B` | `rmf fd, memop`  | `fd` = the 64 bits at the address, as `f64`        |
+| `0x3C` | `wmf fs, memop`  | store all 64 bits of `fs`                          |
 
 A load writes its first operand; a store only reads it, which is why the manual spells that
 one `src`. Every one of them moves its address register *before* the access is attempted in
 post and pre mode, and does so wrapping. A faulting load or store therefore leaves the
 pointer already moved — visible in the dump after the trap. The move happens even when the
 immediate is 0.
+
+`rmf`/`wmf` are `rmd`/`wmd` with the data register in the f-bank: same operand, same flags,
+same alignment rule, same writeback, and no conversion — the value goes in and out as the
+same 64 bits. They are the bit-transparent route between memory and a float (§6.6).
 
 Two idioms come straight out of this: `rmb r1, [r2], #1` is a one-instruction string walk,
 and `wmd r1, [r31, #-8]!` is a one-instruction push.
@@ -503,48 +520,63 @@ leaves the high half in `r11`, because `rs2` is written last. Division by zero i
 
 ### 6.6 Floating point (`f64`)
 
-Floats are not a separate register class: a value is a raw `f64` bit pattern in one of the
-same 64-bit registers. Conversions take one source register and write another; the four
-arithmetic ops are two-address in `rd`; the compares read two registers and write a third.
+`f0`–`f31` are a second bank of 64-bit registers, and a float value lives in one of them. The
+five operand bits are shared with `r0`–`r31`: `f3` and `r3` are the same bits in different
+files, and the instruction decides which file a field names. Nothing converts implicitly, so
+an integer in an f register is not a float-shaped integer — it *is* a float, and moving a
+value across the boundary takes an instruction that says which of the two things it does.
 
-| Opcode | Mnemonic          | Effect                                                       |
-| ------ | ----------------- | ------------------------------------------------------------ |
-| `0x5E` | `fcld rd, rs`     | `rd = (rs as u64 as f64)`                                    |
-| `0x5F` | `fclsd rd, rs`    | `rd = (rs as i64 as f64)`                                    |
-| `0x60` | `fcdl rd, rs`     | `rd = (f64 bits in rs) as u64` — truncating, saturating      |
-| `0x61` | `fcdls rd, rs`    | same, as `i64`                                               |
-| `0x62` | `feq rd, rs1, rs2`| `rd = (f64(rs1) == f64(rs2))` as 1/0                         |
-| `0x63` | `flt rd, rs1, rs2`| `rd = (f64(rs1) <  f64(rs2))` as 1/0                         |
-| `0x64` | `fle rd, rs1, rs2`| `rd = (f64(rs1) <= f64(rs2))` as 1/0                         |
-| `0x65` | `fadd rd, rs`     | `rd = f64(rd) + f64(rs)`                                     |
-| `0x66` | `fsub rd, rs`     | `rd = f64(rd) − f64(rs)`                                     |
-| `0x67` | `fmul rd, rs`     | `rd = f64(rd) × f64(rs)`                                     |
-| `0x68` | `fdiv rd, rs`     | `rd = f64(rd) ÷ f64(rs)`; divisor `0` gives ±∞, or NaN for `0/0` |
+| Opcode | Mnemonic | Effect |
+| ------ | -------- | ------ |
+| `0x5E` | `fcld fd, rs` | `fd = (rs as u64 as f64)` |
+| `0x5F` | `fclsd fd, rs` | `fd = (rs as i64 as f64)` |
+| `0x60` | `fcdl rd, fs` | `rd = (f64 in fs) as u64` — truncating, saturating |
+| `0x61` | `fcdls rd, fs` | same, as `i64` |
+| `0x62` | `feq rd, fs1, fs2` | `rd = (fs1 == fs2)` as 1/0 |
+| `0x63` | `flt rd, fs1, fs2` | `rd = (fs1 <  fs2)` as 1/0 |
+| `0x64` | `fle rd, fs1, fs2` | `rd = (fs1 <= fs2)` as 1/0 |
+| `0x65` | `fadd fd, fs` | `fd = fd + fs` |
+| `0x66` | `fsub fd, fs` | `fd = fd − fs` |
+| `0x67` | `fmul fd, fs` | `fd = fd × fs` |
+| `0x68` | `fdiv fd, fs` | `fd = fd ÷ fs`; divisor `0` gives ±∞, or NaN for `0/0` |
+| `0x6C` | `fmov fd, fs` | `fd = fs`, bits only, inside the bank |
+| `0x6D` | `fmbrf fd, rs` | `fd` = the 64 bits of a GP register, unconverted |
+| `0x6E` | `fmbfr rd, fs` | `rd` = the 64 bits of `fs`, unconverted |
 
-Three asymmetries are worth memorizing:
+The bank is crossed explicitly, in three ways and no others: numerically (`fcld`/`fclsd` in,
+`fcdl`/`fcdls` out), as bits (`fmbrf`/`fmbfr`), and as bits through memory (`rmf`/`wmf`,
+§6.4). The bit moves are exact — no conversion, no canonicalisation, no trap, source left
+alone — so a NaN payload, a denormal or a `−0.0` can be moved and stored even though
+arithmetic would rewrite the first one.
 
-- **Arithmetic reads `rd` as the left operand.** `fadd rd, rs` is `rd = rd + rs`, with the
-  bits on both sides reinterpreted as `f64`. Integer bits there are a bit pattern, not a
-  number — the ISA never converts implicitly, so `mov rd, ra` first.
-- **The comparisons do not read `rd`.** `feq rd, rs1, rs2` compares two registers and
-  overwrites `rd` with `1` or `0`.
-- **Conversions source from `rs`, not `rd`.** `fcdl rd, rs` reads the bits in `rs`, so
-  converting a value in a register needs no staging. `fcld` reads its bits as *unsigned*, so
+Four asymmetries are worth memorizing:
+
+- **Arithmetic reads `fd` as the left operand.** `fadd fd, fs` is `fd = fd + fs`, so a value
+  needed twice is copied first with `fmov`.
+- **The comparisons do not read `fd` at all.** They read `fs1` and `fs2` and write a GP
+  register, because the conditional jumps test GP registers, there is no float branch, and a
+  predicate is only a mask when `and`/`shl`/`shr` can reach it.
+- **Conversions cross the bank with one GP side each.** `fcld`/`fclsd` read `rs` and write
+  `fd`; `fcdl`/`fcdls` read `fs` and write `rd`. `fcld` reads its input as *unsigned*, so
   `0xFFFF_FFFF_FFFF_FFFF` converts to 1.8e19 rather than −1; `fclsd` is the signed form.
+- **`b` in `fmbrf`/`fmbfr` means all 64 bits**, not a bit count and not a boolean: the whole
+  register, with no NaN-boxing, no zeroed upper half and no undefined lane, because both
+  banks are exactly 64 bits wide.
 
 Truncation, not rounding: `fcdl`/`fcdls` round toward zero. Out-of-range and NaN saturate
 rather than trap: NaN → 0, negatives → 0 for `fcdl`, ±∞ and overflow → the end of the type.
 
 NaN is canonical: every arithmetic result that is NaN is stored as
-`0x7FF8_0000_0000_0000`, so a hand-written NaN payload does not survive an operation. IEEE
-comparison rules apply: a NaN compares false to everything, itself included, so `feq`, `flt`
-and `fle` all answer 0 for it. There is no unordered result to test, so a hand-rolled `>=`
-built as `flt; not` answers 1 for a NaN — IEEE says false — and `feq; not` is exactly `!=`,
-which is true for a NaN and cannot be told apart from a real difference.
+`0x7FF8_0000_0000_0000`, so a hand-written NaN payload does not survive an operation —
+though it survives `fmbrf`, `fmbfr`, `fmov`, `rmf` and `wmf` intact. IEEE comparison rules
+apply: a NaN compares false to everything, itself included, so `feq`, `flt` and `fle` all
+answer 0 for it. There is no unordered result to test, so a hand-rolled `>=` built as
+`flt; not` answers 1 for a NaN — IEEE says false — and `feq; not` is exactly `!=`, which is
+true for a NaN and cannot be told apart from a real difference.
 
 Arithmetic rounds to nearest, ties to even, with no way to change it. There is no float
-immediate and no pseudo-instruction for one: load a `#d64` constant with `rmd` (§9.3), or
-build the bits in a register.
+immediate and no pseudo-instruction for one: load a `#d64` constant with `rmf` (§9.3), or
+build the bits in a GP register and move them in with `fmbrf`.
 
 ### 6.7 Compare — `rd, rs1, rs2`
 
@@ -555,7 +587,7 @@ result is a full-width `−1`, `0` or `+1`.
 | ------ | ------------------- | -------------------- |
 | `0x69` | `cmp rd, rs1, rs2`  | `u64`                |
 | `0x6A` | `cmps rd, rs1, rs2` | `i64`                |
-| `0x6B` | `fcmp rd, rs1, rs2` | `f64`                |
+| `0x6B` | `fcmp rd, fs1, fs2` | `f64`                |
 
 `−1` is also a mask: `cmp r1, r2, r3` followed by `shrsi r1, #63` leaves all ones exactly
 when `r2 < r3`, which is how a branchless select is written with no `cmov`. The sign of the
@@ -610,7 +642,7 @@ until something fetches or accesses it.
 
 ### 6.10 Opcode map
 
-Assigned: 67 of 256.
+Assigned: 72 of 256.
 
 ```
 0x01 ldi   0x02 addi  0x03 subi  0x04 muli  0x05 divi
@@ -619,6 +651,7 @@ Assigned: 67 of 256.
 0x20 jez   0x21 jnz   0x22 jgz   0x23 jlz   0x24 jmp   0x25 jlw
 0x30 rmb   0x31 rmbs  0x32 rmh   0x33 rmhs  0x34 rmw   0x35 rmws
 0x36 rmd   0x37 wmb   0x38 wmh   0x39 wmw   0x3A wmd
+0x3B rmf   0x3C wmf
 0x40 jtr   0x41 jlr
 0x51 mov   0x52 and   0x53 or    0x54 xor
 0x55 shl   0x56 shr   0x57 shrs  0x58 add   0x59 sub
@@ -626,13 +659,14 @@ Assigned: 67 of 256.
 0x5E fcld  0x5F fclsd 0x60 fcdl  0x61 fcdls 0x62 feq
 0x63 flt   0x64 fle   0x65 fadd  0x66 fsub  0x67 fmul  0x68 fdiv
 0x69 cmp   0x6A cmps  0x6B fcmp
+0x6C fmov  0x6D fmbrf 0x6E fmbfr
 0xE0 llr   0xE1 slr   0xE2 rlr   0xE3 wlr
 0xF0 zero  0xF1 not   0xF2 lpc   0xF3 rtl   0xFE nop   0xFF hlt
 ```
 
 Everything else is unassigned and traps `IllegalInstruction`. `0x00` is deliberately
 unassigned — a zero word is a bug, not a no-op, which is why `nop` sits next to `hlt` at
-`0xFE`. `0x50` is free (it was `lda`; `mov` took `0x51`), `0x6C`–`0xDF` is the gap between
+`0xFE`. `0x50` is free (it was `lda`; `mov` took `0x51`), `0x6F`–`0xDF` is the gap between
 the arithmetic and the LR ops, and `0xF4`–`0xFD` belonged to a retired control-flow layout, so
 a stale image fails instead of executing as something else.
 
@@ -663,14 +697,15 @@ a stale image fails instead of executing as something else.
 - **`hlt` falls through one word.** `PC` in the dump is `hlt`'s address plus 4.
 - **`LR` is one slot.** Nothing checks nesting depth; only emptiness is detectable, and only
   by `rtl`.
-- **Floating point is `f64` on raw bits, and the register shapes are not uniform.**
-  `fadd`/`fsub`/`fmul`/`fdiv` are two-address in `rd`, the compares read two registers and
-  write a third, and conversions read one register and write another. A value is only a
-  float by convention — put integer bits where a float op expects them and you get a
-  reinterpretation, not a conversion.
+- **The float bank is separate, and its shapes are not uniform.** `fadd`/`fsub`/`fmul`/
+  `fdiv` are two-address in `fd`, the compares read two f registers and write a GP register,
+  and the boundary is crossed only by name: `fcld`/`fclsd` convert in, `fcdl`/`fcdls` convert
+  out, `fmbrf`/`fmbfr` move bits, `fmov` copies inside the bank. Nothing reinterprets
+  silently, so no integer bits become a number without an instruction that says "convert".
 - **No float trap ever fires, and NaN is canonical.** `fdiv` by zero gives ±∞ (NaN for
   `0/0`) where `divi` gives 0, float→int saturates (NaN → 0) instead of trapping, and every
-  arithmetic NaN is rewritten to `0x7FF8_0000_0000_0000`.
+  arithmetic NaN is rewritten to `0x7FF8_0000_0000_0000` — a payload survives only the
+  instructions that move bits.
 
 ## 7. Memory map
 
@@ -736,7 +771,7 @@ Every load, store **and instruction fetch** requires `addr & (width − 1) == 0`
 | `rmb`/`wmb` | 1 | any address        |
 | `rmh`/`wmh` | 2 | multiple of 2      |
 | `rmw`/`wmw`, fetch | 4 | multiple of 4 |
-| `rmd`/`wmd`, `rlr`/`wlr` | 8 | multiple of 8 |
+| `rmd`/`wmd`, `rmf`/`wmf`, `rlr`/`wlr` | 8 | multiple of 8 |
 
 The check runs **before** the region is dispatched, so a misaligned store to ROM is
 `MisalignedAccess`, not `BusFault`. Because fetch is a 4-byte read, a jump to an address that
@@ -984,8 +1019,8 @@ Useful idioms:
 
 A float literal comes in the same way, because there is no float immediate: write the
 `f64` bit pattern as a `#d64` (`1.0` is `0x3FF0_0000_0000_0000`, `−2.5` is
-`0xC004_0000_0000_0000`) and `rmd` it, or build the pattern with integer ops and put it in
-a register for `fadd`/`fmul`/… and the compares.
+`0xC004_0000_0000_0000`) and `rmf` it, or build the pattern with integer ops and `fmbrf` it
+into an f register for `fadd`/`fmul`/… and the compares.
 
 ### 9.4 Alignment
 
@@ -1059,6 +1094,9 @@ CPU State | PC: 0x00000020 (32) | LR: 0x0000000000000000 | Cycles: 66
 - `PC` is decimal and hex, because it is the number you compare against labels and dumps.
 - `LR` sits next to `PC`: `LR: 0` on a return names the missing link without decoding an
   instruction.
+- The registers come in two banks, `R0`–`R31` then `F0`–`F31`, printed to `u64` bits either
+  way. The excerpts above are trimmed to the bank the program used; `F` reads all zero until
+  something touches the float bank.
 - `Cycles` is how many instructions the run retired, branches and `hlt` included. It is the
   `-c` budget's consumption, not a wall-clock measure, and the counter resets on every
   `run` call. An instruction that traps is fetched but not counted, so on a fault the number
@@ -1195,7 +1233,7 @@ Things that are not there, so you do not go looking:
 - **Floating point is `f64` only**: no `f32` or narrower type, no float immediate or
   pseudo-instruction, no rounding-mode control, no FP status or traps, and no 128-bit
   arithmetic beyond the two-word products of `mul`/`muls`. A float constant is a `#d64`
-  in ROM read with `rmd`.
+  in ROM read with `rmf`, or bits moved in with `fmbrf`.
 - **No 64-bit immediate and no pseudo-instructions.** Build wide constants by hand.
 - **No compare-with-immediate** (`cmpi`/`cmpsi`). The three compares are register-only, so a
   constant costs an `ldi` into a scratch register first.

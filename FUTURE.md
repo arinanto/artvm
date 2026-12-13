@@ -362,6 +362,8 @@ A5's seed landed after them, so what is left is the tooling around the list.
 - **A hardwired zero register.** `zero rd` already exists and costs nothing.
 - **Scaling memory offsets by access width.** It would make the `MisalignedAccess`
   trap unreachable instead of reachable. Held in reserve if ±2 KiB ever pinches.
-- **A separate FP register file or FP status word.** `f64` in the ordinary
-  registers, with one canonical NaN, keeps the machine's state list short enough to
-  print in a dump.
+- **A separate FP register file or FP status word.** The file landed in v2 anyway
+  (`f0`–`f31`, with `fmbrf`/`fmbfr` as the bit-transparent register crossing), because
+  the two-bank split turned out to cost one dump section and no encoding; the
+  *status word* stays rejected — rounding is fixed and one canonical NaN keeps the
+  machine's state list short enough to print.

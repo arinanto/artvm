@@ -73,12 +73,12 @@
 ;      r20 on both sides of the access
 ;   8  slr/llr: a link saved in a register across a nested jlw call, then put
 ;      back and returned through -- the argument register rides across unchanged
-;   9  floats, both banks: rmf brings the constants in bit-exactly, fmov copies
-;      inside the f-bank without converting, fadd/fsub/fmul/fdiv and the
-;      comparisons, fcld/fclsd/fcdl/fcdls including unsigned input, truncation
-;      and saturation, a NaN payload that survives rmf and fmov but not
-;      arithmetic, -0.0 kept bit-exact through memory, and wmf/rmd showing the
-;      f-bank's bits and reading them back
+;   9  floats, both banks: rmf brings the constants in, fmbrf and fmbfr move
+;      bits across the banks without converting, fmov copies inside the f-bank,
+;      fadd/fsub/fmul/fdiv and the comparisons, fcld/fclsd/fcdl/fcdls including
+;      unsigned input, truncation and saturation, a NaN payload that survives
+;      fmbrf, fmbfr and fmov but not arithmetic, -0.0 kept bit-exact, and the
+;      wmf/rmf memory pair including its writeback flag
 ;  10  offset addressing, the third pre/writeback code: written as
 ;      `[r20, #8]` with no `!`, read and written at Rs1 + imm, and Rs1 has to
 ;      come through untouched
@@ -610,8 +610,9 @@ lr_inner:
     ; f64 is bit equality there. The NaN and -0.0 checks cannot use it -- a NaN
     ; is false against itself, which would make the check vacuous, and -0.0
     ; equals +0.0, which would hide a lost sign bit. Those compare raw bits
-    ; instead: store the f register with wmf, read the double back into a GP
-    ; register with rmd, and subtract.
+    ; instead, with fmbfr: the pattern moves to a GP register in one instruction
+    ; and the `sub` is an integer comparison. The memory half of the same pair
+    ; is covered further down, by the 3.75 round trip and its writeback.
     ;
     ; r14 is the ROM pointer for a constant, r17 the RAM scratch page.
 test_floats:
@@ -685,8 +686,7 @@ test_floats:
     ; against everything, so feq could not tell it from a wrong answer.
     fmov f12, f15
     fdiv f12, f15
-    wmf f12, [r17]
-    rmd r12, [r17]
+    fmbfr r12, f12
     ldi r14, #f_nan
     rmd r29, [r14]
     mov r15, r12
@@ -697,8 +697,7 @@ test_floats:
     ldi r14, #f_nan
     rmf f12, [r14]
     fadd f12, f10
-    wmf f12, [r17]
-    rmd r12, [r17]
+    fmbfr r12, f12
     ldi r14, #f_nan
     rmd r29, [r14]
     mov r15, r12
@@ -708,30 +707,26 @@ test_floats:
     ; A NaN with a payload reaches the f-bank through rmf unchanged, and fmov
     ; keeps it unchanged too: a copy is not an operation, so nothing
     ; canonicalises it. The arithmetic below does rewrite it. The payload,
-    ; 0x7FF8_0000_0000_0123, is built in a GP register and stored with wmd, so
-    ; the expectation does not come from the memory the f-bank read.
+    ; 0x7FF8_0000_0000_0123, is built in a GP register and moved in with fmbrf,
+    ; so the expectation never goes through the instruction under test.
     ldi r29, #0x7FF8
     shli r29, #48
     ldi r12, #0x123
     or r29, r12             ; r29 = 0x7FF8_0000_0000_0123
-    wmd r29, [r17]          ; ... into RAM ...
-    rmf f13, [r17]          ; ... into the f-bank, unchanged ...
-    wmf f13, [r17]          ; ... and back out
-    rmd r12, [r17]
+    fmbrf f13, r29          ; ... straight into the f-bank ...
+    fmbfr r12, f13          ; ... and back out, unchanged
     mov r15, r12
     sub r15, r29
     jnz r15, fail
 
     fmov f14, f13           ; fmov copied those bits ...
-    wmf f14, [r17]
-    rmd r12, [r17]
+    fmbfr r12, f14
     mov r15, r12
     sub r15, r29            ; r29 is still the payload
     jnz r15, fail
 
     fadd f14, f10           ; ... and arithmetic did not keep them
-    wmf f14, [r17]
-    rmd r12, [r17]
+    fmbfr r12, f14
     ldi r14, #f_nan
     rmd r29, [r14]
     mov r15, r12
@@ -743,8 +738,7 @@ test_floats:
     ; because IEEE equality does not separate the zeros.
     ldi r14, #f_neg_zero
     rmf f13, [r14]
-    wmf f13, [r17]
-    rmd r12, [r17]
+    fmbfr r12, f13
     ldi r29, #0x8000
     shli r29, #48           ; 0x8000_0000_0000_0000: the sign bit alone, built
     mov r15, r12            ; here so a wrong table entry cannot agree with it

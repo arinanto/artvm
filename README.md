@@ -19,15 +19,17 @@ debugging from the user's side.
 
 ## Status
 
-**It runs real programs end to end, memory included.** Four examples assemble and run
-against the v2 ISA, and those four are the whole set: the other programs written for this
+**It runs real programs end to end, memory included.** Five examples assemble and run
+against the v2 ISA, and those five are the whole set: the other programs written for this
 machine now live in their own project. `stdout.asm` is the smallest `StdoutDevice` program;
 `call.asm` checks the call machinery against itself — a leaf call, a call through a
 register, a frame in `r31` with a two-deep nesting — and prints one letter per passing
 check; `validation.asm` is the instruction-set smoke test, one numbered test per instruction
-class, reporting through `r30` in the state dump; and `fileprint.asm` streams a file to
-stdout through the `FileMapDevice` and `StdoutDevice` windows, stopping at the first byte
-that is not basic ASCII.
+class, reporting through `r30` in the state dump; `floats.asm` is the f-bank in one screen
+of output — arithmetic, conversions, a negative value, and the bit view that shows why
+`0.1 + 0.2` is not `0.3`; and `fileprint.asm` streams a file to stdout through the
+`FileMapDevice` and `StdoutDevice` windows, stopping at the first byte that is not basic
+ASCII.
 
 - `Cpu`: `r0`–`r31` (all `u64`, `r31` seeded with the top of RAM), `PC`, `LR`, and a
   `cycles` counter for the run. `step` reads the word at `PC` — bounds-checked,
@@ -143,6 +145,7 @@ asm/artisa.ruleset.asm customasm rules — the assembler's copy of the opcode ta
 asm/examples/         stdout.asm (the smallest StdoutDevice program: a string to MMIO),
                       call.asm (jlw/jlr/rtl, a stack in r31, pre/post memory ops — self-checking),
                       validation.asm (instruction-set smoke test, one numbered test per class),
+                      floats.asm (the f-bank end to end, ending in fmbfr bit output),
                       fileprint.asm (FileMapDevice + StdoutDevice: a file streamed to stdout)
 ```
 

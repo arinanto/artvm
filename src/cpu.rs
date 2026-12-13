@@ -628,6 +628,16 @@ impl<'a> Cpu<'a> {
                 self.fprs[inst.rd()] = self.fprs[inst.rs()];
                 Ok(NextStep::Continue)
             }
+            // fmbrf fd, rs                     GP register -> f-bank, bits only
+            op::fmbrf => {
+                self.fprs[inst.rd()] = f64::from_bits(self.gprs[inst.rs()]);
+                Ok(NextStep::Continue)
+            }
+            // fmbfr rd, fs                     f-bank -> GP register, bits only
+            op::fmbfr => {
+                self.gprs[inst.rd()] = self.fprs[inst.rs()].to_bits();
+                Ok(NextStep::Continue)
+            }
 
             // --- comparisons
             // cmp rd, rs1, rs2

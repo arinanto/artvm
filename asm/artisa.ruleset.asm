@@ -31,8 +31,9 @@
 ;     single register      op:8  rd:5  -:19
 ;     zero-operand         op:8
 ;
-; Both banks use these shapes unchanged: `fmov` is the reg-reg one and
-; `rmf`/`wmf` are the load and store ones with the data register in the f-bank.
+; Both banks use these shapes unchanged: `fmov` and the bit moves
+; `fmbrf`/`fmbfr` are the reg-reg one, and `rmf`/`wmf` are the load and store
+; ones with the data register in the f-bank.
 ;
 ; Naming, and it is the whole of the convention: `rd` is written and `rs` is
 ; only read, unless an instruction says otherwise. `rd` is bits 23..19, the
@@ -90,7 +91,8 @@
 ; Two subrules, one per bank, because the bank is a property of the instruction
 ; and not of the bits. The float rules name `freg` and everything else names
 ; `reg`, so `fadd f1, r2` and `mov f1, f2` are match errors here instead of
-; words the VM would decode and act on. The field is five bits either way, which
+; words the VM would decode and act on, and the same classes catch a
+; transposed bit move (`fmbrf r1, f2`). The field is five bits either way, which
 ; is why one RegId indexes both files in the VM -- the opcode's arm decides.
 #subruledef reg {
     r{n: u5} => n`5
@@ -518,8 +520,9 @@
     ;
     ; There is no float immediate and no pseudo-instruction for one. An integer
     ; constant is an ldi followed by fcld; a constant with no integer equivalent
-    ; -- -0.0, a denormal, a NaN payload -- is a #d64 in ROM read with rmf. That
-    ; is also the only bit-transparent way into the bank (0x3B below), so no
+    ; -- -0.0, a denormal, a NaN payload -- is a #d64 in ROM read with rmf, or
+    ; built in a GP register and moved in with fmbrf. Those two are also the
+    ; only bit-transparent ways into the bank (0x3B and 0x6D below), so no
     ; conversion ever sees such a pattern.
     fcld {fd: freg}, {rs: reg}               => $le(0x5E`8 @ fd @ rs @ 0`14)
     fclsd {fd: freg}, {rs: reg}              => $le(0x5F`8 @ fd @ rs @ 0`14)
@@ -576,7 +579,7 @@
     cmps {rd: reg}, {rs1: reg}, {rs2: reg} => $le(0x6A`8 @ rd @ rs1 @ rs2 @ 0`9)
     fcmp {rd: reg}, {fs1: freg}, {fs2: freg} => $le(0x6B`8 @ rd @ fs1 @ fs2 @ 0`9)
 
-    ; --- Floating-point copy (0x6C) ---
+    ; --- Floating-point copy and bit moves (0x6C .. 0x6E) ---
     ; fmov copies inside the f-bank: fd = fs, no conversion and no
     ; canonicalisation, so every pattern survives -- a NaN payload or a -0.0
     ; moved this way is still that pattern. It exists because the arithmetic is
@@ -584,11 +587,28 @@
     ; first, and a result is parked the same way while another is computed.
     ; fd == fs is legal and does nothing.
     ;
-    ; There is no r <-> f bit move: conversions convert, fmov copies inside the
-    ; bank, and memory (rmf/wmf at 0x3B) is the bit-transparent crossing. Those
-    ; three are also the whole of the f-bank's reachability -- a value enters by
-    ; ldi + fcld, by rmf, or by arithmetic on one that did.
-    fmov {fd: freg}, {fs: freg} => $le(0x6C`8 @ fd @ fs @ 0`14)
+    ; fmbrf and fmbfr are the register half of the rmf/wmf pair: the same 64
+    ; bits moved straight between a GP register and an f register instead of
+    ; through memory. `b` is the whole 64-bit pattern -- not a bit count, not a
+    ; boolean -- and nothing is converted or canonicalised on the way, so a NaN
+    ; payload or a -0.0 survives one intact and neither instruction can trap.
+    ; They are total where other ISAs are not: ARM64 undefines a mismatched
+    ; width, RISC-V NaN-boxes a 32-bit write, x86 zeroes the unused lane and
+    ; LoongArch calls the untouched half "uncertain" -- here both sides are 64
+    ; bits, so none of those rules exist and the copy is exact by construction.
+    ;
+    ; Direction is in the name, source bank first: fmbrf is r -> f -- a GP
+    ; register becomes a float pattern -- and fmbfr is f -> r. A transposed
+    ; mnemonic is caught by the operand classes rather than by luck:
+    ; `fmbrf r1, f2` and `fmbfr f1, r2` are match errors, so the pair cannot be
+    ; swapped at assembly time and then run on the wrong bank.
+    ;
+    ; With these the f-bank is crossed explicitly, in three ways and no others:
+    ; number (fcld/fclsd and fcdl/fcdls), bits (fmbrf/fmbfr), memory (rmf/wmf).
+    ; fmov is the fourth move and stays inside the bank.
+    fmov {fd: freg}, {fs: freg}  => $le(0x6C`8 @ fd @ fs @ 0`14)
+    fmbrf {fd: freg}, {rs: reg}  => $le(0x6D`8 @ fd @ rs @ 0`14)
+    fmbfr {rd: reg}, {fs: freg}  => $le(0x6E`8 @ rd @ fs @ 0`14)
 
     ; --- Link Register Ops (0xE0 .. 0xE3) ---
     ; LR is a single 64-bit slot, seeded to 0, written by jlr and jlw with
@@ -668,7 +688,7 @@
     ; IllegalInstruction rather than a silent no-op -- a whole ROM or RAM page of
     ; zeros is a bug, and this machine says so. Every opcode with no mnemonic here
     ; is unassigned for that reason (0x00, 0x0C..0x1F, 0x26..0x2F, 0x3D..0x3F,
-    ; 0x42..0x4F, 0x50, 0x6D..0xDF, 0xF4..0xFD): no rule here and no arm in
+    ; 0x42..0x4F, 0x50, 0x6F..0xDF, 0xF4..0xFD): no rule here and no arm in
     ; Instruction::decode, so a word there is IllegalInstruction rather than
     ; something invented.
     rtl => $le(0xF3`8 @ 0`24)

@@ -117,8 +117,10 @@ pub(crate) const cmp: u8 = 0x69;
 pub(crate) const cmps: u8 = 0x6A;
 pub(crate) const fcmp: u8 = 0x6B;
 
-// --- Floating point extensions
+// --- Floating-point register moves: copy inside the bank, bits across it ---
 pub(crate) const fmov: u8 = 0x6C;
+pub(crate) const fmbrf: u8 = 0x6D;
+pub(crate) const fmbfr: u8 = 0x6E;
 
 // --- Link register: op | rs/rd | 0:19, or the 17-bit memory operand ---
 pub(crate) const llr: u8 = 0xE0;

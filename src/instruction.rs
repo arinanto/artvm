@@ -4,10 +4,10 @@
 //! --- Arinanto Toy ISA (ArtISA) v2 ---
 //! Inspired by TIS-100 and RISC
 //!
-//! 32 general-purpose 64-bit registers r0..r31 and nothing else. Every
-//! instruction names its destination: there is no accumulator, no implicit
-//! operand, and no instruction that reads or writes a register it was not
-//! given. No register is hardwired. r31 is ordinary; the VM seeds it with one
+//! Two banks of 32 registers: r0..r31 hold 64-bit integers, f0..f31 hold 64-bit
+//! floats. Every instruction names its destination: there is no accumulator, no
+//! implicit operand, and no instruction that reads or writes a register it was
+//! not given. No register is hardwired. r31 is ordinary; the VM seeds it with one
 //! past the end of RAM, and a stack is a convention built on that by programs,
 //! not a mechanism this ISA knows about.
 //!
@@ -37,6 +37,10 @@
 //!     single register      op:8  rd:5   -:19
 //!     zero-operand         op:8
 //!
+//! Both banks use these shapes unchanged: `fd` and `fs` name the f-bank in the
+//! same bit positions as `rd` and `rs`, and the opcode decides which file a
+//! field names, so the five bits alone never say.
+//!
 //! `rd` is written and `rs` is only read, unless an instruction says otherwise.
 //! rd is bits 23..19, the first operand field of every form that has one; rs is
 //! bits 18..14 and rs2 bits 13..9. The ALU forms are two-address: `add rd, rs`
@@ -50,7 +54,8 @@
 //! and 17 -> 12 bits of memory offset. rlr and wlr write LR and need no
 //! destination, so both keep 17 bits. FUTURE.md §3-§4 is the record.
 //!
-//! Machine state is r0..r31, PC and LR, all u64, plus the memory bus. LR starts
+//! Machine state is r0..r31, f0..f31, PC and LR, all u64, plus the memory bus.
+//! LR starts
 //! at 0 and is the one place a return address can live without memory: jlw and
 //! jlr write `PC + 4` into it, rtl reads it and clears it, so a nonzero value
 //! means a link is pending. 0 is a sound sentinel because a fetched PC is at
@@ -279,45 +284,60 @@ pub enum Instruction {
     divs(R1R2R3), // Signed divide (quotient -> rd, remainder -> rs2)
 
     // --- Floating point (f64 only) ---
-    // A float is not a new storage class: it is an f64 bit pattern in one of
-    // the same 64-bit registers, and `f64::from_bits`/`to_bits` is the whole of
-    // the conversion between the two views. There is no FP register file, no
-    // status word, no rounding-mode control and no FP trap -- every rule below
-    // terminates, and an unrepresentable result is a number (NaN or +/-infinity)
-    // rather than a Trap.
+    // f0..f31 are the f-bank: 32 registers holding f64. They are the same five
+    // operand bits as r0..r31 -- the opcode decides which file a field names --
+    // so no encoding moved when the bank was split off the general registers,
+    // and one RegId still indexes both. There is no status word, no
+    // rounding-mode control and no FP trap: every rule below terminates, and an
+    // unrepresentable result is a number (NaN or +/-infinity) rather than a
+    // Trap.
     //
-    // Two shapes, both reused in place. Conversions and arithmetic take one
-    // source register; the comparisons take two. rd is always written, rs is
-    // always read and left alone, and in the arithmetic rd is *also* the left
-    // operand -- so an integer sitting in rd is reinterpreted as a bit pattern,
-    // not converted. The comparisons read two registers and no third, which is
-    // the asymmetry to remember: `feq rd, rs1, rs2` never reads rd.
+    // Two shapes, both inside the f-bank. Arithmetic takes one source register;
+    // the comparisons take two. fd is written and is *also* the left operand in
+    // the arithmetic, so `fadd fd, fs` reads fd and fs and writes fd; fs is read
+    // and left alone. The comparisons read fs1 and fs2 and write no f register
+    // at all -- see below.
     //
-    // Conversions source from rs, never from rd. Integer -> float cannot fail
-    // or produce a NaN; float -> integer truncates toward zero and saturates the
-    // way Rust's `as` does (NaN -> 0, negatives -> 0 for fcdl, +/-infinity and
-    // overflow to the end of the type), so no conversion is the instruction
-    // that traps.
+    // The bank is crossed explicitly, in three ways and no others: numerically
+    // (fcld/fclsd in, fcdl/fcdls out), as bits (fmbrf in, fmbfr out), and as
+    // bits through memory (rmf/wmf). Nothing converts implicitly anywhere, so a
+    // register named by a float instruction is an f register and the bits in it
+    // are a float -- not an integer waiting to be reinterpreted.
+    //
+    // Conversions read a GP register at rs and write fd, or read fs and write a
+    // GP register at rd. Integer -> float cannot fail or produce a NaN;
+    // float -> integer truncates toward zero and saturates the way Rust's `as`
+    // does (NaN -> 0, negatives -> 0 for fcdl, +/-infinity and overflow to the
+    // end of the type), so no conversion is the instruction that traps.
+    //
+    // The comparisons are the one deliberate crossing into the r-bank: they
+    // read fs1 and fs2 and write rd = 1/0 (-1/0/+1 for fcmp), because the
+    // conditional jumps test GP registers, there is no float branch, and a
+    // predicate is only a mask when and/shl/shr can reach it.
     //
     // Arithmetic rounds to nearest, ties to even, with no way to ask otherwise.
     // A NaN result is written in one canonical pattern instead of carrying a
-    // payload, so a NaN payload is not observable in an arithmetic result and a
-    // hand-written NaN does not survive one. feq/flt/fle follow IEEE: NaN
-    // compares false against everything, itself included, and only 1/0 is
-    // produced -- no unordered result and no fne/fge. fdiv by zero yields
-    // +/-infinity (NaN for 0/0), unlike the integer divi, which yields 0.
-    fcld(R1R2),  // Rd = f64(unsigned rs)
-    fclsd(R1R2), // Rd = f64(signed rs)
-    fcdl(R1R2),  // Rd = u64(f64 bits in rs), truncated, saturating
-    fcdls(R1R2), // Rd = i64(f64 bits in rs), truncated, saturating
-    feq(R1R2R3), // Rd = (f64(rs1) == f64(rs2)) as 1/0
-    flt(R1R2R3), // Rd = (f64(rs1) <  f64(rs2)) as 1/0
-    fle(R1R2R3), // Rd = (f64(rs1) <= f64(rs2)) as 1/0
-    fadd(R1R2),  // Rd = f64(rd) + f64(rs)
-    fsub(R1R2),  // Rd = f64(rd) - f64(rs)
-    fmul(R1R2),  // Rd = f64(rd) * f64(rs)
-    fdiv(R1R2),  // Rd = f64(rd) / f64(rs)
-    fmov(R1R2),  // fd = fs, no conversion
+    // payload, so a hand-written NaN does not survive an operation. The bit
+    // moves are what makes that claim testable: fmov, fmbrf and fmbfr copy the
+    // pattern exactly -- a payload or a -0.0 can be moved and stored, just not
+    // computed with. feq/flt/fle follow IEEE: NaN compares false against
+    // everything, itself included, and only 1/0 is produced -- no unordered
+    // result and no fne/fge. fdiv by zero yields +/-infinity (NaN for 0/0),
+    // unlike the integer divi, which yields 0.
+    fcld(R1R2),  // Fd = f64(unsigned Rs)
+    fclsd(R1R2), // Fd = f64(signed Rs)
+    fcdl(R1R2),  // Rd = u64(f64 in Fs), truncated, saturating
+    fcdls(R1R2), // Rd = i64(f64 in Fs), truncated, saturating
+    feq(R1R2R3), // Rd = (Fs1 == Fs2) as 1/0
+    flt(R1R2R3), // Rd = (Fs1 <  Fs2) as 1/0
+    fle(R1R2R3), // Rd = (Fs1 <= Fs2) as 1/0
+    fadd(R1R2),  // Fd = Fd + Fs
+    fsub(R1R2),  // Fd = Fd - Fs
+    fmul(R1R2),  // Fd = Fd * Fs
+    fdiv(R1R2),  // Fd = Fd / Fs
+    fmov(R1R2),  // Fd = Fs, bits only, inside the bank
+    fmbrf(R1R2), // Fd = bits(Rs), GP register in, no conversion
+    fmbfr(R1R2), // Rd = bits(Fs), GP register out, no conversion
     // --- Compare ---
     // The same word shape as feq and the two-result multiplies: two sources read
     // and left alone, rd written, aliasing legal. The result is a full-width
@@ -491,6 +511,8 @@ impl Instruction {
             Self::fmul(_) => op::fmul,
             Self::fdiv(_) => op::fdiv,
             Self::fmov(_) => op::fmov,
+            Self::fmbrf(_) => op::fmbrf,
+            Self::fmbfr(_) => op::fmbfr,
             Self::cmp(_) => op::cmp,
             Self::cmps(_) => op::cmps,
             Self::fcmp(_) => op::fcmp,
@@ -580,6 +602,8 @@ impl Instruction {
             op::fmul => Ok(Self::fmul(Self::decode_r1r2(word))),
             op::fdiv => Ok(Self::fdiv(Self::decode_r1r2(word))),
             op::fmov => Ok(Self::fmov(Self::decode_r1r2(word))),
+            op::fmbrf => Ok(Self::fmbrf(Self::decode_r1r2(word))),
+            op::fmbfr => Ok(Self::fmbfr(Self::decode_r1r2(word))),
             op::cmp => Ok(Self::cmp(Self::decode_r1r2r3(word))),
             op::cmps => Ok(Self::cmps(Self::decode_r1r2r3(word))),
             op::fcmp => Ok(Self::fcmp(Self::decode_r1r2r3(word))),
@@ -818,6 +842,8 @@ impl From<Instruction> for PackedInstruction {
             cmps((rd, rs, rs2)) => PackedInstruction::rrr(op, rd, rs, rs2),
             fcmp((rd, rs, rs2)) => PackedInstruction::rrr(op, rd, rs, rs2),
             fmov((rd, rs)) => PackedInstruction::rr(op, rd, rs),
+            fmbrf((rd, rs)) => PackedInstruction::rr(op, rd, rs),
+            fmbfr((rd, rs)) => PackedInstruction::rr(op, rd, rs),
 
             // LR ops
             llr(rd) => PackedInstruction::r(op, rd),
@@ -867,7 +893,7 @@ mod tests {
                 "{inst:?} encoded under a different opcode than it decoded from"
             );
         }
-        assert_eq!(decoded.len(), 70, "the count moved: {decoded:02X?}");
+        assert_eq!(decoded.len(), 72, "the count moved: {decoded:02X?}");
     }
 
     /// The ruleset is the third copy of the table, in a language Rust cannot

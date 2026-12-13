@@ -23,7 +23,7 @@ use sha3::{Digest, Sha3_256};
 /// way a second implementation would have to know it: an 8-byte magic, a 2-byte
 /// version, a 4-byte big-endian length and a 32-byte digest, then the image.
 const MAGIC: &[u8; 8] = b"ARTISAIM";
-const VERSION: u16 = 2;
+const VERSION: u16 = 3;
 const HEADER_LEN: usize = 46;
 
 /// The emit path, before the run one: `asm` writes a `.artim` at the path `-o`

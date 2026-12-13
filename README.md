@@ -64,7 +64,7 @@ ASCII.
   The embedded copy wins over one on disk, which is the guarantee and the catch — editing
   the ruleset has no effect until the binary is rebuilt.
 - `image` packs and unpacks `.artim`: magic `ARTISAIM`, a 2-byte format version (currently
-  2), a 4-byte image length and a SHA3-256 of the image, all big-endian, then the flat ROM
+  3), a 4-byte image length and a SHA3-256 of the image, all big-endian, then the flat ROM
   image. The loader validates all four before returning a byte.
 - `main` is two subcommands. `artvm run IMAGE [-f PATH[:rw]] [-c N] [--seed N]` loads a
   packed image, attaches devices, runs under the budget, then prints `Cpu`. `artvm asm
@@ -378,7 +378,7 @@ listed and ranked in [`FUTURE.md`](FUTURE.md) §10. This section is the VM-side 
   `tests/`.
 - [ ] **The example artifacts are gitignored.** `committed_examples_assemble_to_their_artim`
   reads the `.artim` next to each source, and those are ignored build output — so the test
-  passes only after `artvm asm` has run, and a fresh clone fails it. Either track the four
+  passes only after `artvm asm` has run, and a fresh clone fails it. Either track the five
   images or have the test pack-and-compare in memory.
 - [ ] **Validate jump targets at transfer time rather than on the next `step`.** `jtr`, `jlr`
   and `jlw` all accept any address; a misaligned or non-executable one is reported by the

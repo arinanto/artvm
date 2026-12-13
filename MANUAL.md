@@ -10,7 +10,7 @@ toolchain you drive, the machine you program, the memory map, the two MMIO devic
 assembler's rules, and how to read a failure. It does not explain how the VM is built: that
 is `README.md` (project internals) and `asm/README.md` (instruction encoding).
 
-Verified against `artvm 2.1.0` on 12-12-2026. Where this manual and the sources disagree,
+Verified against `artvm 3.0.0` on 13-12-2026. Where this manual and the sources disagree,
 the sources win:
 
 | File                     | Settles                                                        |
@@ -44,7 +44,7 @@ on. (That filename is therefore reserved — see §9.1.)
 ```sh
 cargo build --release          # target/release/artvm
 ./target/release/artvm --version
-artvm 2.1.0
+artvm 3.0.0
 ```
 
 `.cargo/config.toml` carries static musl linker settings for `x86_64`/`aarch64`, so a
@@ -228,7 +228,7 @@ flat image exactly as the assembler emitted it:
 | Offset | Size | Field                                          |
 | ------ | ---- | ---------------------------------------------- |
 | 0      | 8    | magic, the ASCII bytes `ARTISAIM`              |
-| 8      | 2    | format version, currently `2` (big-endian)     |
+| 8      | 2    | format version, currently `3` (big-endian)     |
 | 10     | 4    | image length in bytes (big-endian)             |
 | 14     | 32   | SHA3-256 of the image bytes                    |
 | 46     | N    | the image itself                               |
@@ -240,7 +240,7 @@ The loader checks in this order, and stops at the first failure:
 
 1. length ≥ 46, else `Truncated`
 2. magic, else `BadMagic` (a raw `.bin` lands here)
-3. version == 2, else `UnsupportedVersion`
+3. version == 3, else `UnsupportedVersion`
 4. declared length == bytes actually present, else `LengthMismatch`
 5. SHA3-256 digest, else `DigestMismatch`
 

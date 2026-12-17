@@ -31,26 +31,30 @@ of output — arithmetic, conversions, a negative value, and the bit view that s
 `FileMapDevice` and `StdoutDevice` windows, stopping at the first byte that is not basic
 ASCII.
 
-- `Cpu`: `r0`–`r31` (all `u64`, `r31` seeded with the top of RAM), `PC`, `LR`, and a
-  `cycles` counter for the run. `step` reads the word at `PC` — bounds-checked,
-  little-endian — executes it, and returns `Result<NextStep, Trap>`. `run` commits that
-  result: `NextStep::Continue` adds 4 to `PC`, `NextStep::Jump(addr)` loads `addr`
-  verbatim. `PC` therefore holds the address of the instruction being executed, never the
-  next one. There is no stack pointer and no accumulator: a stack is a convention a
-  program keeps in a register. Calls are `jlw` (immediate target) and `jlr` (register
-  target), both of which write `PC + 4` into `LR`; `rtl` returns through `LR` and clears
-  it. Nesting is `wlr`/`rlr`, which move `LR` through memory with a pre/post-index flag.
-- `decode` covers all 74 assigned opcodes and `step` implements all of them; the match has
-  no catch-all arm, so an unimplemented variant would not compile. An unassigned opcode is
-  a `Trap::IllegalInstruction` with no payload yet — no panic. There is no `encode`:
-  going from instructions back to bytes is the assembler's job.
+- `CpuState` (`src/cpu/mod.rs`) holds `r0`–`r31` (all `u64`, `r31` seeded with the top of
+  RAM), `f0`–`f31`, the direct-mapped decoded-instruction cache, `PC`, `LR`, and the
+  `cycles` counter for the run. `PC` holds the address of the instruction being executed,
+  never the next one. Two interchangeable engines run over that state: the default
+  tail-call threaded engine (`src/cpu/tail.rs`) maps each opcode to a
+  `fn(&mut CpuState, PackedInstruction)` handler whose epilogue commits `PC`/`cycles` and
+  tail-calls the next handler; the legacy switch loop (`src/cpu/dispatch.rs`, selectable
+  with `--dispatch`) has `step` return `Result<NextStep, Trap>` and `run` commit
+  `NextStep::Continue`/`Jump(addr)`/`Halt`. Both engines share the 64 effect-only
+  instruction bodies in `src/cpu/op.rs` and retire the same instructions, traps and dumps.
+  There is no stack pointer and no accumulator: a stack is a convention a program keeps in
+  a register. Calls are `jlw` (immediate target) and `jlr` (register target), both of
+  which write `PC + 4` into `LR`; `rtl` returns through `LR` and clears it. Nesting is
+  `wlr`/`rlr`, which move `LR` through memory with a pre/post-index flag.
+- `decode` covers all 74 assigned opcodes and both engines implement all of them. An
+  unassigned opcode is a `Trap::IllegalInstruction` with no payload yet — no panic.
+  There is no `encode`: going from instructions back to bytes is the assembler's job.
 - `Memory` is a region-tagged 64-bit address space: 64 MiB read-only ROM at region `0x00`
   (the image is loaded at offset 0), RAM at `0x01` (256 MiB in `main`), MMIO at `0x02`
   (the `StdoutDevice` in slot 0, a `FileMapDevice` per `-f` after it), and a random source
   at `0xFF` (two 64-bit ports: offset 0 draws host entropy on every read, offset 8 the
   machine's own seeded PRNG, and a store traps `BusFault`). ROM rejects stores with
   `BusFault`; only the two lowest tags execute —
-  `Cpu::fetch_word` refuses a `PC` at or above `0x0200_0000_0000_0000` with
+  `CpuState::fetch_word` refuses a `PC` at or above `0x0200_0000_0000_0000` with
   `Trap::NoExecuteAddress` *before* it reads, so nothing is fetched, no device is called and
   no entropy is drawn, and MMIO and `0xFF` are data-only. Otherwise a fetch takes the same
   path as a load, and that path also checks alignment: an access must sit on a multiple of
@@ -66,10 +70,12 @@ ASCII.
 - `image` packs and unpacks `.artim`: magic `ARTISAIM`, a 2-byte format version (currently
   3), a 4-byte image length and a SHA3-256 of the image, all big-endian, then the flat ROM
   image. The loader validates all four before returning a byte.
-- `main` is two subcommands. `artvm run IMAGE [-f PATH[:rw]] [-c N] [--seed N]` loads a
-  packed image, attaches devices, runs under the budget, then prints `Cpu`. `artvm asm
-  SOURCE [-o PATH] [--run]` assembles and either writes the image or runs it immediately,
-  with the same `-c`/`-f`/`--seed` when `--run` is given. A
+- `main` is two subcommands. `artvm run IMAGE [-f PATH[:rw]] [-c N] [--seed N] [--dispatch]`
+  loads a packed image, attaches devices, runs under the budget, then prints the final
+  state. `artvm asm SOURCE [-o PATH] [--run]` assembles and either writes the image or runs
+  it immediately, with the same `-c`/`-f`/`--seed`/`--dispatch` when `--run` is given.
+  The tail-call engine is the default; `--dispatch` selects the legacy switch loop on
+  either path. A
   completed run prints the dump and exits 0; a trap prints the dump, then the `VmError`'s
   `Display` on stderr behind a `VM Error -> ` prefix, and exits 1; a usage error exits 2,
   reported by `clap` before the VM is constructed. See **Command line** below.
@@ -99,32 +105,37 @@ CPU State | PC: 0x00000084 (132) | LR: 0x0000000000000000 | Cycles: 81
 The dump also prints the float bank, `F0`–`F31`; it is all zero here and trimmed from the
 excerpt.
 
-`PC` is one word past the `hlt` because `hlt` returns `NextStep::Halt` and the loop
-adds 4 to `PC` before stopping. `LR` is 0 because `rtl` spent the last link and cleared it. The
+`PC` is one word past the `hlt` because `hlt` retires, adds 4 to `PC` and stops in both
+engines. `LR` is 0 because `rtl` spent the last link and cleared it. The
 frame arithmetic is visible in the registers: `r20` is the empty-stack mark exactly as
-`Cpu::new` seeded `r31` (`top_of_ram`), `r21` is the frame slot one 8-byte word below it,
+`CpuState::new` seeded `r31` (`top_of_ram`), `r21` is the frame slot one 8-byte word below it,
 and `r31` is back on the mark after the epilogue's `rlr [r31], #8`. `r9` is the last check
 letter the program printed. The dump is hex, so negative values wear their two's
 complement. The comment block at the top of `asm/examples/call.asm` labels every register.
 
 ### Performance
 
-`perf stat` on one machine, per dispatched instruction, start-up removed.
-Cycles are the noisy column; the instruction count is the stable one.
+`perf stat` on one machine (AMD Ryzen 7 5800X3D, LXC container, pinned to one core),
+per dispatched instruction, start-up removed. Cycles are the noisy column and move with
+core frequency and container noise; the instruction count is the stable one.
 
 | Engine | host insn / dispatch | host cycles / dispatch |
 |---|---|---|
 | V8 Ignition (`node --jitless`), Smi loop | 18.4 | 5.3 |
+| **ArtVM v3 tail-call** (default), 2-instruction spinner | 26.5 | ~7.4–8.4 |
+| **ArtVM v3 tail-call** (default), `rsa` workload | 29.5 | ~9.0 |
 | CPython 3.15.2, `i += 1` | 34.8 | 10.8 |
-| **ArtVM v2**, 2-instruction spinner | 34.5 | ~11.5 |
-| **ArtVM v2**, `rsa` workload | 39.1 | ~13.7 |
+| **ArtVM v3 dispatch** (`--dispatch`), 2-instruction spinner | 34.5 | ~8.9 |
+| **ArtVM v3 dispatch** (`--dispatch`), `rsa` workload | 37.3 | ~8.6 |
 
 It ranks interpreters, not applications: an ArtISA instruction is a raw register
-op, a CPython or V8 bytecode carries type dispatch and reference counting.
-Ignition is about twice as cheap per dispatch because it threads the dispatch
-into the end of each handler and reads the bytecode stream directly, while ArtVM
-keeps a separate cache of decoded instructions and a loop epilogue. Per unit of
-work the ordering reverses.
+op, a CPython or V8 bytecode carries type dispatch and reference counting. The tail-call
+engine threads the dispatch into the end of each handler the way Ignition does — every
+one of its 75 handlers ends in an indirect `jmp` — and its instruction count now sits
+below CPython 3.15.2's and above Ignition's. Ignition is still ahead per dispatch because
+it reads the bytecode stream directly, while ArtVM pays for a separate decoded-instruction
+cache probe, a cycle-budget check and `PC`/`cycles` bookkeeping on every instruction.
+Per unit of work the ordering reverses.
 
 ## Layout
 
@@ -132,7 +143,10 @@ work the ordering reverses.
 src/instruction.rs    ISA spec (module docs), Instruction enum, decode, opcode()
 src/opcode.rs         The opcode table: one lower-case const per mnemonic, the only
                       place an opcode number is written in Rust
-src/cpu.rs            Machine state, NextStep, step, run, indexed_addr, icache, budget, dump
+src/cpu/mod.rs        CpuState, decoded-instruction cache and probe, budget, dump (Display)
+src/cpu/op.rs         NextStep, shared body for every effect opcode, indexed_addr, writeback
+src/cpu/dispatch.rs   Legacy switch-loop engine (--dispatch): NextStep, step, run
+src/cpu/tail.rs       Default tail-call threaded engine: handler table, dispatch, run
 src/register.rs       RegId, GPRegister and FPRegister: the two 32-register banks, indexed
                       with no bounds check
 src/memory.rs         Region-tagged address space, ROM/RAM/MMIO/random, alignment, bounds
@@ -191,7 +205,7 @@ Commands:
 
 - **`<IMAGE>` is required and has no default.** It is a `PathBuf`, so a non-UTF8 filename is
   legal, and `--` still ends option parsing if the file itself begins with a `-`.
-- **`-c/--max-cycles` feeds `Cpu::run`**, which re-arms `it` on every call: this is a
+- **`-c/--max-cycles` feeds the engine's `run`**, which re-arms the counter on every call: this is a
   per-run budget, not a lifetime one. `-c 0` is legal and useful — it executes nothing and
   dumps the state an image loads into, without a second code path for "load only". The type
   is `u64`; the default is 1 Gi instructions, sized so that a run ends at `hlt` rather than
@@ -332,7 +346,7 @@ Semantics that are decided now, and easy to get wrong:
   read through the same region-tagged path as a load, so the PC may point into region `0x01`
   and self-modifying code works — a store into RAM invalidates the instruction cache for the
   bytes it covers, which is what makes a rewritten word re-decode. Everything else is
-  data-only: `Cpu::fetch_word` rejects a `PC` at or above `0x0200_0000_0000_0000` with
+  data-only: `CpuState::fetch_word` rejects a `PC` at or above `0x0200_0000_0000_0000` with
   `Trap::NoExecuteAddress` before the word is read.
 - **Region `0xFF` is a source, not storage.** It answers two 64-bit ports, offset 0 and
   offset 8, at any width, and every read draws. Offset 0 is the host's OS entropy source
@@ -340,12 +354,14 @@ Semantics that are decided now, and easy to get wrong:
   `--seed N` pins. Reads do not address: two `rmd`s at the same port do not agree, and a
   `rmb` there is unrelated to the `rmd` before it. Without `--seed` nothing that reads
   `0xFF` is reproducible; through offset 8 with a pinned seed, it is.
-- **A step advances, branches, or stops, never more than one.** `NextStep::Continue`
-  adds 4 to `PC`, `NextStep::Jump(addr)` assigns it, `NextStep::Halt` adds 4 and ends the
-  run, and nothing else writes `PC` — no `-4` compensation
-  anywhere. A branch is not a state-free step, though: `jlw`/`jlr` write `LR` before
-  returning their branch, `rtl` clears it, and every memory instruction writes its address
-  register. A taken jump is `Ok`, not a `Trap`, with the `rtl`/`JumpLinkEmpty` exception.
+- **A step advances, branches, or stops, never more than one.** In the dispatch loop
+  `NextStep::Continue` adds 4 to `PC`, `NextStep::Jump(addr)` assigns it,
+  `NextStep::Halt` adds 4 and ends the run; in the tail engine `finish` makes the same
+  three commits before retiring the instruction and tail-calling the next handler. No
+  engine compensates by `-4` anywhere. A branch is not a state-free step, though:
+  `jlw`/`jlr` write `LR` before returning their branch, `rtl` clears it, and every memory
+  instruction writes its address register. A taken jump is `Ok`, not a `Trap`, with the
+  `rtl`/`JumpLinkEmpty` exception.
 - **The budget is the retired-instruction count.** `run(max_cycle)` re-arms `cycles = 0`,
   refuses to begin another instruction once it reaches `max_cycle`
   (`Trap::MaxAllowedCycleExceeded`), and counts one tick per instruction that ran, branches
@@ -360,11 +376,11 @@ Design-level work — A1 through A5, the ABI, parity prerequisites, the backend 
 listed and ranked in [`FUTURE.md`](FUTURE.md) §10. This section is the VM-side list.
 
 - [ ] **Cycle reporting is print-only.** The dump reports retired instructions, so a human
-  or a golden-output diff can read the count, but `run` still returns `()` and `Cpu::cycles`
+  or a golden-output diff can read the count, but `run` still returns `()` and `CpuState::cycles`
   is private: a harness cannot assert an instruction count without parsing stdout. Return
   the spent count (or the remaining budget) from `run` for the v0-vs-v2 comparison.
-- [ ] **Tests for step.** `cargo test` runs 22 unit cases plus one CLI integration case
-  (`tests/cli.rs`, `validation.asm` through `asm --run`); most of the unit cases are
+- [ ] **Tests for step.** `cargo test` runs 31 unit cases plus three CLI integration cases
+  (`tests/cli.rs`, `validation.asm` through `asm --run` on both engines); most of the unit cases are
   image-container, CLI-parsing or example-assembly checks, and two cover `run`'s cycle
   count. Decoding is now pinned: one test walks all 256 opcodes and checks each decodable one
   encodes under the number it decoded from, and another compares the opcode table with the
@@ -373,7 +389,8 @@ listed and ranked in [`FUTURE.md`](FUTURE.md) §10. This section is the VM-side 
   past itself, `jlw`/`jlr` leaving `LR = PC + 4`, `rtl` clearing it and trapping
   `JumpLinkEmpty` on a second return, and `indexed_addr` in all three modes including the
   move-on-fault rule. `NextStep` is private, so those belong in a `#[cfg(test)] mod tests`
-  inside `cpu.rs`; decode cases can live beside `Instruction::decode`. The crate is
+  inside `src/cpu/dispatch.rs` (and the matching handler cases in `src/cpu/tail.rs`);
+  decode cases can live beside `Instruction::decode`. The crate is
   binary-only, so a test outside `src/` can only drive the CLI — decode and step cases need
   `#[cfg(test)]` modules in the relevant source file, or a `lib.rs` to reach them from
   `tests/`.

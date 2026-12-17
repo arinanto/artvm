@@ -16,7 +16,7 @@ the sources win:
 | File                     | Settles                                                        |
 | ------------------------ | -------------------------------------------------------------- |
 | `src/instruction.rs`     | the ISA: opcodes, fields, what decodes to what                 |
-| `src/cpu.rs`             | what each instruction *does* through `step`                    |
+| `src/cpu/{op,dispatch,tail}.rs` | what each instruction *does*: shared op bodies, then the switch loop and tail-call engine |
 | `src/memory.rs`          | regions, alignment, device dispatch                            |
 | `asm/artisa.ruleset.asm` | the assembler's copy of the same table: mnemonics and syntax   |
 
@@ -156,6 +156,7 @@ Arguments:
 Options:
   -c, --max-cycles <N>   Instruction budget for this run [default: 1073741824]
       --seed <N>         Seed the PRNG behind region 0xFF offset 8
+      --dispatch         Use the legacy switch-dispatch engine instead of the tail-call engine
   -f, --file <PATH[:rw]> Attach a host file as an MMIO slot (repeatable)
 ```
 
@@ -180,6 +181,10 @@ Options:
   (§7.3). Omitting it draws a seed from the host, so the default is not reproducible: a run
   that reads that port differs each time until one is passed. Offset 0 of the same region is
   the OS pool and ignores the flag.
+- `--dispatch` runs the program on the legacy switch-dispatch interpreter instead of the
+  default tail-call engine. Both are the same VM — identical state, traps, `Cycles:` counts
+  and dump — and differ only in how one instruction hands control to the next. It exists to
+  compare the engines; nothing a program can observe changes.
 
 ### 3.2 `artvm asm`
 
@@ -192,14 +197,15 @@ Options:
   -o, --output <PATH>    Where to write the image [default: SOURCE with .artim]
   -c, --max-cycles <N>   Instruction budget for a run [default: 1073741824]
       --seed <N>         Seed the PRNG behind region 0xFF offset 8
+      --dispatch         Use the legacy switch-dispatch engine instead of the tail-call engine
   -f, --file <PATH[:rw]> Attach a host file as an MMIO slot (repeatable)
 ```
 
 - `--run` conflicts with `--emit` and `--output`. Nothing is written to disk.
-- `--run` takes the same `-c`, `-f` and `--seed` as `artvm run` (§3.1), so a program that
-  needs a device or a pinned random stream runs straight from source:
-  `artvm asm fileprint.asm --run -f notes.txt`. Without `--run` those three are refused
-  rather than ignored, since an emitted image attaches nothing and seeds nothing.
+- `--run` takes the same `-c`, `-f`, `--seed` and `--dispatch` as `artvm run` (§3.1), so a
+  program that needs a device or a pinned random stream runs straight from source:
+  `artvm asm fileprint.asm --run -f notes.txt`. Without `--run` those are refused rather than
+  ignored, since an emitted image attaches nothing and seeds nothing.
 - The default output replaces the source's extension: `foo.asm` → `foo.artim`. The source is
   never touched.
 - Diagnostics from the assembler go to **stderr**, with the absolute source path, the
@@ -319,7 +325,7 @@ in from a GP register and `fmbfr` takes them out (§6.6).
 
 ### 5.4 `r31` and the stack convention
 
-`r31` is not special to the ISA. `Cpu::new` seeds it with one past the end of RAM —
+`r31` is not special to the ISA. `CpuState::new` seeds it with one past the end of RAM —
 `0x0100_0000_1000_0000` with the 256 MiB `main` builds — and that is the entire extent of
 the machine's opinion about stacks. That value is an address no access can touch, which
 makes it a usable *empty* mark: a descending stack starts there and the first push moves
@@ -1239,7 +1245,7 @@ Things that are not there, so you do not go looking:
   constant costs an `ldi` into a scratch register first.
 - **No assembly-time alignment or jump-target checks.**
 - **No disassembler, no debugger, no breakpoints.** `-c` and the final dump are the surface.
-- **No programmatic cycle count.** `run` returns `()` and `Cpu::cycles` is private, so a
+- **No programmatic cycle count.** `run` returns `()` and `CpuState::cycles` is private, so a
   harness can only read the count out of the dump; returning it from `run` is still open.
 - **A trap carries no `PC` or offending word.** The dump is the only location clue.
 - **One link register**, no stack instruction, no depth checking.

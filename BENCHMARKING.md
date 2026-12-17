@@ -23,6 +23,12 @@ Rank interpreters by **insn/guest** and **cycles/guest**, never by wall clock
 alone: wall carries start-up, frequency drift and, for the RSA workload, a
 geometric prime search.
 
+The binary ships two interchangeable engines: the **tail-call threaded engine**
+is the default, and `--dispatch` (accepted by `run` and by `asm --run`) selects
+the legacy switch loop. Both retire the same guest instructions, traps and
+dumps, so the `Cycles:` counts above are identical; record which engine produced
+a number, since they are only comparable within one engine.
+
 ## 1. Requirements
 
 - A Rust toolchain (`cargo`), and the repo checked out.
@@ -138,7 +144,7 @@ set -eu
 ARTVM=${ARTVM:-/path/to/artvm/target/release/artvm}
 PIN=""; command -v taskset >/dev/null && PIN="taskset -c 3"
 
-count() { perf stat -e "$1" -- $PIN $ARTVM run "$2" -c "$3" 2>&1 \
+count() { perf stat -e "$1" -- $PIN $ARTVM run "$2" ${FLAG:-} -c "$3" 2>&1 \
           | awk -v e="$1" '$0 ~ e { gsub(",","",$1); print $1; exit }'; }
 
 measure() {
@@ -155,11 +161,22 @@ measure t_bench.artim  16000242
 measure regbench.artim 50000153
 ```
 
+With `FLAG` unset this measures the default tail-call engine. Run
+`FLAG=--dispatch ./bench.sh` (same script) to measure the legacy switch loop on
+the same machine.
+
 A sane run prints roughly:
 
 ```
-t_bench.artim    insn/guest  34.5   cycles/guest  11.5   IPC 3.0
-regbench.artim   insn/guest  34.2   cycles/guest  10.7   IPC 3.2
+t_bench.artim    insn/guest  26.5   cycles/guest  ~7.4–8.4   IPC ~3.4
+regbench.artim   insn/guest  26.2   cycles/guest  ~5.7       IPC ~4.6
+```
+
+for the tail-call engine, and with `--dispatch`:
+
+```
+t_bench.artim    insn/guest  34.5   cycles/guest  ~8.9   IPC ~3.9
+regbench.artim   insn/guest  34.2   cycles/guest  ~9.1   IPC ~3.8
 ```
 
 on x86-64. Another machine will not match those cycles, and may not match the
@@ -236,6 +253,9 @@ Context, not a target — the same protocol, for shape only.
 
 ### x86-64, i7-8700K
 
+Recorded with the switch loop (today's `--dispatch`); the tail-call engine was
+not measured on this machine.
+
 | image | insn/guest | cycles/guest |
 |---|---|---|
 | `t_bench` | 34.5 | ~11.5 |
@@ -245,14 +265,20 @@ Context, not a target — the same protocol, for shape only.
 ### x86-64, AMD Ryzen 7 5800X3D
 
 Recorded on Linux 7.3.4-300.fc45.x86_64 in an LXC container, with CPUs 10–13
-online, pinned with `taskset -c 10`. The governor was `powersave` at ~74%
-scaling; `perf` hardware counters were available. Values are from three runs:
+online, pinned with `taskset -c 10`. The switch-loop rows were recorded at
+`powersave`, ~74% scaling. The tail-call rows were recorded later on the same
+CPU model in the same container kind, at ~63% scaling; `perf` hardware counters
+were available throughout.
 
-| image | insn/guest | cycles/guest |
-|---|---|---|
-| `t_bench` | 34.53 | ~9.36 (9.35–9.37) |
-| `regbench` | 34.22 | ~9.54 (9.53–9.55) |
-| `validation.asm` | — | correctness only (`r30 = 0x7FFF`) |
+| engine | image | insn/guest | cycles/guest |
+|---|---|---|---|
+| switch loop (`--dispatch`) | `t_bench` | 34.53 | ~9.36 (9.35–9.37) |
+| switch loop (`--dispatch`) | `regbench` | 34.22 | ~9.54 (9.53–9.55) |
+| tail-call (default) | `t_bench` | 26.52 | ~7.4–8.4 |
+| tail-call (default) | `regbench` | 26.22 | ~5.7 |
+| switch loop (`--dispatch`) | `rsa` (100M budget) | 37.3 | ~8.6 |
+| tail-call (default) | `rsa` (100M budget) | 29.5 | ~9.0 |
+| either | `validation.asm` | — | correctness only (`r30 = 0x7FFF`) |
 
 Put your numbers beside these, not against them: the useful question is "did the
 interpreter cost per dispatch change" between machines and builds, not "which

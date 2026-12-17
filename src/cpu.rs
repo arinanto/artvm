@@ -359,6 +359,16 @@ impl<'a> Cpu<'a> {
                 self.gprs[inst.rd()] ^= inst.imm() as u64;
                 Ok(NextStep::Continue)
             }
+            // sxtw rd                          rd = sign-extend low 32 bits
+            op::sxtw => {
+                self.gprs[inst.rd()] = i64::from(self.gprs[inst.rd()] as u32 as i32) as u64;
+                Ok(NextStep::Continue)
+            }
+            // uxtw rd                          rd = zero-extend low 32 bits
+            op::uxtw => {
+                self.gprs[inst.rd()] = u64::from(self.gprs[inst.rd()] as u32);
+                Ok(NextStep::Continue)
+            }
 
             // --- Conditional jumps: rs, imm19 word offset ---
             // jez rs, target                   if rs == 0
@@ -898,5 +908,48 @@ start:
         assert!(matches!(result, Err(VmError::MaxAllowedCycleExceeded(2))));
         assert_eq!(cycles, 2);
         assert!(dump.contains("Cycles: 2"), "dump was:\n{dump}");
+    }
+
+    #[test]
+    fn sxtw_and_uxtw_extend_the_low_word_in_place() {
+        let source = r#"
+#include "artisa.ruleset.asm"
+
+start:
+    ldi r1, #-1
+    uxtw r1             ; low word of -1 zero-extends to 0xffffffff
+
+    ldi r2, #1
+    shli r2, #31
+    sxtw r2             ; 0x80000000 sign-extends to 0xffffffff80000000
+
+    ldi r3, #1
+    shli r3, #32
+    ldi r4, #1
+    shli r4, #31
+    or r3, r4           ; high garbage above a 0x80000000 low word
+    mov r4, r3
+    sxtw r3             ; sign extension discards the high garbage
+    uxtw r4             ; zero extension discards it too
+
+    ldi r5, #1
+    shli r5, #32
+    sxtw r5             ; low word 0 with sign bit clear clears the high word
+    hlt
+"#;
+        let (result, _, dump) = run_source(source, 32);
+        result.unwrap();
+        for expected in [
+            "R1 : 0x00000000ffffffff",
+            "R2 : 0xffffffff80000000",
+            "R3 : 0xffffffff80000000",
+            "R4 : 0x0000000080000000",
+            "R5 : 0x0000000000000000",
+        ] {
+            assert!(
+                dump.contains(expected),
+                "missing {expected} in dump:\n{dump}"
+            );
+        }
     }
 }

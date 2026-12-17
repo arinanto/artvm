@@ -40,7 +40,7 @@ ASCII.
   program keeps in a register. Calls are `jlw` (immediate target) and `jlr` (register
   target), both of which write `PC + 4` into `LR`; `rtl` returns through `LR` and clears
   it. Nesting is `wlr`/`rlr`, which move `LR` through memory with a pre/post-index flag.
-- `decode` covers all 67 assigned opcodes and `step` implements all of them; the match has
+- `decode` covers all 74 assigned opcodes and `step` implements all of them; the match has
   no catch-all arm, so an unimplemented variant would not compile. An unassigned opcode is
   a `Trap::IllegalInstruction` with no payload yet — no panic. There is no `encode`:
   going from instructions back to bytes is the assembler's job.
@@ -224,6 +224,7 @@ the random port).
 | Block           | Opcodes                 | Format                                                        |
 | --------------- | ----------------------- | ------------------------------------------------------------- |
 | Immediate ALU   | `0x01`–`0x0B`           | 8-bit opcode, 5-bit `rd`, 19-bit sign-extended immediate      |
+| Extend          | `0x0C`–`0x0D`           | 8-bit opcode, 5-bit `rd`, 19 bits unused (`sxtw`/`uxtw`)      |
 | Conditional jumps | `0x20`–`0x23`         | 8-bit opcode, 5-bit `rs`, 19-bit signed **word** offset       |
 | Unconditional jumps | `0x24`–`0x25`       | 8-bit opcode, 24-bit signed **word** offset (`jlw` links)     |
 | Memory          | `0x30`–`0x3A`           | 8-bit opcode, `rd`/`src`, `rs`, **1-bit pre, 1-bit writeback**, 12-bit signed byte count |
@@ -242,17 +243,17 @@ two kinds: `mul`/`muls`/`div`/`divs` write two results, and `feq`/`flt`/`fle` to
 `cmp`/`cmps`/`fcmp` read two sources and write one. `rd` is bits 23..19, `rs` bits 18..14,
 `rs2` bits 13..9. A store's first register field is `src`, not a destination.
 
-67 assigned, 189 free. `0x00` is deliberately unassigned and traps — a zero word is a bug,
+74 assigned, 182 free. `0x00` is deliberately unassigned and traps — a zero word is a bug,
 not a no-op, which is why `nop` sits at `0xFE` next to `hlt` rather than at 0. `0x50` is
-free (it was `lda`; `mov` took `0x51`), `0x6C`–`0xDF` is the gap between the arithmetic and
-the LR ops, and `0xF4`–`0xFD` are unassigned because they belonged to the retired
-control-flow layout — a stale image that reaches one traps instead of executing as something
-else, and a stale source fails to assemble.
+free (it was `lda`; `mov` took `0x51`), the remaining gaps are `0x0E`–`0x1F`, `0x26`–`0x2F`,
+`0x3D`–`0x3F`, `0x42`–`0x4F`, `0x6F`–`0xDF` and `0xF4`–`0xFD`; the last range belonged to
+the retired control-flow layout, so a stale image that reaches one traps instead of
+executing as something else, and a stale source fails to assemble.
 
 Semantics that are decided now, and easy to get wrong:
 
 - **Signedness is per instruction, not per register.** The registers hold bits;
-  `jgz`/`jlz`/`shrs`/`shrsi`/`muls`/`divs`/`divi`/`cmps` reinterpret them as `i64`,
+  `jgz`/`jlz`/`shrs`/`shrsi`/`sxtw`/`muls`/`divs`/`divi`/`cmps` reinterpret them as `i64`,
   everything else is unsigned or wrapping. This is why `zero r1; subi r1, #1` leaves all
   ones, which `jgz` reads as negative. It is also why ordering has three mnemonics rather
   than one: `cmp`, `cmps` and `fcmp` differ only in how they read the same bits.

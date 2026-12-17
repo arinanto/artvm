@@ -140,11 +140,12 @@ with one exception: a store does not write its first field, so the spelling ther
 The opcode decides which shape a word is; the shapes are not interchangeable even though
 they share the 24-bit field.
 
-67 opcodes are assigned. The rest are unassigned and decode to `IllegalInstruction`, and
+74 opcodes are assigned. The rest are unassigned and decode to `IllegalInstruction`, and
 `0x00` is deliberately among them — a zero word is a bug (an unwritten table entry, a jump
 into cleared memory), and this machine reports it rather than stepping over it. `nop` is at
-`0xFE`, next to `hlt`. `0x50` is free (it was `lda`; `mov` took `0x51`), and `0x0C`–`0x1F`,
-`0x26`–`0x2F`, `0x3B`–`0x3F`, `0x42`–`0x4F` and `0x6C`–`0xDF` are empty.
+`0xFE`, next to `hlt`. `0x50` is free (it was `lda`; `mov` took `0x51`), and `0x0E`–`0x1F`,
+`0x26`–`0x2F`, `0x3D`–`0x3F`, `0x42`–`0x4F`, `0x6F`–`0xDF` and `0xF4`–`0xFD` are empty;
+the last range is the retired control-flow layout, kept unassigned so old images trap.
 
 ---
 
@@ -188,6 +189,20 @@ and encodes the low 19 bits, which the VM then sign-extends. So `ldi r1, #0x4000
 refused with "argument is out of range for type `i19`". Write negatives as negatives.
 
 A 64-bit constant takes more than one instruction; §7 has the idioms.
+
+### Sign/zero extend — `op | rd | 0:19`
+
+| Op  | Mnemonic | Semantics |
+| --- | -------- | --------- |
+| 0C  | `sxtw`   | `rd = sign_extend((i32)(rd & 0xFFFF_FFFF))` |
+| 0D  | `uxtw`   | `rd = zero_extend((u32)(rd & 0xFFFF_FFFF))` |
+
+Both are in place: the one operand is read and written back, with bits 63..32 replaced by
+copies of bit 31 (`sxtw`) or zeros (`uxtw`). Neither can trap, and the whole 64-bit input is
+defined. Before they were instructions they were two-word ruleset macros (`shli rd, #32`
+followed by `shrsi` or `shri`); a source that used either spelling now assembles to one word
+per site. They are worth writing only where the upper 32 bits are observed — after `add`,
+`sub`, `and`, `or`, `xor` or `mul`'s low half, the low 32 bits are already correct mod 2^32.
 
 ### Conditional relative jumps — `op | rs | offset19`
 
@@ -806,9 +821,8 @@ destination register, which is exactly what `decode_r1r2_pre_wb_imm12` splits.
   its window is −2,048 … 2,047, and the ruleset does **not** assert it, so
   `rmd r1, [r5], #2048` assembles as −2,048. The 17-bit LR forms are looser still
   (−65,536 … 65,535) and equally unasserted.
-- **Provide pseudo-instructions beyond `sxtw`/`uxtw`, a stack, or register allocation.** What
-  you write is what the machine gets; those two extension macros are the entire exception, and
-  both expand to real instructions.
+- **Provide pseudo-instructions, a stack, or register allocation.** What you write is what
+  the machine gets; the ruleset has no macros of its own.
 
 ### Data
 
@@ -849,15 +863,10 @@ link, no runtime cost:
                             ; r2 = 0x0201_0000_0000_0000, slot 1's data base
 ```
 
-Two macros ship in `artisa.ruleset.asm` itself: `sxtw rd` and `uxtw rd` sign- and zero-extend
-the low 32 bits of `rd` in place, two words each (`shli` + `shrsi`, `shli` + `shri`). They are
-the only assembler-only spellings in the table — no opcode, nothing in `Instruction::decode`
-— so they cost two words and two cycles against one word for a real instruction, and they are
-worth it only where the upper 32 bits are observed: division, a signed 32-bit compare, an
-arithmetic 32-bit shift, a branch on bit 31. After `add`, `sub`, `and`, `or`, `xor` or `mul`
-the low 32 bits are already correct, so the extension is wasted work.
+No macros ship in `artisa.ruleset.asm` itself. The former `sxtw`/`uxtw` macros are real
+instructions now (`0x0C`/`0x0D`), one word each instead of two.
 
-Two limits, both verified against customasm 0.14: `#{…}` is a *substitution*, not an
+Two limits of customasm macros, both verified against customasm 0.14: `#{…}` is a *substitution*, not an
 expression — `#{v + 4}` does not parse, and `#{label}` is read as the name of a capture that
 does not exist — so anything the macro cannot derive from its arguments is computed at the
 call site. customasm itself matches mnemonics without regard to case — `ldi r1, #1` and

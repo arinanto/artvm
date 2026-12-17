@@ -408,6 +408,16 @@ the access is attempted; offset never moves it at all.
 | `0x0A` | `ori rd, #imm`  | `rd |= imm` (sign-extended)                               |
 | `0x0B` | `xori rd, #imm` | `rd ^= imm` (sign-extended)                               |
 
+Two single-register opcodes follow the immediate group, with the 19-bit tail unused:
+
+| Opcode | Mnemonic  | Effect                                                    |
+| ------ | --------- | --------------------------------------------------------- |
+| `0x0C` | `sxtw rd` | `rd` = low 32 bits of `rd`, sign-extended to 64           |
+| `0x0D` | `uxtw rd` | `rd` = low 32 bits of `rd`, zero-extended to 64           |
+
+Both are in place and defined for every 64-bit input, with no trap. They used to be
+two-word assembler macros (`shli` + `shrsi`, `shli` + `shri`); each is now one word.
+
 The shift immediates take the count from the instruction word instead of a register. A count
 outside 0..=63 traps `IllegalOperand` at run time, so the assembler will happily encode a
 shift that cannot run.
@@ -642,12 +652,12 @@ until something fetches or accesses it.
 
 ### 6.10 Opcode map
 
-Assigned: 72 of 256.
+Assigned: 74 of 256.
 
 ```
 0x01 ldi   0x02 addi  0x03 subi  0x04 muli  0x05 divi
 0x06 shli  0x07 shri  0x08 shrsi
-0x09 andi  0x0A ori   0x0B xori
+0x09 andi  0x0A ori   0x0B xori   0x0C sxtw  0x0D uxtw
 0x20 jez   0x21 jnz   0x22 jgz   0x23 jlz   0x24 jmp   0x25 jlw
 0x30 rmb   0x31 rmbs  0x32 rmh   0x33 rmhs  0x34 rmw   0x35 rmws
 0x36 rmd   0x37 wmb   0x38 wmh   0x39 wmw   0x3A wmd
@@ -666,14 +676,14 @@ Assigned: 72 of 256.
 
 Everything else is unassigned and traps `IllegalInstruction`. `0x00` is deliberately
 unassigned — a zero word is a bug, not a no-op, which is why `nop` sits next to `hlt` at
-`0xFE`. `0x50` is free (it was `lda`; `mov` took `0x51`), `0x6F`–`0xDF` is the gap between
-the arithmetic and the LR ops, and `0xF4`–`0xFD` belonged to a retired control-flow layout, so
-a stale image fails instead of executing as something else.
+`0xFE`. `0x50` is free (it was `lda`; `mov` took `0x51`), `0x0E`–`0x1F`, `0x26`–`0x2F`,
+`0x3D`–`0x3F`, `0x42`–`0x4F` and `0x6F`–`0xDF` are empty, and `0xF4`–`0xFD` belonged to a
+retired control-flow layout, so a stale image fails instead of executing as something else.
 
 ### 6.11 Semantics that bite
 
-- **Signedness is per instruction.** `jgz`, `jlz`, `shrs`, `shrsi`, `muls`, `divs`, `divi`
-  and `cmps` read the same bits as `i64`; everything else is unsigned or wrapping. `ldi r1, #-1`
+- **Signedness is per instruction.** `jgz`, `jlz`, `shrs`, `shrsi`, `sxtw`, `muls`, `divs`,
+  `divi` and `cmps` read the same bits as `i64`; everything else is unsigned or wrapping. `ldi r1, #-1`
   then `sub r1, r2` leaves bits that `jgz` calls negative.
 - **Ordering has an instruction; equality does not need one.** `cmp`/`cmps`/`fcmp` write
   −1/0/+1 (§6.7), and `−1` doubles as a mask. `sub` plus `jez` is still exact for equality
@@ -1046,21 +1056,12 @@ no-op. Unaligned data is not an assembly error; it is a `MisalignedAccess` at ru
 `#{…}` is a substitution, not an expression: `#{v + 4}` does not parse, so compute at the
 call site (`load32 r3, table+2`).
 
-Two macros ship in the ruleset itself, because each is a shift pair whose omission produces
-a plausible wrong number instead of a diagnostic:
-
-| Macro | Expands to | Effect |
-| ----- | ---------- | ------ |
-| `sxtw rd` | `shli rd, #32` / `shrsi rd, #32` | sign-extend the low 32 bits of `rd`, in place |
-| `uxtw rd` | `shli rd, #32` / `shri rd, #32` | zero-extend the low 32 bits of `rd`, in place |
-
-They are the only assembler-only spellings in the table — no opcode, no `Instruction` variant,
-nothing in `src/opcode.rs` — so a program needs this ruleset to use them, and a single-step
-trace shows the two shifts rather than the one line you wrote. Two words and two cycles each.
-That is worth paying where the upper 32 bits are observed (division, a signed 32-bit compare,
-an arithmetic 32-bit shift, a branch on bit 31) and wasted after `add`, `sub`, `and`, `or`,
+No macros ship in the ruleset itself. The former `sxtw`/`uxtw` macros are now real
+instructions at `0x0C` and `0x0D` (one word and one cycle each instead of two); they are
+worth writing where the upper 32 bits are observed (division, a signed 32-bit compare, an
+arithmetic 32-bit shift, a branch on bit 31) and wasted after `add`, `sub`, `and`, `or`,
 `xor` or `mul`, which already leave the low 32 bits correct under mod 2^32 arithmetic.
-Getting the extension into a *different* register costs one `mov` more.
+Getting the extension into a *different* register still costs one `mov` more.
 
 Mnemonics are case-insensitive to `customasm`, but everything in this tree is lowercase so
 that case never has to distinguish an instruction from a macro.
@@ -1076,9 +1077,8 @@ that case never has to distinguish an instruction from a macro.
 - **Enforce the memory windows.** The `$assert` was removed during v0 testing, so
   `[r5], #0x800` assembles and means −2,048, and the 17-bit LR forms wrap at ±65,536 with no
   diagnostic at all.
-- **Provide pseudo-instructions beyond `sxtw`/`uxtw`, a stack, register allocation, or a
-  64-bit load.** What you write is what the machine gets; those two macros are the whole of
-  the exception, and both expand to real words.
+- **Provide pseudo-instructions, a stack, register allocation, or a 64-bit load.** What you
+  write is what the machine gets; the ruleset has no macros of its own.
 
 ---
 

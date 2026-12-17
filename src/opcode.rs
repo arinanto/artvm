@@ -49,6 +49,10 @@ pub(crate) const andi: u8 = 0x09;
 pub(crate) const ori: u8 = 0x0A;
 pub(crate) const xori: u8 = 0x0B;
 
+// --- Sign/zero extend: op | rd | 0:19 ---
+pub(crate) const sxtw: u8 = 0x0C;
+pub(crate) const uxtw: u8 = 0x0D;
+
 // --- Conditional jumps: op | rs | offset19, signed, in words ---
 pub(crate) const jez: u8 = 0x20;
 pub(crate) const jnz: u8 = 0x21;

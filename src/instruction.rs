@@ -189,6 +189,14 @@ pub enum Instruction {
     ori(R1Imm19),   // Rd |= sign-extended immediate
     xori(R1Imm19),  // Rd ^= sign-extended immediate
 
+    // --- 32-bit sign/zero extension (8-bit opcode, 5-bit rd, 19 unused bits) ---
+    // Both are in-place: rd is read and written back. sxtw treats the low 32
+    // bits as i32 and sign-extends to 64; uxtw treats them as u32 and
+    // zero-extends. Defined for every 64-bit input and neither can trap. They
+    // replace the former two-word assembler macros (shli #32 plus shrsi/shri #32).
+    sxtw(R1), // Rd = low 32 bits of Rd, sign-extended to 64
+    uxtw(R1), // Rd = low 32 bits of Rd, zero-extended to 64
+
     // --- Conditional relative jumps (8-bit opcode, 5-bit rs, 19-bit offset) ---
     // The value tested is the one named: jez/jnz test the 64 bits for zero,
     // jgz/jlz read them as i64. rs is read and left alone. The immediate is a
@@ -465,6 +473,8 @@ impl Instruction {
             Self::andi(_) => op::andi,
             Self::ori(_) => op::ori,
             Self::xori(_) => op::xori,
+            Self::sxtw(_) => op::sxtw,
+            Self::uxtw(_) => op::uxtw,
             Self::jez(_) => op::jez,
             Self::jnz(_) => op::jnz,
             Self::jgz(_) => op::jgz,
@@ -548,6 +558,8 @@ impl Instruction {
             op::andi => Ok(Self::andi(Self::decode_r1_imm19(word))),
             op::ori => Ok(Self::ori(Self::decode_r1_imm19(word))),
             op::xori => Ok(Self::xori(Self::decode_r1_imm19(word))),
+            op::sxtw => Ok(Self::sxtw(Self::decode_r1(word))),
+            op::uxtw => Ok(Self::uxtw(Self::decode_r1(word))),
 
             // --- Conditional jumps (8-bit opcode, rs, 19-bit word offset) ---
             op::jez => Ok(Self::jez(Self::decode_r1_imm19(word))),
@@ -632,7 +644,7 @@ impl Instruction {
 
 // --- Dispatch form -----------------------------------------------------------
 //
-// `Instruction` is organised for *representing* an instruction: 60 variants,
+// `Instruction` is organised for *representing* an instruction: 74 variants,
 // each with its own payload shape. That is the right type for decoding and for
 // tests, but the wrong type for dispatch. A 12-byte enum has to be
 // reconstructed field by field before the `match`, because the variant -- and
@@ -784,6 +796,8 @@ impl From<Instruction> for PackedInstruction {
             andi((rd, imm)) => PackedInstruction::i(op, rd, imm),
             ori((rd, imm)) => PackedInstruction::i(op, rd, imm),
             xori((rd, imm)) => PackedInstruction::i(op, rd, imm),
+            sxtw(rd) => PackedInstruction::r(op, rd),
+            uxtw(rd) => PackedInstruction::r(op, rd),
 
             // Conditional jumps: register in the r1 field, imm19 word offset
             jez((rd, imm)) => PackedInstruction::i(op, rd, imm),
@@ -893,7 +907,7 @@ mod tests {
                 "{inst:?} encoded under a different opcode than it decoded from"
             );
         }
-        assert_eq!(decoded.len(), 72, "the count moved: {decoded:02X?}");
+        assert_eq!(decoded.len(), 74, "the count moved: {decoded:02X?}");
     }
 
     /// The ruleset is the third copy of the table, in a language Rust cannot

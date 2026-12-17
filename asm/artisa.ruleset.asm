@@ -54,10 +54,7 @@
 ;
 ; This file is customasm's copy of the opcode table in src/instruction.rs: same
 ; mnemonics, same opcodes, same encoding -- every rule in the `#ruledef` blocks
-; below is one word. There is exactly one exception, in its own block at the
-; bottom: `sxtw` and `uxtw` are assembler-only macros over existing words. They
-; spend no opcode, appear in no table and have no arm in Instruction::decode, so
-; a program written against them needs this ruleset, not merely this ISA.
+; below is one word. There are no assembler-only macros in this ruleset.
 ; The numbers themselves are written in src/opcode.rs, one lower-case const per
 ; mnemonic, and a test in src/instruction.rs compares the two tables mnemonic by
 ; mnemonic -- so a rule whose opcode disagrees with `opcode::<mnemonic>` fails
@@ -147,9 +144,9 @@
 ;
 ; Five entries because customasm matches patterns and has no optional operands;
 ; lpc below has two for the same reason. Only the memory ops take `memop`;
-; jtr/jlr/llr/slr/zero/not take a bare `reg` and lpc takes a `reg` with or
-; without an immediate, so a stray bracket is a match error instead of a field
-; the VM would silently ignore.
+; jtr/jlr/llr/slr/zero/not/sxtw/uxtw take a bare `reg` and lpc takes a `reg`
+; with or without an immediate, so a stray bracket is a match error instead of a
+; field the VM would silently ignore.
 ;
 ; The window is -2,048 .. 2,047 bytes (RISC-V's imm12, and eight times AArch64
 ; LDUR's reach), which is why a frame or struct past 2 KiB needs a computed base
@@ -233,6 +230,25 @@
     andi {rd: reg}, #{imm: i19}  => $le(0x09`8 @ rd @ (imm & 0x7FFFF)`19)
     ori {rd: reg}, #{imm: i19}   => $le(0x0A`8 @ rd @ (imm & 0x7FFFF)`19)
     xori {rd: reg}, #{imm: i19}  => $le(0x0B`8 @ rd @ (imm & 0x7FFFF)`19)
+
+    ; --- 32-bit sign/zero extension (8-bit opcode, 5-bit rd, 19 bits unused) ---
+    ; Both are in-place: they read rd and write the extended value back into
+    ; the same register, so the only operand is that one register. The shape is
+    ; the single-register one, with the 19-bit tail zero.
+    ;
+    ; sxtw reinterprets the low 32 bits as i32 and sign-extends them to 64, so
+    ; bit 31 becomes bits 63..32. uxtw reinterprets the low 32 bits as u32 and
+    ; fills bits 63..32 with zeros. Both are defined for every 64-bit input;
+    ; neither can trap, regardless of what sits above the low 32 bits.
+    ;
+    ; These replace the two-word assembler macros `shli rd, #32` followed by
+    ; `shrsi rd, #32` (sign) or `shri rd, #32` (zero), so an old source
+    ; assembles to one word per call site instead of two. As before, they are
+    ; only worth writing where the upper 32 bits are observed: add, sub, and,
+    ; or, xor and mul's low half already leave the low 32 bits correct mod
+    ; 2^32, with garbage above, so extending after them buys nothing.
+    sxtw {rd: reg} => $le(0x0C`8 @ rd @ 0`19)
+    uxtw {rd: reg} => $le(0x0D`8 @ rd @ 0`19)
 
     ; --- Conditional Relative Word Jumps (5-bit rs, 19-bit word offset) ---
     ; The value tested is named: `jez r3, target` branches on r3, not on a
@@ -687,61 +703,11 @@
     ; at 0xFE next to hlt, leaving 0x00 unassigned on purpose, so a zero word is
     ; IllegalInstruction rather than a silent no-op -- a whole ROM or RAM page of
     ; zeros is a bug, and this machine says so. Every opcode with no mnemonic here
-    ; is unassigned for that reason (0x00, 0x0C..0x1F, 0x26..0x2F, 0x3D..0x3F,
+    ; is unassigned for that reason (0x00, 0x0E..0x1F, 0x26..0x2F, 0x3D..0x3F,
     ; 0x42..0x4F, 0x50, 0x6F..0xDF, 0xF4..0xFD): no rule here and no arm in
     ; Instruction::decode, so a word there is IllegalInstruction rather than
     ; something invented.
     rtl => $le(0xF3`8 @ 0`24)
     nop => $le(0xFE`8 @ 0`24)
     hlt => $le(0xFF`8 @ 0`24)
-}
-
-; --- Macros (assembler-only, no opcode) ---
-; The exception the header opens with. sxtw and uxtw are *spellings*, expanded
-; inline by customasm into two instructions each -- no call, no link, no runtime
-; dispatch, and nothing for the decoder to know about: a program assembled by
-; anything else does not have these names, and a dump or a single-step trace
-; shows the shifts, not the macro.
-;
-; Each is the shift pair that is the only way to do it with the current ISA:
-; move the wanted half to the top, then bring it back down with the right shift
-; that fills the vacated bits the way the extension does -- shrsi replicates the
-; sign bit, shri fills with zeros. The counts are constants, so neither shift
-; can raise IllegalOperand, and the result is defined for every 64-bit input.
-;
-; The shape is in place, like not and zero: one register, named once.
-;
-;     sxtw r1     ; r1 = (r1 as u32 as i32) as i64 as u64   sign-extend low 32
-;     uxtw r1     ; r1 = (r1 as u32) as u64                zero-extend low 32
-;
-; Deriving into a different register is one word more -- `mov rd, rs` first --
-; and is deliberately not a spelling here: a three-word form would hide the cost
-; of the copy behind a one-line call site.
-;
-; Two words and two cycles apiece, against one word if the ISA had the
-; instruction (it does not: there is no bitfield op, and a 32-bit mask does not
-; fit the 19-bit immediate). That makes these sugar for the sites where the
-; upper 32 bits are actually *observed* -- unsigned division, a signed 32-bit
-; compare, an arithmetic 32-bit shift, a branch on bit 31, the high half of a
-; product -- and not something to put after every 32-bit operation: add, sub,
-; and, or, xor and mul's low half already leave the low 32 bits correct, mod
-; 2^32, with the garbage kept above them.
-;
-; Two things a future macro must respect. Keep the body free of `$le(0x` --
-; ruleset_rules() in src/instruction.rs reads each rule's opcode out of the
-; *text* of this file and would attribute a macro-body word to the macro, failing
-; `ruleset_matches_the_opcode_table`. And keep it scratch-free: a macro cannot
-; invent a register to hold an intermediate, so anything needing one (a masked
-; 32-bit shift count, a 32-bit mul whose discarded high half must not land in a
-; live operand) is not expressible here and is an ISA question, not an
-; assembler one.
-#ruledef {
-    sxtw {rd: reg} => asm {
-        shli {rd}, #32
-        shrsi {rd}, #32
-    }
-    uxtw {rd: reg} => asm {
-        shli {rd}, #32
-        shri {rd}, #32
-    }
 }

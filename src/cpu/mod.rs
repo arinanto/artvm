@@ -8,8 +8,6 @@ use crate::{
 };
 
 pub mod dispatch;
-// Wired to the CLI once the engine is complete.
-#[allow(dead_code)]
 pub mod tail;
 
 mod op;

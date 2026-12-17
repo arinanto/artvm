@@ -145,3 +145,31 @@ fn validation_example_passes_through_asm_run() {
         "validation.asm did not reach the pass marker; dump says:\n{stdout}\nstderr:\n{stderr}"
     );
 }
+
+/// The legacy engine behind `--dispatch` must pass the same validation
+/// program: it is the fallback, so it can never be allowed to rot.
+#[test]
+fn validation_example_passes_on_the_dispatch_engine() {
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("asm/examples/validation.asm");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_artvm"))
+        .arg("asm")
+        .arg(&source)
+        .arg("--run")
+        .arg("--dispatch")
+        .output()
+        .expect("failed to spawn artvm");
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    assert!(
+        output.status.success(),
+        "artvm asm --run --dispatch failed ({}):\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        output.status
+    );
+    assert!(
+        stdout.contains("R30: 0x0000000000007fff"),
+        "dispatch engine did not pass validation.asm:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+}

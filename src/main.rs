@@ -20,8 +20,10 @@ use std::str::FromStr;
 use clap::{Args, Parser, Subcommand};
 
 use crate::cpu::dispatch::DispatchCpu;
+use crate::cpu::tail::TailCpu;
 use crate::device::filemap::{FileMapAuthorization, FileMapDevice};
 use crate::device::stdout::StdoutDevice;
+use crate::error::VmError;
 use crate::memory::{Memory, MmioDevice};
 
 /// Execution budget used when `--max-cycles` is not given. A few thousand
@@ -83,6 +85,15 @@ struct ExecArgs {
     /// repeat exactly. The host-entropy port at offset 0 is never seeded.
     #[arg(long = "seed", value_name = "N")]
     seed: Option<u64>,
+
+    /// Use the legacy switch-dispatch engine instead of the tail-call engine.
+    ///
+    /// Both engines are the same VM -- identical state, traps and dump -- and
+    /// differ only in how one instruction hands control to the next. The
+    /// tail-call engine is the default; this flag exists to compare against the
+    /// old loop or to fall back to it.
+    #[arg(long = "dispatch")]
+    dispatch: bool,
 
     /// Attach a host file as an MMIO slot, in the order given.
     ///
@@ -259,6 +270,40 @@ fn assemble_cmd(args: AsmArgs) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// The two interchangeable execution engines. `--dispatch` selects the legacy
+/// switch loop; everything else gets the tail-call engine. They are the same
+/// machine state, traps and dump, so the CLI only has to pick one.
+enum Engine {
+    Dispatch(DispatchCpu),
+    Tail(TailCpu),
+}
+
+impl Engine {
+    fn new(memory: Memory, dispatch: bool) -> Self {
+        if dispatch {
+            Engine::Dispatch(DispatchCpu::new(memory))
+        } else {
+            Engine::Tail(TailCpu::new(memory))
+        }
+    }
+
+    fn run(&mut self, max_cycle: u64) -> Result<(), VmError> {
+        match self {
+            Engine::Dispatch(cpu) => cpu.run(max_cycle),
+            Engine::Tail(cpu) => cpu.run(max_cycle),
+        }
+    }
+}
+
+impl std::fmt::Display for Engine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Engine::Dispatch(cpu) => cpu.fmt(f),
+            Engine::Tail(cpu) => cpu.fmt(f),
+        }
+    }
+}
+
 /// Boots a memory and a CPU over `rom`, runs to `hlt` or to a fault, and dumps
 /// the final state either way. Exit code is success only for an ordinary halt.
 ///
@@ -305,7 +350,7 @@ fn execute(rom: &[u8], exec: &ExecArgs) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let mut cpu = DispatchCpu::new(memory);
+    let mut cpu = Engine::new(memory, exec.dispatch);
 
     match cpu.run(exec.max_cycles) {
         Ok(()) => {
@@ -472,6 +517,7 @@ mod tests {
             "7",
             "-c",
             "99",
+            "--dispatch",
         ])
         .unwrap();
         let Command::Asm(args) = cli.command else {
@@ -483,6 +529,24 @@ mod tests {
         assert_eq!(args.exec.max_cycles, 99);
         assert_eq!(args.exec.files.len(), 1);
         assert!(args.exec.files[0].writable);
+        assert!(args.exec.dispatch);
+    }
+
+    /// The tail-call engine is the default; `--dispatch` is what asks for the
+    /// legacy loop, on `run` as well as on `asm --run`.
+    #[test]
+    fn dispatch_flag_is_opt_in_on_both_paths() {
+        let cli = Cli::try_parse_from(["artvm", "run", "a.artim"]).unwrap();
+        let Command::Run(args) = cli.command else {
+            panic!("expected the run subcommand")
+        };
+        assert!(!args.exec.dispatch);
+
+        let cli = Cli::try_parse_from(["artvm", "run", "a.artim", "--dispatch"]).unwrap();
+        let Command::Run(args) = cli.command else {
+            panic!("expected the run subcommand")
+        };
+        assert!(args.exec.dispatch);
     }
 
     /// `--seed` is optional and, when given, is the decimal value `Memory` is

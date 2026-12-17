@@ -19,7 +19,7 @@ use std::str::FromStr;
 
 use clap::{Args, Parser, Subcommand};
 
-use crate::cpu::Cpu;
+use crate::cpu::dispatch::DispatchCpu;
 use crate::device::filemap::{FileMapAuthorization, FileMapDevice};
 use crate::device::stdout::StdoutDevice;
 use crate::memory::{Memory, MmioDevice};
@@ -298,14 +298,14 @@ fn execute(rom: &[u8], exec: &ExecArgs) -> ExitCode {
     };
 
     let ram_size = 256 * 1024 * 1024; // 256 MiB
-    let mut memory = match Memory::new(rom, ram_size, devices, seed) {
+    let memory = match Memory::new(rom, ram_size, devices, seed) {
         Ok(memory) => memory,
         Err(err) => {
             eprintln!("cannot boot: {err}");
             return ExitCode::FAILURE;
         }
     };
-    let mut cpu = Cpu::new(&mut memory);
+    let mut cpu = DispatchCpu::new(memory);
 
     match cpu.run(exec.max_cycles) {
         Ok(()) => {

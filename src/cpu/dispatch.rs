@@ -65,11 +65,10 @@
 
 use std::fmt;
 
+use crate::cpu::CpuState;
 use crate::cpu::op;
 use crate::cpu::op::NextStep;
-use crate::cpu::{CpuState, ICACHE_LEN, ICacheEntry};
 use crate::error::{Trap, VmError};
-use crate::instruction::{Instruction, PackedInstruction};
 use crate::memory::Memory;
 use crate::opcode;
 
@@ -85,39 +84,6 @@ impl DispatchCpu {
         }
     }
 
-    /// Fetches the word at `PC` and decodes it, after refusing a `PC` that is not
-    /// in an executable region.
-    ///
-    /// Executability is a region-tag test: anything at or above the MMIO base
-    /// `0x0200_0000_0000_0000` — devices, the random source at `0xFF`, and every
-    /// unassigned tag — is `Trap::NoExecuteAddress`, decided before `Memory` is
-    /// asked. A bad jump therefore costs nothing: no word is read, no device is
-    /// called, no entropy is drawn, and the dump shows the jump target still in
-    /// `PC`. The gate also outranks alignment on a fetch, so `jtr` to
-    /// `0xFF00_0000_0000_0001` reports `NoExecuteAddress`, not `MisalignedAccess`;
-    /// loads and stores to that same address keep the alignment-first order.
-    ///
-    /// The bound is numeric because ROM and RAM are the two lowest region tags. A
-    /// region added below `0x02` would have to be admitted here, and one added
-    /// above would be rejected whatever its intent: the map lives in `memory.rs`,
-    /// this literal is the policy that reads it.
-    ///
-    /// Only reached on an instruction-cache miss, so no cache entry can ever name
-    /// a non-executable address — true because this is the only writer of one.
-    #[inline]
-    fn fetch_word(&self) -> Result<u32, Trap> {
-        let addr = self.state.pc;
-        if addr < 0x0200_0000_0000_0000 {
-            if addr < 0x0000_0000_03FF_FFFF {
-                self.state.memory.rom_fast_fetch(addr)
-            } else {
-                self.state.memory.read_word(addr)
-            }
-        } else {
-            Err(Trap::NoExecuteAddress)
-        }
-    }
-
     /// Executes the instruction at `PC` and reports what the loop should do
     /// next. `PC` itself is not touched here: the caller decides, from the
     /// returned `NextStep`, whether to advance it or load a branch target.
@@ -125,17 +91,7 @@ impl DispatchCpu {
     /// `run` stops on `NextStep::Halt`, so it never calls `step` again after
     /// `hlt`; any other driver owns the same rule.
     fn step(&mut self) -> Result<NextStep, Trap> {
-        let idx = ((self.state.pc >> 2) as usize) & ICACHE_LEN - 1;
-        let inst = if self.state.icache[idx].addr == self.state.pc {
-            self.state.icache[idx].inst
-        } else {
-            let decoded = PackedInstruction::from(Instruction::decode(self.fetch_word()?)?);
-            self.state.icache[idx] = ICacheEntry {
-                addr: self.state.pc,
-                inst: decoded,
-            };
-            decoded
-        };
+        let inst = self.state.fetch_decoded()?;
 
         match inst.op() {
             // --- Immediate ALU: rd, imm19 ---
@@ -338,50 +294,8 @@ impl DispatchCpu {
 }
 
 impl fmt::Display for DispatchCpu {
-    /// The dump order is PC, LR, cycles, then both register banks, GP first. `LR`
-    /// sits next to `PC` because it is the other pointer the machine owns, and
-    /// reading the two together is what makes a control-flow fault legible: `LR`
-    /// of 0 on a return names the missing link without decoding a single
-    /// instruction. `Cycles` is instructions retired by the run that ended, so a
-    /// fault shows how far the program got without its having to say so. There
-    /// is no `SP` column, because there is no `SP` -- a stack lives in a register
-    /// of the program's choosing, and r31 is only a convention.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        writeln!(f, "\n\n----- Final CPU State -----")?;
-        writeln!(
-            f,
-            "CPU State | PC: {:#010x} ({}) | LR: {:#018x} | Cycles: {}",
-            self.state.pc, self.state.pc, self.state.lr, self.state.cycles
-        )?;
-
-        writeln!(f, "--- General Purpose Registers ---")?;
-        for (i, chunk) in self.state.gprs.chunks(4).enumerate() {
-            write!(f, " ")?;
-            for (j, val) in chunk.iter().enumerate() {
-                let reg_idx = i * 4 + j;
-                write!(f, "R{reg_idx:<2}: {val:#018x}")?;
-                if j + 1 < chunk.len() {
-                    write!(f, " | ")?;
-                }
-            }
-            writeln!(f)?;
-        }
-
-        writeln!(f, "--- Floating Point Registers ---")?;
-        for (i, chunk) in self.state.fprs.chunks(4).enumerate() {
-            write!(f, " ")?;
-            for (j, fpval) in chunk.iter().enumerate() {
-                let reg_idx = i * 4 + j;
-                let val = fpval.to_bits();
-                write!(f, "F{reg_idx:<2}: {val:#018x}")?;
-                if j + 1 < chunk.len() {
-                    write!(f, " | ")?;
-                }
-            }
-            writeln!(f)?;
-        }
-
-        Ok(())
+        fmt::Display::fmt(&self.state, f)
     }
 }
 

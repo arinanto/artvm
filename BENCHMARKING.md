@@ -1,189 +1,233 @@
 # Benchmarking ArtVM
 
-How to reproduce the interpreter measurements on another machine — x64, aarch64,
-or anything Rust runs on — and what to record so two machines can be compared
-honestly.
+How to measure ArtVM from version to version, and how to put those numbers
+beside host runtimes, without relying on wall clock alone or on a workload that
+changes from run to run.
 
-Everything here measures **the interpreter**, not the ISA: host instructions and
-cycles per dispatched guest instruction. The guest instruction count comes from
-the VM itself, so it is machine-independent; the host counters are what change
-between machines.
+The suite is built around one deterministic benchmark: the C program in the
+companion `artisa-c` project at `examples/benchmark.c`, assembled as
+`benchmark.artim`. It uses fixed data and fixed loop counts, reads no devices
+and no entropy, and retires **5,408,058,589 guest instructions** on every run.
+The same six phases have straight JS and Python ports for cross-runtime
+context.
 
-## 0. What you are measuring
+## 0. What is in the suite
+
+| Phase | Fixed work | What it exercises |
+|---|---|---|
+| `alu` | 30,000,000 iterations of 64-bit multiply/add/xor/shift | register ALU, immediate and variable shifts |
+| `sort` | 300 heapsorts over 4,096 64-bit values | loads/stores, comparisons, calls, branches |
+| `sieve` | 240 sieves up to 65,536 | byte memory traffic and branchy loops |
+| `crc` | 1,500 passes over a 16 KiB buffer of FNV-1a | byte loads and 64-bit multiplies |
+| `fp` | 650 32×32 double matrix multiplies | floating-point arithmetic |
+| `fib` | recursive `fib(35)` | calls, returns and stack traffic |
+
+The program prints seven 16-digit hex lines: one checksum for each phase followed
+by a digest of the six. A correct run prints:
+
+```
+81da025cd174b54c
+1a066f05257e4ddc
+000000000017f520
+51d28ea3f4f6bfdb
+0000000000f7a8c1
+00000000008cccc9
+1cb963c6bdf14fca
+```
+
+Always check all seven lines and the VM's `Cycles:` value before trusting a
+timing.
+
+This suite replaces the earlier microbenchmarks (`t_bench`, `regbench`) and the
+RSA-2048 keygen workload. The microbenchmarks covered only a single instruction
+shape; RSA did a variable amount of work because key generation searches for
+random primes. Here every run executes the same instructions and takes the same
+branches.
+
+## 1. What you are measuring
 
 | Column | Meaning |
 |---|---|
-| guest instructions | the `Cycles:` field in the final dump — instructions retired by the run |
-| host instructions | the platform counter, minus the start-up cost (`-c 1`) |
-| insn/guest | host per guest instruction — the **stable** column, comparable across runs |
-| cycles/guest | noisy (±1–4 %), from a single `cycles` invocation |
-| IPC | insn/guest ÷ cycles/guest, computed only within one invocation |
+| guest instructions | the `Cycles:` field in the final dump — instructions retired by the guest |
+| host instructions | the platform counter for the whole process |
+| host cycles | the platform counter for the whole process |
+| wall time | elapsed time reported by `perf` or the shell |
+| insn/guest | host instructions ÷ guest instructions |
+| cycles/guest | host cycles ÷ guest instructions |
+| IPC | host instructions ÷ host cycles, within one invocation |
 
-Rank interpreters by **insn/guest** and **cycles/guest**, never by wall clock
-alone: wall carries start-up and frequency drift.
+For comparing ArtVM builds, keep the same `benchmark.artim` image and record
+**guest instructions, insn/guest, cycles/guest, wall time and host counters**.
+For comparing host runtimes, wall time and host cycles/instructions are the
+comparable columns; there is no meaningful guest-instruction count for Node or
+Python.
+
+IPC is a ratio, not a score. Removing independent interpreter overhead can make
+IPC fall while both cycles and wall time improve, so use it only to explain a
+change in the other columns.
 
 The binary ships two interchangeable engines: the **tail-call threaded engine**
 is the default, and `--dispatch` (accepted by `run` and by `asm --run`) selects
 the legacy switch loop. Both retire the same guest instructions, traps and
-dumps, so the `Cycles:` counts above are identical; record which engine produced
-a number, since they are only comparable within one engine.
+dumps, so the guest count and checksums are identical; record which engine
+produced a number.
 
-## 1. Requirements
+## 2. Requirements and building it
 
-- A Rust toolchain (`cargo`), and the repo checked out.
+- A Rust toolchain (`cargo`), and the ArtVM repo checked out.
 - A host counter. On Linux that is `perf` (Debian/Ubuntu `linux-perf` or
-  `linux-tools-$(uname -r)`; Raspberry Pi OS `sudo apt install linux-perf`).
-  Availability and permission vary by kernel, CPU and VM — see §5. Without a
-  working counter you can still record guest instructions and wall time; the
-  insn/guest column is then missing rather than wrong.
+  `linux-tools-$(uname -r)`). Availability and permission vary by kernel, CPU
+  and VM — see §6. Without a working counter, record guest instructions and
+  wall time.
+- The companion `artisa-c` checkout to build `benchmark.artim` (or a prebuilt
+  copy of that exact image).
+
+Build ArtVM and the benchmark image:
 
 ```sh
+# ArtVM
 git clone git@github.com:arinanto/artvm.git
 cd artvm
 cargo build --release
+ARTVM=$PWD/target/release/artvm
+
+# benchmark.artim, from the companion artisa-c checkout
+cd ../artisa-c
+./cproc/cproc -S -o /tmp/benchmark.ql examples/benchmark.c
+./alink.sh -o /tmp/benchmark.asm /tmp/benchmark.ql
+"$ARTVM" asm /tmp/benchmark.asm -o /tmp/benchmark.artim
 ```
 
-The binary is `./target/release/artvm`; `artvm` is the whole toolchain
-(assembler included), so the sources below can live anywhere.
-
-## 2. The workloads
-
-Two deterministic microimages, both self-contained. `t_bench` is the classic
-2-instruction hot loop; `regbench` is register-heavy (three reg-reg ops per
-iteration), representing arithmetic-heavy code without the memory traffic.
+Run it with a budget above the fixed guest count, otherwise the VM stops on the
+budget instead of `hlt`:
 
 ```sh
-mkdir -p /tmp/bench && cd /tmp/bench
-
-cat > t_bench.asm <<'EOF'
-#include "artisa.ruleset.asm"
-
-; 2-instruction spinner: 16,000,242 guest instructions, no memory traffic.
-main:
-    ldi r2, #80
-bench_outer:
-    ldi r1, #100000
-bench_loop:
-    subi r1, #1
-    jnz r1, bench_loop
-    subi r2, #1
-    jnz r2, bench_outer
-    hlt
-EOF
-
-cat > regbench.asm <<'EOF'
-#include "artisa.ruleset.asm"
-
-; register-heavy: 3 reg-reg + subi + jnz per iteration;
-; 50,000,153 guest instructions.
-main:
-    ldi r2, #3
-    ldi r4, #50
-outer:
-    ldi r1, #200000
-loop:
-    add r3, r2
-    or  r3, r2
-    xor r3, r2
-    subi r1, #1
-    jnz r1, loop
-    subi r4, #1
-    jnz r4, outer
-    hlt
-EOF
-
-ARTVM=/path/to/artvm/target/release/artvm
-$ARTVM asm t_bench.asm  -o t_bench.artim
-$ARTVM asm regbench.asm -o regbench.artim
+"$ARTVM" run /tmp/benchmark.artim -c 20000000000
 ```
 
-Both complete and print `Cycles: 16000242` and `Cycles: 50000153`. Check those
-first: if the guest count differs, the image is not the one this guide assumes.
+The dump must report `Cycles: 5408058589` and the program must print the seven
+checksum lines above. If the guest count differs, the image is not the
+benchmark this guide assumes.
 
-The third image is correctness, not speed:
+The correctness smoke test is separate from the benchmark:
 
 ```sh
-$ARTVM asm "$ARTVM_REPO/asm/examples/validation.asm" --run | grep R30
+"$ARTVM" asm asm/examples/validation.asm --run | grep R30
 # R30: 0x0000000000007fff  means all thirteen instruction-class tests passed
 ```
 
+The JS and Python ports use the same six phases and constants. JS uses `BigInt`
+with a 64-bit mask; Python masks its arbitrary-precision integers to 64 bits.
+Both must produce the same seven checksums.
+
 ## 3. The measurement
 
-Per run: one counter invocation (Linux: `perf stat -r 1`), and start-up
-cancelled by subtracting a `-c 1` run (which executes one guest instruction and
-then faults). Keep each measurement in its own invocation.
+Pin one core and run each implementation in its own `perf` invocation. Use a
+budget that lets ArtVM finish; 20,000,000,000 is comfortably above 5.4B.
 
 ```sh
-perf stat -e instructions -- $ARTVM run t_bench.artim -c 1          # fixed cost
-perf stat -e instructions -- $ARTVM run t_bench.artim -c 100000000  # total
+perf stat -e cycles,instructions -- \
+  taskset -c 10 "$ARTVM" run /tmp/benchmark.artim -c 20000000000
 ```
 
-Then:
+`perf stat -o /tmp/perf.txt` keeps the counters and elapsed time separate from
+the program's stdout. Parse the `cycles`, `instructions` and
+`seconds time elapsed` lines from that file, and keep the program output to
+verify the seven checksums.
 
-```
-insn/guest = (total_instructions - fixed_instructions) / guest_instructions
+```text
+insn/guest   = host_instructions / 5408058589
+cycles/guest = host_cycles       / 5408058589
+IPC          = host_instructions / host_cycles
 ```
 
-`guest_instructions` is the `Cycles:` value from the dump (16,000,242 and
-50,000,153 above). Cycles are measured separately, in their own invocation:
+The numbers in §5 are raw totals, including process startup. At a 5.4B-guest
+run that is well under 0.01%. If you want strict startup subtraction, measure a
+`-c 1` run and subtract it:
 
 ```sh
-perf stat -e cycles -- $ARTVM run t_bench.artim -c 100000000
-cycles/guest = cycles / guest_instructions
+perf stat -e instructions -- "$ARTVM" run /tmp/benchmark.artim -c 1
+insn/guest = (total_instructions - fixed_instructions) / 5408058589
 ```
 
 ## 4. One-shot script
 
-Run it from the directory holding the two `.artim` files (or point `ARTVM` at the
-binary and adjust the paths). It prints one line per image.
+Run this from a directory holding `benchmark.artim`, `benchmark.js` and
+`benchmark.py`, or override the paths with the variables at the top. It prints
+one line per implementation.
 
 ```sh
 #!/bin/sh
 set -eu
-ARTVM=${ARTVM:-/path/to/artvm/target/release/artvm}
-PIN=""; command -v taskset >/dev/null && PIN="taskset -c 3"
-
-count() { perf stat -e "$1" -- $PIN $ARTVM run "$2" ${FLAG:-} -c "$3" 2>&1 \
-          | awk -v e="$1" '$0 ~ e { gsub(",","",$1); print $1; exit }'; }
+ARTVM=${ARTVM:-./target/release/artvm}
+BENCH=${BENCH:-benchmark.artim}
+NODE=${NODE:-node}
+PY=${PY:-python3.15}
+JS=${JS:-benchmark.js}
+PYS=${PYS:-benchmark.py}
+PIN=""
+command -v taskset >/dev/null && PIN="taskset -c 10"
+GUEST=5408058589
 
 measure() {
-  img=$1; guest=$2
-  fixed=$(count instructions "$img" 1)
-  total=$(count instructions "$img" 200000000)
-  cyc=$(count cycles "$img" 200000000)
-  awk -v n="$img" -v t="$total" -v f="$fixed" -v c="$cyc" -v g="$guest" \
-    'BEGIN { printf "%-16s insn/guest %6.2f   cycles/guest %6.2f   IPC %.2f\n",
-                    n, (t-f)/g, c/g, (t-f)/c }'
+  name=$1; shift
+  perf stat -e cycles,instructions -o /tmp/bench.perf -- $PIN "$@" \
+    > /tmp/bench.out
+  cyc=$(awk '/ cycles / { gsub(",",""); print $1; exit }' /tmp/bench.perf)
+  ins=$(awk '/ instructions / { gsub(",",""); print $1; exit }' /tmp/bench.perf)
+  wall=$(awk '/seconds time elapsed/ { print $1; exit }' /tmp/bench.perf)
+  awk -v n="$name" -v w="$wall" -v c="$cyc" -v i="$ins" -v g="$GUEST" \
+    'BEGIN { printf "%-18s wall %6.2fs  cycles %7.2fB  insn %7.2fB  IPC %4.2f  ins/guest %5.2f  cyc/guest %5.2f\n",
+                    n, w, c/1e9, i/1e9, i/c, i/g, c/g }'
 }
 
-measure t_bench.artim  16000242
-measure regbench.artim 50000153
+measure artvm-tail     "$ARTVM" run "$BENCH" -c 20000000000
+measure artvm-dispatch "$ARTVM" run "$BENCH" -c 20000000000 --dispatch
+measure node           "$NODE" "$JS"
+measure node-jitless   "$NODE" --jitless "$JS"
+measure python         "$PY" "$PYS"
 ```
 
-With `FLAG` unset this measures the default tail-call engine. Run
-`FLAG=--dispatch ./bench.sh` (same script) to measure the legacy switch loop on
-the same machine.
+`PIN` is intentionally unquoted inside the invocation so an empty value works;
+if your shell's `perf` does not accept the wrapper, drop `taskset` or pass it
+outside the script. `perf stat` writes counters and elapsed time to
+`/tmp/bench.perf`; the program's checksums are in `/tmp/bench.out` and should be
+checked before recording a run.
 
-A sane run prints roughly:
+For the cross-runtime rows, note that the JS port's `BigInt` operations and
+Python's masked integers are not the same machine model as ArtVM's 64-bit
+registers. Node's JIT warms up during the fixed workload; the run is a
+whole-process wall time, not a steady-state microbenchmark. Record the Node and
+Python versions when comparing results.
 
-```
-t_bench.artim    insn/guest  26.5   cycles/guest  ~7.4–8.4   IPC ~3.4
-regbench.artim   insn/guest  26.2   cycles/guest  ~5.7       IPC ~4.6
-```
+## 5. Reference values
 
-for the tail-call engine, and with `--dispatch`:
+Measured on Linux `7.3.4-300.fc45.x86_64`, AMD Ryzen 7 5800X3D (8-core), in an
+LXC container with CPUs 10–13 online, pinned with `taskset -c 10`. Each row is
+the average of two runs; all five implementations printed the same seven
+checksums. Node is `v26.15.0`; Python is `3.15.3`.
 
-```
-t_bench.artim    insn/guest  34.5   cycles/guest  ~8.9   IPC ~3.9
-regbench.artim   insn/guest  34.2   cycles/guest  ~9.1   IPC ~3.8
-```
+| Implementation | Wall time | Host cycles | Host instructions | IPC |
+|---|---:|---:|---:|---:|
+| Node `v26.15.0` (JIT) | 6.10 s | 26.26B | 117.51B | 4.48 |
+| ArtVM v3 tail-call (default) | 11.54 s | 49.93B | 159.60B | 3.20 |
+| ArtVM v3 dispatch (`--dispatch`) | 12.74 s | 55.50B | 202.60B | 3.65 |
+| Node `v26.15.0 --jitless` | 14.65 s | 63.26B | 245.82B | 3.89 |
+| Python `3.15.3` | 18.13 s | 78.17B | 328.81B | 4.21 |
 
-on x86-64. Another machine will not match those cycles, and may not match the
-instructions exactly; record your own and compare like-for-like.
+The two ArtVM engines execute the same 5,408,058,589 guest instructions:
 
-## 5. Portability and measurement hazards
+| Engine | Guest instructions | insn/guest | cycles/guest |
+|---|---:|---:|---:|
+| tail-call (default) | 5,408,058,589 | 29.51 | 9.23 |
+| dispatch (`--dispatch`) | 5,408,058,589 | 37.46 | 10.26 |
 
-Do this before recording anything, or the numbers are not comparable.
+Another machine will not match these cycles or wall times. Treat them as shape,
+not targets: compare ArtVM builds on the same image and the same core with
+like-for-like counters, and record the CPU, kernel, container status, governor,
+frequency scaling and exact runtime versions with any result.
+
+## 6. Portability and measurement hazards
 
 1. **Does the counter work?** On Linux:
 
@@ -196,10 +240,8 @@ Do this before recording anything, or the numbers are not comparable.
      a security setting; revert it when done.
    - `<not supported>` next to `instructions` → that kernel/PMU does not expose
      it. Fall back to `cycles`, or to wall time, and say so with the result.
-   - No `perf` at all (macOS, Windows, a stripped container) → record guest
-     instructions and wall time (`/usr/bin/time -v`, `time`, `Measure-Command`).
-     The insn/guest column is then absent, but `cycles/guest` and wall still
-     compare within one architecture.
+   - No `perf` at all → record guest instructions and wall time (`time`,
+     `Measure-Command`). The host-insn column is then missing rather than wrong.
 
 2. **VMs and containers.** Hardware counters are often virtualized away or
    reported as zero. Prefer bare metal; if you must use a VM, note it.
@@ -208,83 +250,26 @@ Do this before recording anything, or the numbers are not comparable.
    scale frequency and may throttle, which moves cycles by tens of percent.
 
    ```sh
-   # Linux, cpufreq available:
    echo performance | sudo tee /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor
-   taskset -c 3 ./target/release/artvm run t_bench.artim -c 200000000
+   taskset -c 10 ./target/release/artvm run benchmark.artim -c 20000000000
    ```
 
-   On a Raspberry Pi, also check `vcgencmd get_throttled` (should be `0x0`) and
-   `vcgencmd measure_temp` (stay well under 80 °C). A heatsink matters for a
-   multi-minute run.
+   On a Raspberry Pi, check `vcgencmd get_throttled` (`0x0`) and
+   `vcgencmd measure_temp` (stay well under 80 °C). A heatsink matters for
+   repeated runs.
 
-4. **Record the machine with the result.** CPU model, `uname -a`, governor, and
-   whether it is physical or virtual. Two machines with different
-   microarchitectures are two different engines.
+4. **Record the machine and runtimes.** CPU model, `uname -a`, governor,
+   physical versus virtual, ArtVM version, engine flag, Node/Python versions,
+   and whether the image was recompiled. Two different microarchitectures are
+   two different engines.
 
 5. **Do not compare IPC across architectures.** A host cycle on Cortex-A76, on
    an i7, and on Apple silicon are different amounts of work. Compare
-   *instructions per dispatch* across machines, and *cycles per dispatch* only
-   within one architecture.
+   instructions per guest across machines, cycles per guest only within one
+   architecture, and wall time only as supporting evidence.
 
-## 6. Full workload (`benchmark`)
-
-The full-workload image is the deterministic C benchmark in the companion
-`artisa-c` project (`examples/benchmark.c`). It mixes ALU, sorting, sieve,
-hashing, double matrix multiply and recursion, reads no devices, and retires
-**5,408,058,589 guest instructions** on every run. Build it with that project's
-C toolchain and assembly step (see `artisa-c/examples/README.md`), or copy over
-a prebuilt `benchmark.artim`.
-
-Use a budget above the fixed guest count so the run reaches `hlt`:
-
-```sh
-perf stat -e instructions -- $ARTVM run benchmark.artim -c 1
-perf stat -e instructions -- $ARTVM run benchmark.artim -c 20000000000
-perf stat -e cycles       -- $ARTVM run benchmark.artim -c 20000000000
-```
-
-Then `insn/guest = (total - fixed) / 5408058589` and
-`cycles/guest = cycles / 5408058589`. The run should print the seven fixed
-checksum lines documented in `artisa-c/examples/README.md` before the VM dump,
-and the dump's `Cycles:` must be `5408058589`. If either differs, the image is
-not the benchmark this guide assumes.
-
-Unlike the old RSA-2048 keygen benchmark, this does the same work every run, so
-a budget cut or prime-search variance never enters the ratio.
-
-## 7. Reference values
-
-Context, not a target — the same protocol, for shape only.
-
-### x86-64, i7-8700K
-
-Recorded with the switch loop (today's `--dispatch`); the tail-call engine was
-not measured on this machine.
-
-| image | insn/guest | cycles/guest |
-|---|---|---|
-| `t_bench` | 34.5 | ~11.5 |
-| `regbench` | 34.2 | ~10.7 |
-| `validation.asm` | — | correctness only (`r30 = 0x7FFF`) |
-
-### x86-64, AMD Ryzen 7 5800X3D
-
-Recorded on Linux 7.3.4-300.fc45.x86_64 in an LXC container, with CPUs 10–13
-online, pinned with `taskset -c 10`. The switch-loop rows were recorded at
-`powersave`, ~74% scaling. The tail-call rows were recorded later on the same
-CPU model in the same container kind, at ~63% scaling; `perf` hardware counters
-were available throughout.
-
-| engine | image | insn/guest | cycles/guest |
-|---|---|---|---|
-| switch loop (`--dispatch`) | `t_bench` | 34.53 | ~9.36 (9.35–9.37) |
-| switch loop (`--dispatch`) | `regbench` | 34.22 | ~9.54 (9.53–9.55) |
-| tail-call (default) | `t_bench` | 26.52 | ~7.4–8.4 |
-| tail-call (default) | `regbench` | 26.22 | ~5.7 |
-| switch loop (`--dispatch`) | `benchmark` | 37.46 | 9.97 |
-| tail-call (default) | `benchmark` | 29.51 | 9.16 |
-| either | `validation.asm` | — | correctness only (`r30 = 0x7FFF`) |
-
-Put your numbers beside these, not against them: the useful question is "did the
-interpreter cost per dispatch change" between machines and builds, not "which
-CPU wins".
+6. **Keep the image fixed.** Guest instruction count is only comparable across
+   ArtVM versions if they run the same `benchmark.artim` image. Recompiling the
+   C benchmark can change the guest instruction mix; verify the seven checksums
+   and `Cycles: 5408058589` after any rebuild. A run that ends on the cycle
+   budget instead of `hlt` is not a valid measurement.

@@ -222,6 +222,34 @@ The two ArtVM engines execute the same 5,408,058,589 guest instructions:
 | tail-call (default) | 5,408,058,589 | 29.51 | 9.23 |
 | dispatch (`--dispatch`) | 5,408,058,589 | 37.46 | 10.26 |
 
+A second reference point, on aarch64: measured on Linux
+`6.12.118+deb13-arm64`, ARM Cortex-A72, in a KVM VM with CPUs 0–2 online,
+pinned with `taskset -c 0`. Single run each;
+all five implementations printed the same seven checksums and both ArtVM
+engines reported `Cycles: 5408058589`. ArtVM is `3.1.0`; Node is `v26.13.1`;
+Python is `3.13.5`. No cpufreq governor was exposed, so frequency scaling could
+not be pinned or checked.
+
+| Implementation | Wall time | Host cycles | Host instructions | IPC |
+|---|---:|---:|---:|---:|
+| Node `v26.13.1` (JIT) | 30.99 s | 53.57B | 93.99B | 1.75 |
+| ArtVM v3.1 tail-call (default) | 44.47 s | 79.00B | 162.69B | 2.06 |
+| ArtVM v3.1 dispatch (`--dispatch`) | 82.52 s | 146.41B | 165.11B | 1.13 |
+| Node `v26.13.1 --jitless` | 81.23 s | 141.98B | 229.93B | 1.62 |
+| Python `3.13.5` | 93.27 s | 165.41B | 299.61B | 1.81 |
+
+The two ArtVM engines execute the same 5,408,058,589 guest instructions:
+
+| Engine | Guest instructions | insn/guest | cycles/guest |
+|---|---:|---:|---:|
+| tail-call (default) | 5,408,058,589 | 30.08 | 14.61 |
+| dispatch (`--dispatch`) | 5,408,058,589 | 30.53 | 27.07 |
+
+The ordering differs from the x64 table: tail-call beats dispatch by 1.86× in
+wall time here versus 1.10× on the Ryzen, while Node's JIT lead over tail-call
+shrinks from 1.89× to 1.43×. Absolute cycles and IPC are not comparable across
+the two architectures (see §6.5); the Node and Python versions also differ.
+
 Another machine will not match these cycles or wall times. Treat them as shape,
 not targets: compare ArtVM builds on the same image and the same core with
 like-for-like counters, and record the CPU, kernel, container status, governor,

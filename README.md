@@ -123,10 +123,14 @@ core frequency and container noise; the instruction count is the stable one.
 |---|---|---|
 | V8 Ignition (`node --jitless`), Smi loop | 18.4 | 5.3 |
 | **ArtVM v3 tail-call** (default), 2-instruction spinner | 26.5 | ~7.4–8.4 |
-| **ArtVM v3 tail-call** (default), `rsa` workload | 29.5 | ~9.0 |
+| **ArtVM v3 tail-call** (default), `benchmark` workload | 29.5 | ~9.2 |
 | CPython 3.15.2, `i += 1` | 34.8 | 10.8 |
 | **ArtVM v3 dispatch** (`--dispatch`), 2-instruction spinner | 34.5 | ~8.9 |
-| **ArtVM v3 dispatch** (`--dispatch`), `rsa` workload | 37.3 | ~8.6 |
+| **ArtVM v3 dispatch** (`--dispatch`), `benchmark` workload | 37.5 | ~10.0 |
+
+The `benchmark` workload is the deterministic C benchmark in the companion
+`artisa-c` project (`examples/benchmark.c`): fixed data and loop counts, no
+devices, and 5,408,058,589 guest instructions on every run.
 
 It ranks interpreters, not applications: an ArtISA instruction is a raw register
 op, a CPython or V8 bytecode carries type dispatch and reference counting. The tail-call

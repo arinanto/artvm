@@ -20,8 +20,7 @@ between machines.
 | IPC | insn/guest ÷ cycles/guest, computed only within one invocation |
 
 Rank interpreters by **insn/guest** and **cycles/guest**, never by wall clock
-alone: wall carries start-up, frequency drift and, for the RSA workload, a
-geometric prime search.
+alone: wall carries start-up and frequency drift.
 
 The binary ships two interchangeable engines: the **tail-call threaded engine**
 is the default, and `--dispatch` (accepted by `run` and by `asm --run`) selects
@@ -49,9 +48,9 @@ The binary is `./target/release/artvm`; `artvm` is the whole toolchain
 
 ## 2. The workloads
 
-Two deterministic images, both self-contained. `t_bench` is the classic
+Two deterministic microimages, both self-contained. `t_bench` is the classic
 2-instruction hot loop; `regbench` is register-heavy (three reg-reg ops per
-iteration), which is the shape of the RSA limb loops without the memory traffic.
+iteration), representing arithmetic-heavy code without the memory traffic.
 
 ```sh
 mkdir -p /tmp/bench && cd /tmp/bench
@@ -227,25 +226,31 @@ Do this before recording anything, or the numbers are not comparable.
    *instructions per dispatch* across machines, and *cycles per dispatch* only
    within one architecture.
 
-## 6. Optional: the real workload (`rsa`)
+## 6. Full workload (`benchmark`)
 
-The RSA-2048 keygen image is in the companion project (`bin-v2/rsa.artim`), not
-in this repo. Copy it over, then use a budget that **always cuts the run short**
-— a completed keygen does different work every time, so its ratio is invalid:
+The full-workload image is the deterministic C benchmark in the companion
+`artisa-c` project (`examples/benchmark.c`). It mixes ALU, sorting, sieve,
+hashing, double matrix multiply and recursion, reads no devices, and retires
+**5,408,058,589 guest instructions** on every run. Build it with that project's
+C toolchain and assembly step (see `artisa-c/examples/README.md`), or copy over
+a prebuilt `benchmark.artim`.
+
+Use a budget above the fixed guest count so the run reaches `hlt`:
 
 ```sh
-perf stat -e instructions -- $ARTVM run rsa.artim -c 1
-perf stat -e instructions -- $ARTVM run rsa.artim -c 100000000   # must trap
-perf stat -e cycles       -- $ARTVM run rsa.artim -c 100000000
+perf stat -e instructions -- $ARTVM run benchmark.artim -c 1
+perf stat -e instructions -- $ARTVM run benchmark.artim -c 20000000000
+perf stat -e cycles       -- $ARTVM run benchmark.artim -c 20000000000
 ```
 
-`Cycles: 100000000` with no `Halted:` column means the budget was hit, which is
-what you want. `insn/guest` is then `(total - fixed) / 100000000`.
+Then `insn/guest = (total - fixed) / 5408058589` and
+`cycles/guest = cycles / 5408058589`. The run should print the seven fixed
+checksum lines documented in `artisa-c/examples/README.md` before the VM dump,
+and the dump's `Cycles:` must be `5408058589`. If either differs, the image is
+not the benchmark this guide assumes.
 
-For per-`montmul` cost, the program prints `montmul=` on stdout; run six
-keygens, fit `wall = a + b * montmul` (or the same slope on instructions and
-cycles), and read `b`. This is the only figure comparable to OpenSSL's per-modmul
-number; a single keygen is not.
+Unlike the old RSA-2048 keygen benchmark, this does the same work every run, so
+a budget cut or prime-search variance never enters the ratio.
 
 ## 7. Reference values
 
@@ -276,8 +281,8 @@ were available throughout.
 | switch loop (`--dispatch`) | `regbench` | 34.22 | ~9.54 (9.53–9.55) |
 | tail-call (default) | `t_bench` | 26.52 | ~7.4–8.4 |
 | tail-call (default) | `regbench` | 26.22 | ~5.7 |
-| switch loop (`--dispatch`) | `rsa` (100M budget) | 37.3 | ~8.6 |
-| tail-call (default) | `rsa` (100M budget) | 29.5 | ~9.0 |
+| switch loop (`--dispatch`) | `benchmark` | 37.46 | 9.97 |
+| tail-call (default) | `benchmark` | 29.51 | 9.16 |
 | either | `validation.asm` | — | correctness only (`r30 = 0x7FFF`) |
 
 Put your numbers beside these, not against them: the useful question is "did the

@@ -230,14 +230,28 @@ keygens, fit `wall = a + b * montmul` (or the same slope on instructions and
 cycles), and read `b`. This is the only figure comparable to OpenSSL's per-modmul
 number; a single keygen is not.
 
-## 7. Reference values (one machine: x86-64, i7-8700K)
+## 7. Reference values
 
-Context, not a target — the same protocol, for shape only:
+Context, not a target — the same protocol, for shape only.
+
+### x86-64, i7-8700K
 
 | image | insn/guest | cycles/guest |
 |---|---|---|
 | `t_bench` | 34.5 | ~11.5 |
 | `regbench` | 34.2 | ~10.7 |
+| `validation.asm` | — | correctness only (`r30 = 0x7FFF`) |
+
+### x86-64, AMD Ryzen 7 5800X3D
+
+Recorded on Linux 7.3.4-300.fc45.x86_64 in an LXC container, with CPUs 10–13
+online, pinned with `taskset -c 10`. The governor was `powersave` at ~74%
+scaling; `perf` hardware counters were available. Values are from three runs:
+
+| image | insn/guest | cycles/guest |
+|---|---|---|
+| `t_bench` | 34.53 | ~9.36 (9.35–9.37) |
+| `regbench` | 34.22 | ~9.54 (9.53–9.55) |
 | `validation.asm` | — | correctness only (`r30 = 0x7FFF`) |
 
 Put your numbers beside these, not against them: the useful question is "did the
